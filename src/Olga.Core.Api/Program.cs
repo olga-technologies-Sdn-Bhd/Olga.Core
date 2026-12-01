@@ -393,6 +393,8 @@ memberV1.MapGet("/events/{eventId}/attendees", async (HttpContext c, string even
     .WithName("GetEventAttendees").WithTags("Events").Produces<EventAttendeesResponse>(200);
 memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.RegisterAsync(Member(c), eventId, ct)))
     .WithName("RegisterForEvent").WithTags("Events").Produces<RegistrationResponse>(200);
+memberV1.MapPost("/events/{eventId}/check-in", async (HttpContext c, string eventId, EventCheckInRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.CheckInAsync(Member(c), eventId, body, ct)))
+    .WithName("CheckInToEvent").WithTags("Events").Produces<RegistrationResponse>(200).Produces<ApiError>(400).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
 memberV1.MapPost("/events/{eventId}/live-mode", async (HttpContext c, string eventId, LiveModeRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.StartLiveModeAsync(Member(c), eventId, body, ct)))
     .WithName("StartLiveMode").WithTags("Events").Produces<LiveModeResponse>(200);
 memberV1.MapPost("/events/{eventId}/live-mode/extend", async (HttpContext c, string eventId, LiveModeExtendRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.ExtendLiveModeAsync(Member(c), eventId, body, Idempotency(c), ct)))
@@ -532,6 +534,13 @@ adminV1.MapGet("/events/{eventId}/attendees", async (string eventId, IAdminEvent
     .WithName("AdminListEventAttendees").WithTags("Admin events").Produces<IReadOnlyList<AdminAttendeeResponse>>(200);
 adminV1.MapPost("/events/{eventId}/attendees/{memberId}/check-in", async (string eventId, string memberId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.CheckInAsync(eventId, memberId, ct)))
     .WithName("AdminCheckInEventAttendee").WithTags("Admin events").Produces<RegistrationResponse>(200);
+adminV1.MapGet("/events/{eventId}/check-in-qr", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetCheckInQrAsync(eventId, ct)))
+    .WithName("AdminGetEventCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInQrResponse>(200).Produces<ApiError>(404);
+adminV1.MapGet("/events/{eventId}/report", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetReportAsync(eventId, ct)))
+    .WithName("AdminGetEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);
+adminV1.MapGet("/events/{eventId}/report.csv", async (string eventId, IAdminEventService s, CancellationToken ct) =>
+    Results.File(System.Text.Encoding.UTF8.GetBytes(EventCheckIn.ToCsv(await s.GetReportAsync(eventId, ct))), "text/csv; charset=utf-8", $"olga-event-report-{eventId}.csv"))
+    .WithName("AdminDownloadEventReportCsv").WithTags("Admin events").Produces<string>(200, "text/csv").Produces<ApiError>(404);
 adminV1.MapGet("/events/{eventId}/live-sessions", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetLiveSessionsAsync(eventId, ct)))
     .WithName("AdminListLiveSessions").WithTags("Admin events").Produces<IReadOnlyList<AdminLiveSessionResponse>>(200);
 adminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async (string eventId, string memberId, IAdminEventService s, CancellationToken ct) => { await s.EndLiveSessionAsync(eventId, memberId, ct); return Results.NoContent(); })

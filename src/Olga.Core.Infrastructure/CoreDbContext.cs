@@ -574,6 +574,29 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
+    async Task<IReadOnlyList<(string RequesterId, string CandidateId)>?> ICoreStore.GetEventMatchPairsAsync(string eventId, CancellationToken ct)
+    {
+        if (!Database.IsRelational()) return null;
+        // Each pair once, whichever member asked: A matched B and B matched A count as one match.
+        await using var command = CreateCommand("""
+            SELECT DISTINCT LEAST(r.requester_id, r.candidate_id), GREATEST(r.requester_id, r.candidate_id)
+            FROM nlp.nlp_match_result r JOIN nlp.match_request q ON q.request_id = r.request_id
+            WHERE q.context_id = @event_id AND r.policy_status = 'ELIGIBLE'
+            """);
+        AddVarchar(command, "event_id", eventId, 64);
+        var close = await OpenIfNeededAsync(ct);
+        try
+        {
+            var pairs = new List<(string, string)>();
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) pairs.Add((reader.GetString(0), reader.GetString(1)));
+            return pairs;
+        }
+        // Matches are optional in the report; without read access to the NLP schema they are left out.
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege) { return null; }
+        finally { if (close) await Database.CloseConnectionAsync(); }
+    }
+
     async Task<MessageReceipt> ICoreStore.SaveMessageReceiptAsync(string memberId, string messageId, Contracts.MessageReceiptRequest request, string idempotencyKey, string requestHash, CancellationToken ct)
     {
         await using var command = CreateCommand("SELECT * FROM chat.save_message_receipt(@message_id, @member_id, @delivered_at, @read_at, @idempotency_key, @request_hash, @idempotency_expires_at, @sync_expires_at)");
