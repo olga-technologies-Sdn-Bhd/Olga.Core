@@ -62,6 +62,8 @@ public interface ICoreStore
     Task<IReadOnlyList<MatchScore>> GetMatchScoresAsync(long[] matchResultIds, CancellationToken ct);
     // Reads the member's own nlp.nlp_intent rows; empty when the store has no NLP data.
     Task<IReadOnlyList<ExportIntent>> GetMemberIntentsAsync(string memberId, CancellationToken ct);
+    // Distinct eligible NLP match pairs found in an event; null when the store has no NLP data or no read access.
+    Task<IReadOnlyList<(string RequesterId, string CandidateId)>?> GetEventMatchPairsAsync(string eventId, CancellationToken ct);
 }
 
 public sealed record ConnectedContactSeed(
@@ -97,6 +99,7 @@ public interface ICoreService
     // memberId is optional: when supplied, each event carries registration state for that member.
     Task<IReadOnlyList<EventResponse>> GetEventsAsync(string? memberId, CancellationToken ct);
     Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct);
+    Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct);
     Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct);
     Task<LiveModeResponse> StartLiveModeAsync(string memberId, string eventId, LiveModeRequest request, CancellationToken ct);
     Task StopLiveModeAsync(string memberId, string eventId, CancellationToken ct);
@@ -184,6 +187,8 @@ public interface IIdentityProtector
     string UnprotectContactLabel(string ownerMemberId, string contactRecordId, byte[] ciphertext);
     byte[] ProtectContactField(string ownerMemberId, string contactRecordId, string fieldName, string value);
     string CreateInvitationToken(string ownerMemberId, string batchId, string linkId, string idempotencyKey);
+    // The secret half of an event's venue QR code; only the server can make or check it.
+    string EventCheckInToken(string eventId);
     // SubjectHash is the token's keyed fingerprint; DisplayHint is empty.
     ProtectedIdentity ProtectPushToken(string deviceId, string provider, string token);
     string Unprotect(string memberId, string provider, byte[] ciphertext);
@@ -926,6 +931,25 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (row is null) { row = new EventRegistration { EventId = eventId, MemberId = memberId }; store.Add(row); }
         AddChange(memberId, "EVENT_REGISTRATION", eventId, "UPSERT", new { event_id = eventId, status = row.Status });
         AddOutbox("EVENT_REGISTRATION", AggregateKey(eventId, memberId), "EventRegistrationChanged.v1", new { event_id = eventId, member_id = memberId, status = row.Status });
+        await store.SaveAsync(ct);
+        return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
+    }
+
+    // The member scans the venue QR code. A repeat scan returns the same check-in, even after the window closes.
+    public async Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct)
+    {
+        var evt = FindEventFor(memberId, eventId);
+        EnsureNotDeletionPending(memberId);
+        var expected = System.Text.Encoding.UTF8.GetBytes(identityProtector.EventCheckInToken(evt.EventId));
+        var given = System.Text.Encoding.UTF8.GetBytes(request.Token?.Trim() ?? "");
+        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expected, given)) throw new DomainException("CHECK_IN_TOKEN_INVALID");
+        var row = store.Registrations.SingleOrDefault(x => x.EventId == eventId && x.MemberId == memberId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
+            ?? throw new DomainException("EVENT_REGISTRATION_REQUIRED", 403);
+        if (row.Status == "CHECKED_IN") return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
+        var now = DateTimeOffset.UtcNow;
+        if (now < EventCheckIn.OpensAt(evt)) throw new DomainException("CHECK_IN_NOT_OPEN", 409);
+        if (evt.EndsAt <= now) throw new DomainException("CHECK_IN_CLOSED", 409);
+        AdminEventService.MarkCheckedIn(store, evt, row);
         await store.SaveAsync(ct);
         return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
     }
