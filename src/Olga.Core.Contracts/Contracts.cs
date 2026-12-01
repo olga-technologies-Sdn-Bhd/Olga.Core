@@ -70,11 +70,13 @@ public sealed record CommitPlanResponse(string Where, string When, string? SpotI
 public sealed record CommitEventSummary(string EventId, string Name);
 // Before Accept the sender is described only by role: never name, photo, contact details or member ID.
 public sealed record CommitSenderSummary(string? Headline, string? RoleCategory, string? Want = null, decimal? Score = null);
-public sealed record IncomingCommitResponse(string RequestId, CommitEventSummary Event, CommitPlanResponse Plan, CommitSenderSummary Sender, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt);
+// A general request (sent without an event) has context_id, event and plan null, and carries the sender's note instead.
+public sealed record IncomingCommitResponse(string RequestId, string? ContextId, CommitEventSummary? Event, CommitPlanResponse? Plan, CommitSenderSummary Sender, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? Note = null);
 // display_name and conversation_id are present only once ACCEPTED.
 public sealed record CommitRecipientSummary(string? Headline, string? RoleCategory, string? DisplayName = null);
 // status is only PENDING, ACCEPTED or EXPIRED: a decline looks like PENDING until it expires.
-public sealed record OutgoingCommitResponse(string RequestId, CommitEventSummary Event, CommitPlanResponse Plan, CommitRecipientSummary Recipient, string Status, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? ConversationId = null);
+// A general request (sent without an event) has context_id, event and plan null, and carries the sender's own note.
+public sealed record OutgoingCommitResponse(string RequestId, string? ContextId, CommitEventSummary? Event, CommitPlanResponse? Plan, CommitRecipientSummary Recipient, string Status, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? ConversationId = null, string? Note = null);
 public sealed record CommitQuotaResponse(int Limit, int Used, int Remaining);
 public sealed record MeetingSpotResponse(string SpotId, string Label);
 public sealed record BlockRequest(string MemberId);

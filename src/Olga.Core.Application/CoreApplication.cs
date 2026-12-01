@@ -1101,7 +1101,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         var now = DateTimeOffset.UtcNow;
         var rows = store.ConnectionRequests
-            .Where(x => x.RecipientMemberId == memberId && x.Status == "PENDING" && x.ExpiresAt > now && x.ContextId != null && (eventId == null || x.ContextId == eventId))
+            .Where(x => x.RecipientMemberId == memberId && x.Status == "PENDING" && x.ExpiresAt > now && (eventId == null || x.ContextId == eventId))
             .OrderByDescending(x => x.CreatedAt).Take(100).ToArray();
         var senders = rows.Select(x => x.SenderMemberId).Distinct().ToArray();
         var blocked = BlockedAmong(memberId, senders);
@@ -1117,7 +1117,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var profile = profiles.GetValueOrDefault(x.SenderMemberId);
             // A score counts only when it is this sender's match for this recipient.
             var score = x.MatchResultId is { } id && scores.TryGetValue(id, out var s) && s.RequesterId == x.SenderMemberId && s.CandidateId == memberId ? s.Score : (decimal?)null;
-            return new IncomingCommitResponse(x.RequestId, events[x.ContextId!], PlanOf(x), new CommitSenderSummary(profile?.Headline, profile?.Sector, Score: score), x.ExpiresAt, x.CreatedAt);
+            var isCommit = x.ContextId is not null;
+            return new IncomingCommitResponse(x.RequestId, x.ContextId, isCommit ? events[x.ContextId!] : null, isCommit ? PlanOf(x) : null,
+                new CommitSenderSummary(profile?.Headline, profile?.Sector, Score: score), x.ExpiresAt, x.CreatedAt, isCommit ? null : x.Note);
         }).ToArray();
     }
 
@@ -1126,7 +1128,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         ct.ThrowIfCancellationRequested();
         var now = DateTimeOffset.UtcNow;
         var rows = store.ConnectionRequests
-            .Where(x => x.SenderMemberId == memberId && x.ContextId != null && (eventId == null || x.ContextId == eventId))
+            .Where(x => x.SenderMemberId == memberId && (eventId == null || x.ContextId == eventId))
             .OrderByDescending(x => x.CreatedAt).Take(100).ToArray();
         var events = CommitEvents(rows);
         var profiles = ActiveProfiles(rows.Select(x => x.RecipientMemberId));
@@ -1142,8 +1144,10 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var accepted = x.Status == "ACCEPTED";
             // DECLINED is reported exactly like PENDING, then EXPIRED once the room closes.
             var status = accepted ? "ACCEPTED" : x.Status is "PENDING" or "DECLINED" && x.ExpiresAt > now ? "PENDING" : "EXPIRED";
-            return new OutgoingCommitResponse(x.RequestId, events[x.ContextId!], PlanOf(x), new CommitRecipientSummary(profile?.Headline, profile?.Sector, accepted ? profile?.DisplayName : null),
-                status, x.ExpiresAt, x.CreatedAt, accepted ? conversations.GetValueOrDefault(x.RequestId) : null);
+            var isCommit = x.ContextId is not null;
+            return new OutgoingCommitResponse(x.RequestId, x.ContextId, isCommit ? events[x.ContextId!] : null, isCommit ? PlanOf(x) : null,
+                new CommitRecipientSummary(profile?.Headline, profile?.Sector, accepted ? profile?.DisplayName : null),
+                status, x.ExpiresAt, x.CreatedAt, accepted ? conversations.GetValueOrDefault(x.RequestId) : null, isCommit ? null : x.Note);
         }).ToArray();
         return Task.FromResult(result);
     }
@@ -1163,7 +1167,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         {
             row.Status = "DECLINED"; row.RespondedAt = DateTimeOffset.UtcNow; row.UpdatedAt = row.RespondedAt.Value;
             await store.SaveAsync(ct);
-            return isCommit ? null : new("", row.SenderMemberId, row.Status, "");
+            // No body for any decline, so a general request's sender stays as anonymous as a Commit's.
+            return null;
         }
         var accepted = await AcceptAsync(memberId, row, requestId, idempotencyKey, ct);
         // Names are revealed from the moment of Accept.
@@ -1229,9 +1234,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return BlockAsync(memberId, new(commit.SenderMemberId), ct);
     }
 
-    // Any status counts, so a declined, expired or accepted Commit can still be reported or blocked.
+    // Any status counts, so a declined, expired or accepted Commit can still be reported or blocked; so can a general request.
     private ConnectionRequest RequireIncomingCommit(string memberId, string requestId) =>
-        store.ConnectionRequests.SingleOrDefault(x => x.RequestId == requestId && x.RecipientMemberId == memberId && x.ContextId != null) ?? throw new DomainException("COMMIT_NOT_FOUND", 404);
+        store.ConnectionRequests.SingleOrDefault(x => x.RequestId == requestId && x.RecipientMemberId == memberId) ?? throw new DomainException("COMMIT_NOT_FOUND", 404);
 
     public Task<IReadOnlyList<BlockedMemberResponse>> GetBlocksAsync(string memberId, CancellationToken ct)
     {
@@ -1788,7 +1793,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     private bool IsAttending(string eventId, string memberId) => store.Registrations.Any(x => x.EventId == eventId && x.MemberId == memberId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"));
     private Dictionary<string, CommitEventSummary> CommitEvents(ConnectionRequest[] rows)
     {
-        var ids = rows.Select(x => x.ContextId!).Distinct().ToArray();
+        var ids = rows.Where(x => x.ContextId != null).Select(x => x.ContextId!).Distinct().ToArray();
         var names = store.Events.Where(x => ids.Contains(x.EventId)).ToDictionary(x => x.EventId, x => x.Name);
         return ids.ToDictionary(id => id, id => new CommitEventSummary(id, names.GetValueOrDefault(id, "")));
     }
