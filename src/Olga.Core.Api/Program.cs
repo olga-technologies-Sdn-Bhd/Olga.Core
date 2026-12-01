@@ -244,6 +244,9 @@ memberV1.MapGet("/sci/summary", async (HttpContext c, ISocialCapitalService s, C
     return Results.Ok(value);
 })
     .WithName("GetSocialCapitalSummary").WithTags("Social capital").Produces<SciSummaryResponse>(200);
+memberV1.MapGet("/sci/history", async (HttpContext c, string? range, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetSciHistoryAsync(Member(c), range, ct)))
+    .WithName("GetSocialCapitalHistory").WithTags("Social capital").Produces<SciHistoryResponse>(200).Produces<ApiError>(400);
 memberV1.MapGet("/sci/reach-out", async (HttpContext c, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.GetReachOutAsync(Member(c), cursor, limit ?? 3, ct)))
     .WithName("GetSciReachOut").WithTags("Social capital").Produces<SciReachOutPage>(200);

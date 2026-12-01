@@ -304,6 +304,31 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         return new(page.Select(x => x.Value).ToArray(), rows.Count > limit ? EncodeSciCursor(page[^1].ScoreKey, page[^1].ProjectionId) : null);
     }
 
+    public async Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        // The last snapshot of each UTC day; today's point is the live summary, so the line ends where the ring is.
+        await using var command = new NpgsqlCommand("""
+            SELECT DISTINCT ON (day) day, sci_count, potential_count
+            FROM (
+                SELECT (snapshot_bucket_at AT TIME ZONE 'UTC')::date AS day, sci_count, potential_count, captured_at, 0 AS live
+                FROM social.sci_snapshot
+                WHERE owner_member_id=@owner_member_id AND snapshot_bucket_at >= @from
+                UNION ALL
+                SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date, sci_count, potential_count, CURRENT_TIMESTAMP, 1
+                FROM social.sci_summary_projection
+                WHERE owner_member_id=@owner_member_id AND projection_version > 0
+            ) points
+            ORDER BY day, live DESC, captured_at DESC
+            """, connection);
+        Add(command, "owner_member_id", ownerMemberId);
+        command.Parameters.Add("from", NpgsqlDbType.TimestampTz).Value = new DateTimeOffset(from.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var points = new List<SciHistoryPoint>();
+        while (await reader.ReadAsync(ct)) points.Add(new(DateOnly.FromDateTime(reader.GetDateTime(0)), reader.GetInt32(1), reader.GetInt32(2)));
+        return points;
+    }
+
     public async Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);

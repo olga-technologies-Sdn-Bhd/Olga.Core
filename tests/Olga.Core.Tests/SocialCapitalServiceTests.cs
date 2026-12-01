@@ -107,6 +107,33 @@ public sealed class SocialCapitalServiceTests
         Assert.Empty(repository.Calls);
     }
 
+    [Theory]
+    [InlineData(null, "30d", 30)]
+    [InlineData(" 90D ", "90d", 90)]
+    [InlineData("1y", "1y", 365)]
+    public async Task Sci_history_counts_the_range_back_from_today_inclusive(string? range, string key, int days)
+    {
+        var (service, repository) = Create();
+
+        var history = await service.GetSciHistoryAsync(Owner, range, default);
+
+        var from = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1 - days);
+        Assert.Equal((key, from), (history.Range, history.From));
+        Assert.Equal(("SciHistory", Owner, from.ToString("yyyy-MM-dd")), repository.Calls.Single());
+        Assert.Equal(new SciHistoryPoint(from, 1, 2), Assert.Single(history.Points));
+    }
+
+    [Theory]
+    [InlineData("7d")]
+    [InlineData("all")]
+    public async Task Sci_history_rejects_an_unknown_range(string range)
+    {
+        var (service, repository) = Create();
+
+        Assert.Equal("SCI_QUERY_INVALID", (await Assert.ThrowsAsync<DomainException>(() => service.GetSciHistoryAsync(Owner, range, default))).Code);
+        Assert.Empty(repository.Calls);
+    }
+
     private static (SocialCapitalService Service, RecordingRepository Repository) Create()
     {
         var repository = new RecordingRepository();
@@ -137,6 +164,8 @@ public sealed class SocialCapitalServiceTests
         public Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
         public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct)
+        { Calls.Add(("SciHistory", ownerMemberId, from.ToString("yyyy-MM-dd"))); return Task.FromResult<IReadOnlyList<SciHistoryPoint>>([new(from, 1, 2)]); }
         public Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
         public Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
