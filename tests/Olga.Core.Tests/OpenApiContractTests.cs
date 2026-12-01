@@ -126,11 +126,19 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
             services.AddSingleton<ISocialCapitalService>(new OpenInvitationServiceStub(invitation));
         })).CreateClient();
 
-        using var response = await client.PostAsync($"/v1/invitations/{new string('a', 64)}/open", null);
+        // Opened twice with no key: both succeed with the same invitation.
+        foreach (var _ in new[] { 1, 2 })
+        {
+            using var response = await client.PostAsync($"/v1/invitations/{new string('a', 64)}/open", null);
 
-        response.EnsureSuccessStatusCode();
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
-        Assert.Equal(invitation.InvitationId, body.RootElement.GetProperty("invitation_id").GetString());
+            response.EnsureSuccessStatusCode();
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
+            Assert.Equal(invitation.InvitationId, body.RootElement.GetProperty("invitation_id").GetString());
+        }
+        // Other invitation actions still need a key.
+        using var accept = await client.PostAsync($"/v1/invitations/{new string('a', 64)}/accept", null);
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, accept.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REQUIRED", await accept.Content.ReadAsStringAsync());
     }
 
     [Fact]

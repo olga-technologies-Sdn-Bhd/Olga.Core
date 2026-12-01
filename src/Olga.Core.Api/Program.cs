@@ -165,7 +165,7 @@ app.Use(async (context, next) =>
         if (context.Request.ContentLength > requestLimit) { await Error(context, 413, "PAYLOAD_TOO_LARGE"); return; }
         var idempotencyKey = context.Request.Headers[idempotencyKeyHeader].ToString();
         // Endpoint metadata is the source of truth for replay-safe POST exceptions documented by OpenAPI.
-        if (context.Request.Path.StartsWithSegments("/v1") && !context.Request.Path.StartsWithSegments(ChatRealtime.HubPath) && !IsTypingSignal(context.Request.Path)
+        if (context.Request.Path.StartsWithSegments("/v1") && !context.Request.Path.StartsWithSegments(ChatRealtime.HubPath) && !IsTypingSignal(context.Request.Path) && !IsInvitationOpen(context.Request.Path)
             && context.GetEndpoint()?.Metadata.GetMetadata<NoIdempotencyMetadata>() is null
             && context.Request.Method is not ("GET" or "HEAD" or "OPTIONS") && (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128))
         {
@@ -602,6 +602,10 @@ static bool IsChatAttachmentUpload(PathString path) =>
 // POST /v1/conversations/{id}/typing: an ephemeral realtime signal.
 static bool IsTypingSignal(PathString path) =>
     path.StartsWithSegments("/v1/conversations", out var rest) && rest.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries) is [_, "typing"];
+
+// POST /v1/invitations/{token}/open: only flips APPROVED to OPENED once, so a replay is harmless.
+static bool IsInvitationOpen(PathString path) =>
+    path.StartsWithSegments("/v1/invitations", out var rest) && rest.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries) is [_, "open"];
 
 string Idempotency(HttpContext context) => context.Request.Headers[idempotencyKeyHeader].ToString();
 
