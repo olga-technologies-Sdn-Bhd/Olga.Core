@@ -245,12 +245,12 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
             """, connection, transaction))
         { Add(request,"request_id",requestId); Add(request,"sender_member_id",recipientMemberId); Add(request,"recipient_member_id",senderMemberId); await request.ExecuteNonQueryAsync(ct); }
         await using (var update = new NpgsqlCommand("""
-            UPDATE social.invitation i SET status='ACCEPTED', accepted_at=COALESCE(accepted_at,CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP
+            UPDATE social.invitation i SET status='ACCEPTED', accepted_at=COALESCE(i.accepted_at,CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP
             FROM social.contact_link l
             WHERE i.invitation_id=@invitation_id AND l.contact_link_pk=i.contact_link_pk
               AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id);
             UPDATE social.contact_link l SET contact_member_id=@recipient_member_id,
-              lifecycle_state='JOINED', joined_at=COALESCE(joined_at,CURRENT_TIMESTAMP),
+              lifecycle_state='JOINED', joined_at=COALESCE(l.joined_at,CURRENT_TIMESTAMP),
               last_transition_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
             FROM social.invitation i WHERE i.invitation_id=@invitation_id AND i.contact_link_pk=l.contact_link_pk
               AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id)

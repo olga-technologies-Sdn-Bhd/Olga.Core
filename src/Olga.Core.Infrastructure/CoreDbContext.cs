@@ -386,7 +386,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
             await using (var link = CreateCommand("""
                 UPDATE social.contact_link l
                 SET connection_id=@connection_id, lifecycle_state='CONNECTED',
-                    consent_at=COALESCE(consent_at,CURRENT_TIMESTAMP), last_transition_at=CURRENT_TIMESTAMP,
+                    consent_at=COALESCE(l.consent_at,CURRENT_TIMESTAMP), last_transition_at=CURRENT_TIMESTAMP,
                     updated_at=CURRENT_TIMESTAMP
                 FROM social.connection_request r
                 WHERE r.connection_request_id=@request_id AND r.context_id='SCI_INVITATION'
