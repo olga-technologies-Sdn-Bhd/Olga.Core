@@ -704,6 +704,7 @@ communityAdminV1.MapPost("/events/{eventId}/attendees/{memberId}/check-in", asyn
     .WithName("AdminCheckInEventAttendee").WithTags("Admin events").Produces<RegistrationResponse>(200);
 communityAdminV1.MapGet("/events/{eventId}/live-sessions", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
     Results.Ok(await s.GetLiveSessionsAsync(communityId, eventId, ct)))
+    .WithName("AdminListCommunityLiveSessions").WithTags("Admin events").Produces<IReadOnlyList<AdminLiveSessionResponse>>(200);
 adminV1.MapGet("/events/{eventId}/check-in-qr", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetCheckInQrAsync(eventId, ct)))
     .WithName("AdminGetEventCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInQrResponse>(200).Produces<ApiError>(404);
 adminV1.MapGet("/events/{eventId}/report", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetReportAsync(eventId, ct)))
