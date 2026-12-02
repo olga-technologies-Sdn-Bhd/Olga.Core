@@ -859,7 +859,8 @@ public sealed class CoreServiceTests
         var sent = await service.CreateConnectionRequestAsync("A", Commit("B", "NEXT_BREAK"), "decline-1", default);
 
         var incoming = Assert.Single(await service.GetIncomingCommitsAsync("B", "E", default));
-        Assert.Equal((sent.RequestId, "E", "Event", "THEIR_CHOICE", "NEXT_BREAK", "A headline", "SALES"), (incoming.RequestId, incoming.Event.EventId, incoming.Event.Name, incoming.Plan.Where, incoming.Plan.When, incoming.Sender.Headline, incoming.Sender.RoleCategory));
+        Assert.Equal((sent.RequestId, "E", "Event", "THEIR_CHOICE", "NEXT_BREAK", "A headline", "SALES"), (incoming.RequestId, incoming.Event!.EventId, incoming.Event.Name, incoming.Plan!.Where, incoming.Plan.When, incoming.Sender.Headline, incoming.Sender.RoleCategory));
+        Assert.Equal(("E", (string?)null), (incoming.ContextId, incoming.Note));
         Assert.Null((await service.GetVisibleProfileAsync("B", "A", default)).DisplayName);
         Assert.Equal("A", (await service.GetVisibleProfileAsync("A", "A", default)).DisplayName);
         Assert.DoesNotContain(db.Changes, x => x.ResourceType == "CONNECTION_REQUEST" && x.PayloadJson!.Contains("\"A\""));
@@ -904,7 +905,7 @@ public sealed class CoreServiceTests
 
         await AssertCode("MEMBER_REPORT_INVALID", 400, () => service.ReportIncomingCommitAsync("B", sent.RequestId, new("RUDE"), default));
         await AssertCode("MEMBER_REPORT_INVALID", 400, () => service.ReportIncomingCommitAsync("B", sent.RequestId, new("SPAM", new string('x', 2001)), default));
-        foreach (var (who, id) in new[] { ("A", sent.RequestId), ("C", sent.RequestId), ("B", "missing"), ("B", plain.RequestId) })
+        foreach (var (who, id) in new[] { ("A", sent.RequestId), ("C", sent.RequestId), ("B", "missing"), ("C", plain.RequestId) })
         {
             await AssertCode("COMMIT_NOT_FOUND", 404, () => service.ReportIncomingCommitAsync(who, id, new("SPAM"), default));
             await AssertCode("COMMIT_NOT_FOUND", 404, () => service.BlockIncomingCommitSenderAsync(who, id, default));
@@ -917,6 +918,69 @@ public sealed class CoreServiceTests
         db.SocialConnectionRequests.Single(x => x.RequestId == sent.RequestId).ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
         await db.SaveChangesAsync();
         Assert.Equal("SPAM", (await service.ReportIncomingCommitAsync("B", sent.RequestId, new("SPAM"), default)).Category);
+    }
+
+    [Fact]
+    public async Task General_request_without_an_event_shows_in_both_lists_and_can_be_accepted()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db, "C");
+        var general = await service.CreateConnectionRequestAsync("A", new("B", Note: " Hi there "), "gen-1", default);
+        var commit = await service.CreateConnectionRequestAsync("A", Commit("C"), "gen-2", default);
+
+        var incoming = Assert.Single(await service.GetIncomingCommitsAsync("B", null, default));
+        Assert.Equal((general.RequestId, (string?)null, "Hi there", "A headline"), (incoming.RequestId, incoming.ContextId, incoming.Note, incoming.Sender.Headline));
+        Assert.Null(incoming.Event); Assert.Null(incoming.Plan);
+        Assert.Empty(await service.GetIncomingCommitsAsync("B", "E", default));
+        Assert.Equal(commit.RequestId, Assert.Single(await service.GetIncomingCommitsAsync("C", "E", default)).RequestId);
+
+        Assert.Equal(2, (await service.GetOutgoingCommitsAsync("A", null, default)).Count);
+        Assert.Equal(commit.RequestId, Assert.Single(await service.GetOutgoingCommitsAsync("A", "E", default)).RequestId);
+        var sent = (await service.GetOutgoingCommitsAsync("A", null, default)).Single(x => x.RequestId == general.RequestId);
+        Assert.Equal(((string?)null, "PENDING", "Hi there"), (sent.ContextId, sent.Status, sent.Note));
+        Assert.Null(sent.Event); Assert.Null(sent.Plan); Assert.Null(sent.Recipient.DisplayName);
+
+        var accepted = (await service.DecideConnectionRequestAsync("B", general.RequestId, new("ACCEPT"), "gen-3", default))!;
+
+        Assert.Equal(("A", "A"), (accepted.MemberId, accepted.DisplayName));
+        Assert.Empty(await service.GetIncomingCommitsAsync("B", null, default));
+        sent = (await service.GetOutgoingCommitsAsync("A", null, default)).Single(x => x.RequestId == general.RequestId);
+        Assert.Equal(("ACCEPTED", accepted.ConversationId, "B"), (sent.Status, sent.ConversationId, sent.Recipient.DisplayName));
+        Assert.Null((await service.GetConversationAsync("B", accepted.ConversationId, default)).Plan);
+    }
+
+    [Fact]
+    public async Task Declining_a_general_request_returns_nothing_and_stays_invisible_to_the_sender()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var general = await service.CreateConnectionRequestAsync("A", new("B"), "gdec-1", default);
+
+        Assert.Null(await service.DecideConnectionRequestAsync("B", general.RequestId, new("DECLINE"), "gdec-2", default));
+
+        Assert.Empty(await service.GetIncomingCommitsAsync("B", null, default));
+        Assert.Equal("PENDING", Assert.Single(await service.GetOutgoingCommitsAsync("A", null, default)).Status);
+        await AssertCode("CONNECTION_REQUEST_NOT_PENDING", 409, () => service.DecideConnectionRequestAsync("B", general.RequestId, new("ACCEPT"), "gdec-3", default));
+        db.SocialConnectionRequests.Single().ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
+        Assert.Equal("EXPIRED", Assert.Single(await service.GetOutgoingCommitsAsync("A", null, default)).Status);
+    }
+
+    [Fact]
+    public async Task Recipient_can_report_and_block_the_sender_of_a_general_request()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var general = await service.CreateConnectionRequestAsync("A", new("B"), "grep-1", default);
+
+        var report = await service.ReportIncomingCommitAsync("B", general.RequestId, new("SPAM"), default);
+        await service.BlockIncomingCommitSenderAsync("B", general.RequestId, default);
+
+        Assert.Equal("SPAM", report.Category);
+        Assert.Equal(("A", "REQUEST", general.RequestId), (db.MemberReports.Single().ReportedMemberId, db.MemberReports.Single().ResourceType, db.MemberReports.Single().ResourceId));
+        Assert.Equal("DECLINED", db.SocialConnectionRequests.Single().Status);
+        Assert.Empty(await service.GetIncomingCommitsAsync("B", null, default));
+        Assert.Equal("PENDING", Assert.Single(await service.GetOutgoingCommitsAsync("A", null, default)).Status);
     }
 
     [Fact]

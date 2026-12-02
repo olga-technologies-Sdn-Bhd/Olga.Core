@@ -43,6 +43,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         AssertHeader(Operation(document, "/v1/me/invitations/{invitationId}/accept", "post"), "Idempotency-Key", required: true, maxLength: 128);
         AssertNoHeader(Operation(document, "/v1/invitations/{token}/open", "post"), "Idempotency-Key");
         AssertNoHeader(Operation(document, "/v1/sci/summary", "get"), "Idempotency-Key");
+        AssertNoHeader(Operation(document, "/v1/sci/history", "get"), "Idempotency-Key");
         AssertHeader(Operation(document, "/v1/invitations/{invitationId}/revoke", "post"), "Idempotency-Key", required: true, maxLength: 128);
         AssertHeader(Operation(document, "/v1/contacts/{linkId}", "delete"), "Idempotency-Key", required: true, maxLength: 128);
 
@@ -126,11 +127,19 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
             services.AddSingleton<ISocialCapitalService>(new OpenInvitationServiceStub(invitation));
         })).CreateClient();
 
-        using var response = await client.PostAsync($"/v1/invitations/{new string('a', 64)}/open", null);
+        // Opened twice with no key: both succeed with the same invitation.
+        foreach (var _ in new[] { 1, 2 })
+        {
+            using var response = await client.PostAsync($"/v1/invitations/{new string('a', 64)}/open", null);
 
-        response.EnsureSuccessStatusCode();
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
-        Assert.Equal(invitation.InvitationId, body.RootElement.GetProperty("invitation_id").GetString());
+            response.EnsureSuccessStatusCode();
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
+            Assert.Equal(invitation.InvitationId, body.RootElement.GetProperty("invitation_id").GetString());
+        }
+        // Other invitation actions still need a key.
+        using var accept = await client.PostAsync($"/v1/invitations/{new string('a', 64)}/accept", null);
+        Assert.Equal(System.Net.HttpStatusCode.BadRequest, accept.StatusCode);
+        Assert.Contains("IDEMPOTENCY_KEY_REQUIRED", await accept.Content.ReadAsStringAsync());
     }
 
     [Fact]
@@ -277,8 +286,12 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         public Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, ContactImportRequest request, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string ventureId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
+        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
         public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct) => throw new NotSupportedException();
+        public Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
+        public Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
+        public Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchDetailResponse> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, InvitationResendRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
@@ -286,5 +299,9 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         public Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task RevokeInvitationAsync(string ownerMemberId, string invitationId, CancellationToken ct) => throw new NotSupportedException();
         public Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct) => throw new NotSupportedException();
+        public Task RemoveConnectionAsync(string memberId, string connectionId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<MemberDiscoveryPreferenceResponse> GetDiscoveryPreferenceAsync(string memberId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<MemberDiscoveryPreferenceResponse> SaveDiscoveryPreferenceAsync(string memberId, MemberDiscoveryPreferenceRequest request, string expectedETag, CancellationToken ct) => throw new NotSupportedException();
+        public Task<InAppNotificationPage> GetInAppNotificationsAsync(string memberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
     }
 }

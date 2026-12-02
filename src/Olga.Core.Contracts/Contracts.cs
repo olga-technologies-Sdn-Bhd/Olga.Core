@@ -50,6 +50,16 @@ public sealed record EventResponse(string EventId, string Name, DateTimeOffset S
 public sealed record EventAttendeeResponse(string MemberId, string? Headline, string? RoleCategory);
 public sealed record EventAttendeesResponse(IReadOnlyList<EventAttendeeResponse> Attendees, int Total);
 public sealed record RegistrationResponse(string EventId, string MemberId, string Status, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt = null);
+// token is read from the venue QR code.
+public sealed record EventCheckInRequest(string Token);
+// qr_payload is what the venue QR code encodes; the app reads event_id and token from it.
+public sealed record AdminEventCheckInQrResponse(string EventId, string Token, string QrPayload, DateTimeOffset OpensAt, DateTimeOffset ClosesAt);
+// attendance is REGISTERED, CHECKED_IN or NO_SHOW (registered but not checked in once the event has ended).
+// matches is null when NLP match data cannot be read.
+public sealed record AdminEventReportAttendee(string MemberId, string? DisplayName, string? Headline, string Attendance, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt,
+    int CommitsSent, int CommitsReceived, int ConnectionsMade, int? Matches);
+public sealed record AdminEventReportResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, bool Ended,
+    int Registrations, int CheckIns, int NoShows, int CommitsSent, int ConnectionsMade, int? Matches, DateTimeOffset GeneratedAt, IReadOnlyList<AdminEventReportAttendee> Attendees);
 public sealed record LiveModeRequest(int DurationMinutes = 60);
 // Adds duration_minutes (5-240) to the current active_until, capped at the event's end.
 public sealed record LiveModeExtendRequest(int DurationMinutes);
@@ -70,11 +80,13 @@ public sealed record CommitPlanResponse(string Where, string When, string? SpotI
 public sealed record CommitEventSummary(string EventId, string Name);
 // Before Accept the sender is described only by role: never name, photo, contact details or member ID.
 public sealed record CommitSenderSummary(string? Headline, string? RoleCategory, string? Want = null, decimal? Score = null);
-public sealed record IncomingCommitResponse(string RequestId, CommitEventSummary Event, CommitPlanResponse Plan, CommitSenderSummary Sender, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt);
+// A general request (sent without an event) has context_id, event and plan null, and carries the sender's note instead.
+public sealed record IncomingCommitResponse(string RequestId, string? ContextId, CommitEventSummary? Event, CommitPlanResponse? Plan, CommitSenderSummary Sender, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? Note = null);
 // display_name and conversation_id are present only once ACCEPTED.
 public sealed record CommitRecipientSummary(string? Headline, string? RoleCategory, string? DisplayName = null);
 // status is only PENDING, ACCEPTED or EXPIRED: a decline looks like PENDING until it expires.
-public sealed record OutgoingCommitResponse(string RequestId, CommitEventSummary Event, CommitPlanResponse Plan, CommitRecipientSummary Recipient, string Status, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? ConversationId = null);
+// A general request (sent without an event) has context_id, event and plan null, and carries the sender's own note.
+public sealed record OutgoingCommitResponse(string RequestId, string? ContextId, CommitEventSummary? Event, CommitPlanResponse? Plan, CommitRecipientSummary Recipient, string Status, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? ConversationId = null, string? Note = null);
 public sealed record CommitQuotaResponse(int Limit, int Used, int Remaining);
 public sealed record MeetingSpotResponse(string SpotId, string Label);
 public sealed record BlockRequest(string MemberId);
@@ -160,4 +172,5 @@ public sealed record ActiveConsentPolicyResponse(string PolicyId, string Purpose
 public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt);
 // Live-ops: a member live in the event now. activated_at is when the session started.
 public sealed record AdminLiveSessionResponse(string MemberId, string? DisplayName, string SessionId, DateTimeOffset ActivatedAt, DateTimeOffset ActiveUntil);
-public sealed record AdminAttendeeResponse(string MemberId, string DisplayName, string? Headline, string Status, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt, bool IsLive);
+// no_show is true once the event has ended for a member still only REGISTERED.
+public sealed record AdminAttendeeResponse(string MemberId, string DisplayName, string? Headline, string Status, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt, bool IsLive, bool NoShow = false);

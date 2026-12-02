@@ -12,6 +12,7 @@ public sealed class AesIdentityProtector(byte[] masterKey) : IIdentityProtector
     private const int TagSize = 16;
     private readonly byte[] encryptionKey = DeriveKey(masterKey, "olga:identity:encryption:v1");
     private readonly byte[] lookupKey = DeriveKey(masterKey, "olga:identity:lookup:v1");
+    private readonly byte[] checkInKey = DeriveKey(masterKey, "olga:event-check-in:v1");
 
     public ProtectedIdentity ProtectEmail(string memberId, string value, bool isPrimary)
     {
@@ -36,8 +37,14 @@ public sealed class AesIdentityProtector(byte[] masterKey) : IIdentityProtector
         Protect("CONTACT_LABEL", $"{ownerMemberId}:{contactRecordId}", label.Trim(), "", false, false).SubjectCiphertext;
     public string UnprotectContactLabel(string ownerMemberId, string contactRecordId, byte[] ciphertext) =>
         Unprotect($"{ownerMemberId}:{contactRecordId}", "CONTACT_LABEL", ciphertext);
+    public byte[] ProtectContactField(string ownerMemberId, string contactRecordId, string fieldName, string value) =>
+        Protect($"CONTACT_{fieldName}", $"{ownerMemberId}:{contactRecordId}", value.Trim(), "", false, false).SubjectCiphertext;
     public string CreateInvitationToken(string ownerMemberId, string batchId, string linkId, string idempotencyKey) =>
         Convert.ToHexString(HMACSHA256.HashData(lookupKey, Encoding.UTF8.GetBytes($"INVITATION\n{ownerMemberId}\n{batchId}\n{linkId}\n{idempotencyKey}"))).ToLowerInvariant();
+
+    // 16 bytes of HMAC, base64url: 22 characters that fit easily in a QR code.
+    public string EventCheckInToken(string eventId) =>
+        Convert.ToBase64String(HMACSHA256.HashData(checkInKey, Encoding.UTF8.GetBytes($"EVENT_CHECK_IN\n{eventId}"))[..16]).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     // Bound to the device, so Unprotect(deviceId, provider, ciphertext) reads it back.
     public ProtectedIdentity ProtectPushToken(string deviceId, string provider, string token) => Protect(provider, deviceId, token, "", false, false);
