@@ -86,13 +86,17 @@ public sealed class AdminEventServiceTests
         await using var db = Db();
         var admin = new AdminEventService(db);
 
-        var created = await admin.CreateVenueAsync(new(" Hall ", "my", "UTC"), "venue-2", default);
-        var replay = await admin.CreateVenueAsync(new("Other", "in", "UTC"), "venue-2", default);
+        var request = new AdminVenueCreateRequest(" Hall ", "my", "UTC");
+        var created = await admin.CreateVenueAsync(request, "venue-2", default);
+        var replay = await admin.CreateVenueAsync(request, "venue-2", default);
+        var conflict = await Assert.ThrowsAsync<DomainException>(() => admin.CreateVenueAsync(
+            new("Other", "in", "UTC"), "venue-2", default));
         var country = await Assert.ThrowsAsync<DomainException>(() => admin.CreateVenueAsync(new("Hall", "MYS", "UTC"), "venue-3", default));
         var timezone = await Assert.ThrowsAsync<DomainException>(() => admin.CreateVenueAsync(new("Hall", "MY", "Mars/Base"), "venue-4", default));
 
         Assert.Equal(("Hall", "MY"), (created.Name, created.CountryCode));
         Assert.Equal(created.VenueId, replay.VenueId);
+        Assert.Equal(("IDEMPOTENCY_KEY_REUSED", 409), (conflict.Code, conflict.StatusCode));
         Assert.Single(await admin.GetVenuesAsync(default));
         Assert.Equal("VENUE_COUNTRY_INVALID", country.Code);
         Assert.Equal("VENUE_TIMEZONE_INVALID", timezone.Code);

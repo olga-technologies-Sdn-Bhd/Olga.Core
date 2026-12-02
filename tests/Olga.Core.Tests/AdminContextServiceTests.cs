@@ -82,8 +82,7 @@ public sealed class AdminContextServiceTests
     public async Task Suspended_admin_principal_is_rejected()
     {
         await using var db = Database();
-        SeedPrincipal(db);
-        db.AdminPrincipals.Single().Status = "SUSPENDED";
+        SeedPrincipal(db, status: "SUSPENDED");
         await db.SaveChangesAsync();
 
         var error = await Assert.ThrowsAsync<DomainException>(() => new AdminContextService(db).ResolveAsync(User("Olga.CommunityAdmin"), default));
@@ -94,12 +93,13 @@ public sealed class AdminContextServiceTests
     private static CoreDbContext Database() => new(new DbContextOptionsBuilder<CoreDbContext>()
         .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
 
-    private static void SeedPrincipal(CoreDbContext db) => db.AdminPrincipals.Add(new AdminPrincipal
+    private static void SeedPrincipal(CoreDbContext db, string status = "ACTIVE") => db.AdminPrincipals.Add(new AdminPrincipal
     {
         AdminPrincipalId = "adm_1",
         ProviderTenantId = "tenant_1",
         ProviderSubjectHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("subject_1"))).ToLowerInvariant(),
-        DisplayName = "Admin"
+        DisplayName = "Admin",
+        Status = status
     });
 
     private static ClaimsPrincipal User(string role) => new(new ClaimsIdentity([
