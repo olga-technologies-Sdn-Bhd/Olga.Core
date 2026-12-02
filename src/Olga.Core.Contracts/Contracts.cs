@@ -181,7 +181,6 @@ public sealed record AdminContextResponse(
 public sealed record AdminAuditEventResponse(long AuditEventId, string Action, string? ActorId, string? ResourceType, string? ResourceId, DateTimeOffset OccurredAt);
 // Live-ops: a member live in the event now. activated_at is when the session started.
 public sealed record AdminLiveSessionResponse(string MemberId, string? DisplayName, string SessionId, DateTimeOffset ActivatedAt, DateTimeOffset ActiveUntil);
-public sealed record AdminAttendeeResponse(string MemberId, string DisplayName, string? Headline, string Status, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt, bool IsLive);
 public sealed record EventStaffSummaryResponse(string EventId, string Name, int RegisteredCount, int CheckedInCount, int LiveCount);
 // no_show is true once the event has ended for a member still only REGISTERED.
 public sealed record AdminAttendeeResponse(string MemberId, string DisplayName, string? Headline, string Status, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt, bool IsLive, bool NoShow = false);
