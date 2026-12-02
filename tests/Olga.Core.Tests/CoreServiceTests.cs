@@ -363,7 +363,7 @@ public sealed class CoreServiceTests
 
         var listed = Assert.Single(await service.GetEventsAsync("A", default));
         var session = await service.StartLiveModeAsync("A", "E", new(30), default);
-        var checkedIn = await new AdminEventService(db).CheckInAsync("E", "A", default);
+        var checkedIn = await new AdminEventService(db).CheckInAsync("olga", "E", "A", "adm_test", "check-in", default);
 
         Assert.True(listed.CheckInRequired);
         Assert.Equal("REGISTERED", listed.RegistrationStatus);

@@ -37,7 +37,7 @@ dotnet test Olga.Core.slnx
 dotnet run --project src/Olga.Core.Api
 ```
 
-All endpoints are anonymous for the initial MVP. Member-scoped endpoints use the optional `X-Member-Id` header to select a member and otherwise fall back to `Mvp__DefaultMemberId` (`A123` by default). Local development seeds members `A123`, `B456`, `D111` plus `event-001`. Do not treat this member selector as authentication or expose this deployment to public or sensitive member data.
+Existing member/mobile endpoints retain the initial MVP behavior: member-scoped endpoints use the optional `X-Member-Id` header and otherwise fall back to `Mvp__DefaultMemberId` (`A123` by default). `/v1/admin/*` and `/v1/platform-admin/*` are the only Entra-protected route groups; they never use `X-Member-Id`. Admin access requires the configured delegated scope and application role, then resolves the principal and allowed communities from the database. Do not enable a global fallback authorization policy until the mobile API client sends bearer tokens. Local development seeds members `A123`, `B456`, `D111` plus `event-001`.
 
 ## Member creation and onboarding
 
@@ -151,7 +151,7 @@ When `GET /v1/events` receives `X-Member-Id`, each event includes `is_registered
 
 `check_in_required` does not prevent a registered member from starting Live Mode. The NLP eligibility view combines the active matching policy, registration/check-in state, Live Mode, matching consent, and other Core-owned eligibility rules before returning candidates.
 
-Administrators configure the active event matching policy with `PUT /v1/admin/events/{eventId}/matching-policy` and body `{ "check_in_required": true }` or `{ "check_in_required": false }`. Administrators check in a registered attendee with `POST /v1/admin/events/{eventId}/attendees/{memberId}/check-in`. Check-in is idempotent, returns `checked_in_at`, and publishes the member sync/outbox change. Both mutations require `Idempotency-Key`.
+Administrators configure the active event matching policy with `PUT /v1/admin/communities/{communityId}/events/{eventId}/matching-policy` and body `{ "check_in_required": true }` or `{ "check_in_required": false }`. Administrators check in a registered attendee with `POST /v1/admin/communities/{communityId}/events/{eventId}/attendees/{memberId}/check-in`. Check-in is idempotent, returns `checked_in_at`, and publishes the member sync/outbox change. Both mutations require `Idempotency-Key`; the policy update also requires the event `If-Match` ETag.
 
 ## Identity protection configuration
 
@@ -189,7 +189,7 @@ The UI or other calling client generates `Idempotency-Key`; identity/onboarding 
 
 - Member, profile, and consent: `POST /v1/members`, `GET/PATCH /v1/me/profile`, `PUT/DELETE /v1/me/profile-picture`, `GET /v1/members/{memberId}`, `GET /v1/members/{memberId}/profile-picture`, `GET /v1/consent-policies/{purposeCode}`, `POST /v1/me/consents`
 - Events: `GET /v1/events`, `POST /v1/events/{id}/register`, `POST/DELETE /v1/events/{id}/live-mode`, `POST /v1/events/{id}/presence`
-- Admin event matching and attendance: `PUT /v1/admin/events/{id}/matching-policy`, `GET /v1/admin/events/{id}/attendees`, `POST /v1/admin/events/{id}/attendees/{memberId}/check-in`
+- Admin event matching and attendance: `PUT /v1/admin/communities/{communityId}/events/{id}/matching-policy`, `GET /v1/admin/communities/{communityId}/events/{id}/attendees`, `POST /v1/admin/communities/{communityId}/events/{id}/attendees/{memberId}/check-in`
 - Social: `POST/PATCH /v1/connection-requests`, `GET /v1/connections`, `POST /v1/members/block`
 - Chat: `GET/POST /v1/conversations/{id}/messages`
 - Preferences and privacy: `PATCH /v1/me/notification-preferences`, `POST /v1/me/privacy-requests`

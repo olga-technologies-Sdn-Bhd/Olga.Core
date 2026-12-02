@@ -105,15 +105,17 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         var publicEvents = Operation(document, "/v1/events", "get");
         AssertHeader(publicEvents, "X-Member-Id", required: false, maxLength: 64);
 
-        var adminCreateEvent = Operation(document, "/v1/admin/events", "post");
+        var adminCreateEvent = Operation(document, "/v1/admin/communities/{communityId}/events", "post");
         AssertNoHeader(adminCreateEvent, "X-Admin-Key");
         AssertNoHeader(adminCreateEvent, "X-Member-Id");
 
-        var adminCheckIn = Operation(document, "/v1/admin/events/{eventId}/attendees/{memberId}/check-in", "post");
+        var adminCheckIn = Operation(document, "/v1/admin/communities/{communityId}/events/{eventId}/attendees/{memberId}/check-in", "post");
         AssertHeader(adminCheckIn, "Idempotency-Key", required: true, maxLength: 128);
 
-        var adminMatchingPolicy = Operation(document, "/v1/admin/events/{eventId}/matching-policy", "put");
+        var adminMatchingPolicy = Operation(document, "/v1/admin/communities/{communityId}/events/{eventId}/matching-policy", "put");
         AssertHeader(adminMatchingPolicy, "Idempotency-Key", required: true, maxLength: 128);
+        AssertHeader(adminMatchingPolicy, "If-Match", required: true);
+        AssertNoHeader(adminMatchingPolicy, "X-Member-Id");
     }
 
     [Fact]

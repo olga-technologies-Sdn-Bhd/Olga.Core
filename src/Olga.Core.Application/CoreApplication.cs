@@ -8,6 +8,11 @@ public interface ICoreStore
 {
     bool IsRelational { get; }
     IQueryable<MemberProfile> Profiles { get; }
+    IQueryable<Community> Communities { get; }
+    IQueryable<AdminPrincipal> AdminPrincipals { get; }
+    IQueryable<AdminCommunityAccess> AdminCommunityAccess { get; }
+    IQueryable<AdminEventAccess> AdminEventAccess { get; }
+    IQueryable<AuditEvent> AuditEvents { get; }
     IQueryable<MemberProfileImage> ProfileImages { get; }
     IQueryable<Sector> Sectors { get; }
     IQueryable<MemberSector> MemberSectors { get; }
@@ -1512,7 +1517,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var report = new MemberReport { ReporterMemberId = memberId, ReportedMemberId = message.SenderMemberId, ResourceType = "MESSAGE", ResourceId = messageId, Category = category, Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim() };
         store.Add(report);
         // The admin reports list reads moderation cases, so each member report opens one.
-        store.Add(new ModerationCase { SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = message.SenderMemberId, ResourceType = "MESSAGE", ResourceId = messageId });
+        store.Add(new ModerationCase { CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = message.SenderMemberId, ResourceType = "MESSAGE", ResourceId = messageId });
         await store.SaveAsync(ct);
         return new(report.ReportId, messageId, report.Category, report.Status, report.CreatedAt);
     }
@@ -1527,7 +1532,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             || resourceType is not (null or "PROFILE" or "REQUEST" or "MESSAGE") || resourceId?.Length > 64 || (resourceId is not null && resourceType is null))
             throw new DomainException("MEMBER_REPORT_INVALID");
         // Any profile row counts, so a member who blocked or hid from the reporter can still be reported without revealing it.
-        if (!store.Profiles.Any(x => x.MemberId == reportedMemberId)) throw new DomainException("PROFILE_NOT_FOUND", 404);
+        var communityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
+        if (!store.Profiles.Any(x => x.MemberId == reportedMemberId)
+            || MemberCommunity(reportedMemberId) != communityId) throw new DomainException("PROFILE_NOT_FOUND", 404);
         // A named resource must belong to the reported member and involve the reporter.
         var resourceValid = (resourceType, resourceId) switch
         {
@@ -1544,7 +1551,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (open) throw new DomainException("REPORT_ALREADY_OPEN", 409);
         var report = new MemberReport { ReporterMemberId = memberId, ReportedMemberId = reportedMemberId, ResourceType = resourceType ?? "PROFILE", ResourceId = resourceId ?? reportedMemberId, Category = category, Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim() };
         store.Add(report);
-        store.Add(new ModerationCase { SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = reportedMemberId, ResourceType = report.ResourceType, ResourceId = report.ResourceId });
+        store.Add(new ModerationCase { CommunityId = communityId, SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = reportedMemberId, ResourceType = report.ResourceType, ResourceId = report.ResourceId });
         await store.SaveAsync(ct);
         return new(report.ReportId, report.Category, report.Status, report.CreatedAt);
     }
@@ -1621,7 +1628,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var isDelete = request.RequestType == "DELETE";
         if (isDelete && store.PrivacyRequests.Any(x => x.MemberId == memberId && x.RequestType == "DELETE" && OpenPrivacyStatuses.Contains(x.Status)))
             throw new DomainException("PRIVACY_REQUEST_ALREADY_OPEN", 409);
-        var row = new PrivacyRequest { MemberId = memberId, RequestType = request.RequestType, DueAt = DateTimeOffset.UtcNow.AddDays(30) };
+        var row = new PrivacyRequest { MemberId = memberId, CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), RequestType = request.RequestType, DueAt = DateTimeOffset.UtcNow.AddDays(30) };
         store.Add(row);
         if (isDelete) StartDeletion(memberId);
         AddChange(memberId, "PRIVACY_REQUEST", row.PrivacyRequestId, "UPSERT", new { row.PrivacyRequestId, row.RequestType, row.Status, row.CreatedAt, row.DueAt });
@@ -1698,7 +1705,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
         // The export itself is recorded as a completed EXPORT request, so it is part of this file too. The database
         // completes a request only once each domain task is completed with evidence, so the tasks are saved first.
-        var record = new PrivacyRequest { MemberId = memberId, RequestType = "EXPORT", Status = "PROCESSING", VerifiedAt = now, DueAt = now };
+        var record = new PrivacyRequest { MemberId = memberId, CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), RequestType = "EXPORT", Status = "PROCESSING", VerifiedAt = now, DueAt = now };
         store.Add(record);
         foreach (var domain in ExportDomains)
             store.Add(new PrivacyRequestTask { PrivacyRequestId = record.PrivacyRequestId, DomainCode = domain, ActionType = "EXPORT", Status = "COMPLETED", AttemptCount = 1, EvidenceCode = "CORE_SELF_SERVICE_EXPORT", StartedAt = now, CompletedAt = now });
