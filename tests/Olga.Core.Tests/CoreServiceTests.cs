@@ -446,7 +446,10 @@ public sealed class CoreServiceTests
     [Fact]
     public async Task Reporting_a_member_opens_a_report_and_an_admin_case_next_to_message_reports()
     {
-        await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
+        await using var db = Db();
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B");
+        await db.SaveChangesAsync();
         var service = Service(db);
         var conversationId = await ConnectAsync(service, "A", "B");
         await service.SendMessageAsync("B", conversationId, new("r1", "Spam link"), "rep-m1", default);
@@ -467,6 +470,7 @@ public sealed class CoreServiceTests
     public async Task Member_report_rules_self_duplicate_resource_and_reopen_after_closing()
     {
         await using var db = Db(); SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B", "C");
         db.MemberProfiles.Add(new MemberProfile { MemberId = "C", DisplayName = "C", Status = "ACTIVE" });
         await db.SaveChangesAsync();
         var service = Service(db);
@@ -762,7 +766,10 @@ public sealed class CoreServiceTests
     [Fact]
     public async Task Reporting_a_message_opens_one_report_and_moderation_case_even_after_blocking()
     {
-        await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
+        await using var db = Db();
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B");
+        await db.SaveChangesAsync();
         var service = Service(db);
         var conversationId = await ConnectAsync(service, "A", "B");
         await service.SendMessageAsync("A", conversationId, new("p1", "Rude"), "rep-m1", default);
@@ -1145,7 +1152,7 @@ public sealed class CoreServiceTests
     public async Task Delete_request_takes_the_member_out_of_the_product_straight_away()
     {
         await using var db = Db();
-        var service = await DeletionSetupAsync(db);
+        var service = await CommitSetupAsync(db);
         var commit = await service.CreateConnectionRequestAsync("A", Commit("B"), "commit-1", default);
 
         var request = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
@@ -1215,7 +1222,7 @@ public sealed class CoreServiceTests
     public async Task Member_can_read_their_privacy_requests_and_cannot_open_a_second_deletion()
     {
         await using var db = Db();
-        var service = await DeletionSetupAsync(db);
+        var service = await CommitSetupAsync(db);
         var first = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
 
         await AssertCode("PRIVACY_REQUEST_ALREADY_OPEN", 409, () => service.CreatePrivacyRequestAsync("A", new("DELETE"), default));
@@ -1229,7 +1236,7 @@ public sealed class CoreServiceTests
     public async Task Rejecting_a_deletion_request_restores_the_member()
     {
         await using var db = Db();
-        var service = await DeletionSetupAsync(db);
+        var service = await CommitSetupAsync(db);
         var request = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
 
         await new AdminService(db).SetPrivacyRequestStatusAsync(request.PrivacyRequestId, new("REJECTED"), default);
@@ -1284,17 +1291,10 @@ public sealed class CoreServiceTests
         Assert.Empty(db.MemberPrivacyRequests);
     }
 
-    private static async Task<CoreService> DeletionSetupAsync(CoreDbContext db)
-    {
-        var service = await CommitSetupAsync(db);
-        db.MemberAccounts.AddRange(new MemberAccount { MemberId = "A", CommunityId = "olga" }, new MemberAccount { MemberId = "B", CommunityId = "olga" });
-        await db.SaveChangesAsync();
-        return service;
-    }
-
     private static async Task<CoreService> CommitSetupAsync(CoreDbContext db, params string[] others)
     {
         SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, new[] { "A", "B" }.Concat(others).ToArray());
         await db.SaveChangesAsync();
         db.MemberProfiles.Single(x => x.MemberId == "A").Headline = "A headline";
         db.MemberProfiles.Single(x => x.MemberId == "A").Sector = "SALES";
@@ -1860,6 +1860,9 @@ public sealed class CoreServiceTests
             new ConsentPolicy { PolicyId = "matching-v1", PurposeCode = "MATCHING", Version = "1", ContentHash = new string('1', 64), EffectiveFrom = DateTimeOffset.UtcNow.AddDays(-1) });
         db.EventRecords.Add(new EventRecord { EventId = "E", Name = "Event", StartsAt = DateTimeOffset.UtcNow.AddHours(-1), EndsAt = DateTimeOffset.UtcNow.AddDays(1), LiveModeEnabled = true });
     }
+
+    private static void SeedCommunityAccounts(CoreDbContext db, params string[] memberIds) =>
+        db.MemberAccounts.AddRange(memberIds.Select(id => new MemberAccount { MemberId = id, CommunityId = "olga" }));
 
     [Theory]
     [InlineData("jpeg", null, "image/jpeg")]

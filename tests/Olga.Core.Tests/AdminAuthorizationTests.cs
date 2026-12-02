@@ -57,11 +57,11 @@ public sealed class AdminAuthorizationTests(WebApplicationFactory<Program> facto
             builder.ConfigureServices(services => services
                 .AddAuthentication(options =>
                 {
-                    options.DefaultAuthenticateScheme = TestAuthenticationHandler.Scheme;
-                    options.DefaultChallengeScheme = TestAuthenticationHandler.Scheme;
-                    options.DefaultForbidScheme = TestAuthenticationHandler.Scheme;
+                    options.DefaultAuthenticateScheme = TestAuthenticationHandler.TestSchemeName;
+                    options.DefaultChallengeScheme = TestAuthenticationHandler.TestSchemeName;
+                    options.DefaultForbidScheme = TestAuthenticationHandler.TestSchemeName;
                 })
-                .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationHandler.Scheme, _ => { }));
+                .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationHandler.TestSchemeName, _ => { }));
         }).CreateClient();
 
         using var response = await client.GetAsync("/v1/admin/context");
@@ -78,16 +78,18 @@ public sealed class AdminAuthorizationTests(WebApplicationFactory<Program> facto
             builder.ConfigureServices(services => services
                 .AddAuthentication(options =>
                 {
-                    options.DefaultAuthenticateScheme = TestAuthenticationHandler.Scheme;
-                    options.DefaultChallengeScheme = TestAuthenticationHandler.Scheme;
-                    options.DefaultForbidScheme = TestAuthenticationHandler.Scheme;
+                    options.DefaultAuthenticateScheme = TestAuthenticationHandler.TestSchemeName;
+                    options.DefaultChallengeScheme = TestAuthenticationHandler.TestSchemeName;
+                    options.DefaultForbidScheme = TestAuthenticationHandler.TestSchemeName;
                 })
-                .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationHandler.Scheme, _ => { }));
+                .AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationHandler.TestSchemeName, _ => { }));
         });
         using (var scope = app.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<CoreDbContext>();
-            db.Communities.Add(new Community { CommunityId = "other", Name = "Other" });
+            db.Communities.AddRange(
+                new Community { CommunityId = "olga", Name = "OLGA" },
+                new Community { CommunityId = "other", Name = "Other" });
             db.AdminPrincipals.Add(new AdminPrincipal
             {
                 AdminPrincipalId = "adm_test",
@@ -106,7 +108,7 @@ public sealed class AdminAuthorizationTests(WebApplicationFactory<Program> facto
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         using var verifyScope = app.Services.CreateScope();
-        var audit = Assert.Single(verifyScope.ServiceProvider.GetRequiredService<CoreDbContext>().AuditEvents.Where(value => value.Action == "ADMIN_OPERATION_DENIED"));
+        var audit = Assert.Single(verifyScope.ServiceProvider.GetRequiredService<CoreDbContext>().AuditEvents, value => value.Action == "ADMIN_OPERATION_DENIED");
         Assert.Equal("DENIED", audit.Outcome);
     }
 }
@@ -116,13 +118,13 @@ internal sealed class TestAuthenticationHandler(
     ILoggerFactory logger,
     UrlEncoder encoder) : AuthenticationHandler<AuthenticationSchemeOptions>(options, logger, encoder)
 {
-    public const string Scheme = "AdminAuthorizationTest";
+    public const string TestSchemeName = "AdminAuthorizationTest";
 
     protected override Task<AuthenticateResult> HandleAuthenticateAsync()
     {
         var claims = new List<Claim> { new("scp", "access_as_user"), new("oid", "test-user"), new("tid", "test-tenant") };
         if (Request.Headers.TryGetValue("X-Test-Admin-Role", out var role)) claims.Add(new Claim("roles", role.ToString()));
-        var identity = new ClaimsIdentity(claims, Scheme);
-        return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme)));
+        var identity = new ClaimsIdentity(claims, Scheme.Name);
+        return Task.FromResult(AuthenticateResult.Success(new AuthenticationTicket(new ClaimsPrincipal(identity), Scheme.Name)));
     }
 }
