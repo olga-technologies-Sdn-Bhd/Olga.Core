@@ -148,6 +148,7 @@ public sealed class ProfileImageProcessor(CoreDbContext db, IProfileImageStorage
         db.ModerationCases.Add(new ModerationCase
         {
             ModerationCaseId = caseId,
+            CommunityId = await db.MemberAccounts.Where(value => value.MemberId == row.MemberId).Select(value => value.CommunityId).SingleAsync(ct),
             SourceType = "AUTOMATED_SCAN",
             SourceId = row.ImageId,
             SubjectMemberId = row.MemberId,

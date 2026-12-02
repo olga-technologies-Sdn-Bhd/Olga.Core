@@ -107,7 +107,7 @@ public sealed class SciAdminService(ISciAdminRepository repository) : ISciAdminS
     }
 
     private static void EnsureAdmin(SciAdminActor actor)
-    { if (!actor.Roles.Contains("Olga.Admin")) throw new DomainException("ADMIN_FORBIDDEN", 403); }
+    { if (!actor.Roles.Contains("Olga.PlatformAdmin")) throw new DomainException("ADMIN_FORBIDDEN", 403); }
 
     private static void EnsureCanRequest(SciAdminActor actor, string changeType)
     {
