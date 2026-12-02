@@ -21,13 +21,13 @@ public interface IAdminEventService
     Task<AdminEventResponse> CancelEventAsync(string eventId, CancellationToken ct);
     Task<AdminEventResponse> UpdateMatchingPolicyAsync(string eventId, AdminEventMatchingPolicyUpdateRequest request, CancellationToken ct);
     Task<IReadOnlyList<AdminAttendeeResponse>> GetAttendeesAsync(string eventId, CancellationToken ct);
-    Task<RegistrationResponse> CheckInAsync(string eventId, string memberId, CancellationToken ct);
     // What the venue QR code holds, for members to check themselves in.
     Task<AdminEventCheckInQrResponse> GetCheckInQrAsync(string eventId, CancellationToken ct);
     // Partner report: registrations, check-ins, no-shows, Commits, connections and NLP matches.
     Task<AdminEventReportResponse> GetReportAsync(string eventId, CancellationToken ct);
     // Who is live now, soonest to expire first.
     Task<IReadOnlyList<AdminLiveSessionResponse>> GetLiveSessionsAsync(string communityId, string eventId, CancellationToken ct);
+    Task<IReadOnlyList<AdminLiveSessionResponse>> GetLiveSessionsAsync(string eventId, CancellationToken ct);
     // Same effect as the member stopping Live Mode.
     Task EndLiveSessionAsync(string communityId, string eventId, string memberId, CancellationToken ct);
     Task<IReadOnlyList<AdminVenueResponse>> GetVenuesAsync(string communityId, CancellationToken ct);
@@ -206,8 +206,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
     public Task<IReadOnlyList<AdminAttendeeResponse>> GetAttendeesAsync(string communityId, string eventId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        _ = FindEvent(communityId, eventId);
-        var evt = FindEvent(eventId);
+        var evt = FindEvent(communityId, eventId);
         var now = DateTimeOffset.UtcNow;
         var registrations = store.Registrations.Where(x => x.EventId == eventId).OrderByDescending(x => x.RegisteredAt).ToArray();
         var memberIds = registrations.Select(x => x.MemberId).ToArray();
@@ -248,6 +247,16 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         if (row.Status != "REGISTERED") throw new DomainException("EVENT_REGISTRATION_STATE_CONFLICT", 409);
 
         MarkCheckedIn(store, evt, row);
+        store.Add(new AuditEvent
+        {
+            ActorId = actorId,
+            CommunityId = evt.CommunityId,
+            Action = "EVENT_ATTENDEE_CHECKED_IN",
+            ResourceType = "EVENT",
+            ResourceId = eventId,
+            CorrelationId = correlationId,
+            OccurredAt = row.UpdatedAt
+        });
         await store.SaveAsync(ct);
         return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
     }
@@ -277,24 +286,12 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
             EventType = "EventRegistrationChanged.v1",
             PayloadJson = JsonSerializer.Serialize(new { event_id = eventId, member_id = memberId, status = row.Status, checked_in_at = row.CheckedInAt }, JsonOptions)
         });
-        store.Add(new AuditEvent
-        {
-            ActorId = actorId,
-            CommunityId = evt.CommunityId,
-            Action = "EVENT_ATTENDEE_CHECKED_IN",
-            ResourceType = "EVENT",
-            ResourceId = eventId,
-            CorrelationId = correlationId,
-            OccurredAt = now
-        });
-        await store.SaveAsync(ct);
-        return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
     }
 
     public Task<AdminEventCheckInQrResponse> GetCheckInQrAsync(string eventId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var evt = FindEvent(eventId);
+        var evt = FindEvent("olga", eventId);
         var protector = identityProtector ?? throw new InvalidOperationException("Check-in QR codes need the identity protector.");
         var token = protector.EventCheckInToken(evt.EventId);
         return Task.FromResult(new AdminEventCheckInQrResponse(evt.EventId, token, EventCheckIn.QrPayload(evt.EventId, token), EventCheckIn.OpensAt(evt), evt.EndsAt));
@@ -302,7 +299,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
 
     public async Task<AdminEventReportResponse> GetReportAsync(string eventId, CancellationToken ct)
     {
-        var evt = FindEvent(eventId);
+        var evt = FindEvent("olga", eventId);
         var now = DateTimeOffset.UtcNow;
         var registrations = store.Registrations.Where(x => x.EventId == eventId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
             .OrderBy(x => x.RegisteredAt).ToArray();
