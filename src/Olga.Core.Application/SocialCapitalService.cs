@@ -24,6 +24,7 @@ public interface ISocialCapitalRepository
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
     Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
+    Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct);
@@ -51,6 +52,7 @@ public interface ISocialCapitalService
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
     Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
+    Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct);
@@ -146,6 +148,15 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
 
     public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) =>
         repository.GetSciSummaryAsync(ownerMemberId, ct);
+
+    // range is 30d (default), 90d or 1y, counted in UTC days back from today inclusive.
+    public async Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct)
+    {
+        var key = string.IsNullOrWhiteSpace(range) ? "30d" : range.Trim().ToLowerInvariant();
+        var days = key switch { "30d" => 30, "90d" => 90, "1y" => 365, _ => throw new DomainException("SCI_QUERY_INVALID") };
+        var from = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1 - days);
+        return new(key, from, await repository.GetSciHistoryAsync(ownerMemberId, from, ct));
+    }
 
     public Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
     {

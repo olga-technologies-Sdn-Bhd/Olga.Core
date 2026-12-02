@@ -38,7 +38,62 @@ public sealed class SciMaintenanceWorker(
         {
             logger.LogError(exception, "SCI relationship maintenance failed; the next hourly pass will retry.");
         }
+        await SnapshotAsync(ct);
     }
+
+    // Kept apart from maintenance so a snapshot failure never rolls back the projections.
+    private async Task SnapshotAsync(CancellationToken ct)
+    {
+        try
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(ct);
+            await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            await using (var actor = new NpgsqlCommand("SELECT set_config('app.actor_id','olga_sci_maintenance',true)", connection, transaction))
+                await actor.ExecuteNonQueryAsync(ct);
+            await using (var command = new NpgsqlCommand(SnapshotSql, connection, transaction))
+                await command.ExecuteNonQueryAsync(ct);
+            await transaction.CommitAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "SCI snapshot failed; the next hourly pass will retry.");
+        }
+    }
+
+    // One row per member per hour at most: the day's first row is DAILY, later rows only when the counts changed.
+    // The ID is per member and hour, so two workers or a rerun in the same hour insert nothing extra.
+    private const string SnapshotSql = """
+        WITH now_utc AS (
+          SELECT date_trunc('day', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS day_start,
+                 to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24') AS hour_key
+        ), latest AS (
+          SELECT summary.owner_member_id, last.snapshot_bucket_at, last.sci_count, last.potential_count,
+                 last.waitlist_count, last.repository_count, last.core_count
+          FROM social.sci_summary_projection summary
+          CROSS JOIN LATERAL (
+            SELECT snapshot.snapshot_bucket_at, snapshot.sci_count, snapshot.potential_count, snapshot.waitlist_count,
+                   snapshot.repository_count, snapshot.core_count
+            FROM social.sci_snapshot snapshot
+            WHERE snapshot.owner_member_id=summary.owner_member_id
+            ORDER BY snapshot.snapshot_bucket_at DESC, snapshot.sci_snapshot_pk DESC
+            LIMIT 1) last
+        )
+        INSERT INTO social.sci_snapshot(snapshot_id, owner_member_id, snapshot_kind, snapshot_bucket_at, sci_count, potential_count,
+          waitlist_count, repository_count, core_count, projection_version, scoring_config_id)
+        SELECT 'snap_'||substr(md5(summary.owner_member_id||':'||now_utc.hour_key),1,32), summary.owner_member_id,
+          CASE WHEN latest.snapshot_bucket_at IS DISTINCT FROM now_utc.day_start THEN 'DAILY' ELSE 'CONNECTION_CHANGE' END,
+          now_utc.day_start, summary.sci_count, summary.potential_count, summary.waitlist_count, summary.repository_count,
+          summary.core_count, summary.projection_version, summary.scoring_config_id
+        FROM social.sci_summary_projection summary
+        CROSS JOIN now_utc
+        LEFT JOIN latest ON latest.owner_member_id=summary.owner_member_id
+        WHERE summary.projection_version > 0
+          AND (latest.owner_member_id IS NULL OR latest.snapshot_bucket_at IS DISTINCT FROM now_utc.day_start
+            OR (latest.sci_count, latest.potential_count, latest.waitlist_count, latest.repository_count, latest.core_count)
+               IS DISTINCT FROM (summary.sci_count, summary.potential_count, summary.waitlist_count, summary.repository_count, summary.core_count))
+        ON CONFLICT (snapshot_id) DO NOTHING
+        """;
 
     private const string MaintenanceSql = """
         UPDATE social.sci_product_config

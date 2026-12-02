@@ -246,7 +246,7 @@ app.Use(async (context, next) =>
         if (context.Request.ContentLength > requestLimit) { await Error(context, 413, "PAYLOAD_TOO_LARGE"); return; }
         var idempotencyKey = context.Request.Headers[idempotencyKeyHeader].ToString();
         // Endpoint metadata is the source of truth for replay-safe POST exceptions documented by OpenAPI.
-        if (context.Request.Path.StartsWithSegments("/v1") && !context.Request.Path.StartsWithSegments(ChatRealtime.HubPath) && !IsTypingSignal(context.Request.Path)
+        if (context.Request.Path.StartsWithSegments("/v1") && !context.Request.Path.StartsWithSegments(ChatRealtime.HubPath) && !IsTypingSignal(context.Request.Path) && !IsInvitationOpen(context.Request.Path)
             && context.GetEndpoint()?.Metadata.GetMetadata<NoIdempotencyMetadata>() is null
             && context.Request.Method is not ("GET" or "HEAD" or "OPTIONS") && (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128))
         {
@@ -354,6 +354,9 @@ memberV1.MapGet("/sci/summary", async (HttpContext c, ISocialCapitalService s, C
     return Results.Ok(value);
 })
     .WithName("GetSocialCapitalSummary").WithTags("Social capital").Produces<SciSummaryResponse>(200);
+memberV1.MapGet("/sci/history", async (HttpContext c, string? range, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetSciHistoryAsync(Member(c), range, ct)))
+    .WithName("GetSocialCapitalHistory").WithTags("Social capital").Produces<SciHistoryResponse>(200).Produces<ApiError>(400);
 memberV1.MapGet("/sci/reach-out", async (HttpContext c, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.GetReachOutAsync(Member(c), cursor, limit ?? 3, ct)))
     .WithName("GetSciReachOut").WithTags("Social capital").Produces<SciReachOutPage>(200);
@@ -503,6 +506,8 @@ memberV1.MapGet("/events/{eventId}/attendees", async (HttpContext c, string even
     .WithName("GetEventAttendees").WithTags("Events").Produces<EventAttendeesResponse>(200);
 memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.RegisterAsync(Member(c), eventId, ct)))
     .WithName("RegisterForEvent").WithTags("Events").Produces<RegistrationResponse>(200);
+memberV1.MapPost("/events/{eventId}/check-in", async (HttpContext c, string eventId, EventCheckInRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.CheckInAsync(Member(c), eventId, body, ct)))
+    .WithName("CheckInToEvent").WithTags("Events").Produces<RegistrationResponse>(200).Produces<ApiError>(400).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
 memberV1.MapPost("/events/{eventId}/live-mode", async (HttpContext c, string eventId, LiveModeRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.StartLiveModeAsync(Member(c), eventId, body, ct)))
     .WithName("StartLiveMode").WithTags("Events").Produces<LiveModeResponse>(200);
 memberV1.MapPost("/events/{eventId}/live-mode/extend", async (HttpContext c, string eventId, LiveModeExtendRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.ExtendLiveModeAsync(Member(c), eventId, body, Idempotency(c), ct)))
@@ -699,6 +704,14 @@ communityAdminV1.MapPost("/events/{eventId}/attendees/{memberId}/check-in", asyn
     .WithName("AdminCheckInEventAttendee").WithTags("Admin events").Produces<RegistrationResponse>(200);
 communityAdminV1.MapGet("/events/{eventId}/live-sessions", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
     Results.Ok(await s.GetLiveSessionsAsync(communityId, eventId, ct)))
+adminV1.MapGet("/events/{eventId}/check-in-qr", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetCheckInQrAsync(eventId, ct)))
+    .WithName("AdminGetEventCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInQrResponse>(200).Produces<ApiError>(404);
+adminV1.MapGet("/events/{eventId}/report", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetReportAsync(eventId, ct)))
+    .WithName("AdminGetEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);
+adminV1.MapGet("/events/{eventId}/report.csv", async (string eventId, IAdminEventService s, CancellationToken ct) =>
+    Results.File(System.Text.Encoding.UTF8.GetBytes(EventCheckIn.ToCsv(await s.GetReportAsync(eventId, ct))), "text/csv; charset=utf-8", $"olga-event-report-{eventId}.csv"))
+    .WithName("AdminDownloadEventReportCsv").WithTags("Admin events").Produces<string>(200, "text/csv").Produces<ApiError>(404);
+adminV1.MapGet("/events/{eventId}/live-sessions", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetLiveSessionsAsync(eventId, ct)))
     .WithName("AdminListLiveSessions").WithTags("Admin events").Produces<IReadOnlyList<AdminLiveSessionResponse>>(200);
 communityAdminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async (HttpContext c, string communityId, string eventId, string memberId, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
@@ -832,6 +845,10 @@ static bool IsChatAttachmentUpload(PathString path) =>
 // POST /v1/conversations/{id}/typing: an ephemeral realtime signal.
 static bool IsTypingSignal(PathString path) =>
     path.StartsWithSegments("/v1/conversations", out var rest) && rest.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries) is [_, "typing"];
+
+// POST /v1/invitations/{token}/open: only flips APPROVED to OPENED once, so a replay is harmless.
+static bool IsInvitationOpen(PathString path) =>
+    path.StartsWithSegments("/v1/invitations", out var rest) && rest.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries) is [_, "open"];
 
 string Idempotency(HttpContext context) => context.Request.Headers[idempotencyKeyHeader].ToString();
 

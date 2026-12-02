@@ -98,6 +98,10 @@ public sealed record SciSummaryResponse(
     SciGoalResponse? Goal,
     string ETag);
 
+// One point per UTC day that has data: the last snapshot of that day, and today's live summary.
+public sealed record SciHistoryPoint(DateOnly Date, int SciCount, int PotentialCount);
+public sealed record SciHistoryResponse(string Range, DateOnly From, IReadOnlyList<SciHistoryPoint> Points);
+
 public sealed record SciReachOutResponse(
     string RecommendationId,
     string LinkId,

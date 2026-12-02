@@ -114,6 +114,87 @@ public sealed class AdminEventServiceTests
         Assert.Single(db.EventMatchingPolicies, x => x.EventId == draft.EventId && x.Status == "ACTIVE");
     }
 
+    private static readonly AesIdentityProtector Protector = new(new byte[32]);
+
+    private static async Task<AdminEventService> PilotEventAsync(CoreDbContext db, DateTimeOffset startsAt, DateTimeOffset endsAt)
+    {
+        db.EventRecords.Add(new EventRecord { EventId = "E", Name = "Afterworks", StartsAt = startsAt, EndsAt = endsAt });
+        db.EventRecords.Add(new EventRecord { EventId = "F", Name = "Other", StartsAt = startsAt, EndsAt = endsAt });
+        foreach (var id in new[] { "A", "B", "C" }) db.MemberProfiles.Add(new MemberProfile { MemberId = id, DisplayName = id, Status = "ACTIVE" });
+        db.EventRegistrations.Add(new EventRegistration { EventId = "E", MemberId = "A" });
+        db.EventRegistrations.Add(new EventRegistration { EventId = "E", MemberId = "B" });
+        db.EventRegistrations.Add(new EventRegistration { EventId = "E", MemberId = "C", Status = "CANCELLED" });
+        await db.SaveChangesAsync();
+        return new AdminEventService(db, Protector);
+    }
+
+    [Fact]
+    public async Task Member_checks_in_with_the_venue_QR_and_a_repeat_scan_changes_nothing()
+    {
+        await using var db = Db();
+        var admin = await PilotEventAsync(db, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddHours(3));
+        var core = new CoreService(db, Protector);
+
+        var qr = await admin.GetCheckInQrAsync("E", default);
+        var first = await core.CheckInAsync("A", "E", new(qr.Token), default);
+        var again = await core.CheckInAsync("A", "E", new(qr.Token), default);
+
+        Assert.Equal($"olga://check-in?event_id=E&token={qr.Token}", qr.QrPayload);
+        Assert.Equal(22, qr.Token.Length);
+        Assert.Equal(("CHECKED_IN", first.CheckedInAt), (again.Status, again.CheckedInAt));
+        Assert.Single(db.OutboxEvents, x => x.EventType == "EventRegistrationChanged.v1");
+        var otherEvent = (await admin.GetCheckInQrAsync("F", default)).Token;
+        foreach (var token in new[] { "", "wrong", otherEvent })
+            Assert.Equal("CHECK_IN_TOKEN_INVALID", (await Assert.ThrowsAsync<DomainException>(() => core.CheckInAsync("B", "E", new(token), default))).Code);
+        var stranger = await Assert.ThrowsAsync<DomainException>(() => core.CheckInAsync("C", "E", new(qr.Token), default));
+        Assert.Equal(("EVENT_REGISTRATION_REQUIRED", 403), (stranger.Code, stranger.StatusCode));
+    }
+
+    [Theory]
+    [InlineData(3, 6, "CHECK_IN_NOT_OPEN")]
+    [InlineData(-6, -1, "CHECK_IN_CLOSED")]
+    public async Task Self_check_in_only_works_from_two_hours_before_start_until_the_end(int startHours, int endHours, string code)
+    {
+        await using var db = Db();
+        var admin = await PilotEventAsync(db, DateTimeOffset.UtcNow.AddHours(startHours), DateTimeOffset.UtcNow.AddHours(endHours));
+        var token = (await admin.GetCheckInQrAsync("E", default)).Token;
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => new CoreService(db, Protector).CheckInAsync("A", "E", new(token), default));
+
+        Assert.Equal((code, 409), (error.Code, error.StatusCode));
+        Assert.Equal("REGISTERED", db.EventRegistrations.Single(x => x.MemberId == "A").Status);
+    }
+
+    [Fact]
+    public async Task Partner_report_counts_check_ins_no_shows_commits_and_connections_and_exports_csv()
+    {
+        await using var db = Db();
+        var admin = await PilotEventAsync(db, DateTimeOffset.UtcNow.AddHours(-5), DateTimeOffset.UtcNow.AddHours(-1));
+        db.EventRegistrations.Single(x => x.MemberId == "A").Status = "CHECKED_IN";
+        db.MemberProfiles.Single(x => x.MemberId == "B").DisplayName = "=HYPERLINK(\"x\")";
+        db.SocialConnectionRequests.AddRange(
+            new ConnectionRequest { RequestId = "r1", SenderMemberId = "A", RecipientMemberId = "B", ContextId = "E", Status = "ACCEPTED", ExpiresAt = DateTimeOffset.UtcNow },
+            new ConnectionRequest { RequestId = "r2", SenderMemberId = "B", RecipientMemberId = "A", ContextId = "E", ExpiresAt = DateTimeOffset.UtcNow },
+            new ConnectionRequest { RequestId = "r3", SenderMemberId = "A", RecipientMemberId = "C", ExpiresAt = DateTimeOffset.UtcNow.AddDays(1) });
+        db.SocialConnections.Add(new Connection { MemberLowId = "A", MemberHighId = "B", AcceptedRequestId = "r1" });
+        await db.SaveChangesAsync();
+
+        var report = await admin.GetReportAsync("E", default);
+        var attendees = await admin.GetAttendeesAsync("E", default);
+        var csv = EventCheckIn.ToCsv(report).Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+
+        Assert.Equal((true, 2, 1, 1, 2, 1, (int?)null), (report.Ended, report.Registrations, report.CheckIns, report.NoShows, report.CommitsSent, report.ConnectionsMade, report.Matches));
+        var a = report.Attendees.Single(x => x.MemberId == "A");
+        Assert.Equal(("CHECKED_IN", 1, 1, 1), (a.Attendance, a.CommitsSent, a.CommitsReceived, a.ConnectionsMade));
+        Assert.Equal("NO_SHOW", report.Attendees.Single(x => x.MemberId == "B").Attendance);
+        Assert.DoesNotContain(report.Attendees, x => x.MemberId == "C");
+        Assert.True(attendees.Single(x => x.MemberId == "B").NoShow);
+        Assert.False(attendees.Single(x => x.MemberId == "A").NoShow);
+        Assert.Equal(3, csv.Length);
+        Assert.StartsWith("member_id,display_name,headline,attendance,", csv[0]);
+        Assert.StartsWith("B,\"'=HYPERLINK(\"\"x\"\")\",,NO_SHOW,", csv.Single(x => x.StartsWith("B,")));
+    }
+
     [Fact]
     public async Task Admin_can_configure_check_in_and_check_in_a_registered_attendee_idempotently()
     {

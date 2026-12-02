@@ -67,6 +67,8 @@ public interface ICoreStore
     Task<IReadOnlyList<MatchScore>> GetMatchScoresAsync(long[] matchResultIds, CancellationToken ct);
     // Reads the member's own nlp.nlp_intent rows; empty when the store has no NLP data.
     Task<IReadOnlyList<ExportIntent>> GetMemberIntentsAsync(string memberId, CancellationToken ct);
+    // Distinct eligible NLP match pairs found in an event; null when the store has no NLP data or no read access.
+    Task<IReadOnlyList<(string RequesterId, string CandidateId)>?> GetEventMatchPairsAsync(string eventId, CancellationToken ct);
 }
 
 public sealed record ConnectedContactSeed(
@@ -102,6 +104,7 @@ public interface ICoreService
     // memberId is optional: when supplied, each event carries registration state for that member.
     Task<IReadOnlyList<EventResponse>> GetEventsAsync(string? memberId, CancellationToken ct);
     Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct);
+    Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct);
     Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct);
     Task<LiveModeResponse> StartLiveModeAsync(string memberId, string eventId, LiveModeRequest request, CancellationToken ct);
     Task StopLiveModeAsync(string memberId, string eventId, CancellationToken ct);
@@ -189,6 +192,8 @@ public interface IIdentityProtector
     string UnprotectContactLabel(string ownerMemberId, string contactRecordId, byte[] ciphertext);
     byte[] ProtectContactField(string ownerMemberId, string contactRecordId, string fieldName, string value);
     string CreateInvitationToken(string ownerMemberId, string batchId, string linkId, string idempotencyKey);
+    // The secret half of an event's venue QR code; only the server can make or check it.
+    string EventCheckInToken(string eventId);
     // SubjectHash is the token's keyed fingerprint; DisplayHint is empty.
     ProtectedIdentity ProtectPushToken(string deviceId, string provider, string token);
     string Unprotect(string memberId, string provider, byte[] ciphertext);
@@ -935,6 +940,25 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
     }
 
+    // The member scans the venue QR code. A repeat scan returns the same check-in, even after the window closes.
+    public async Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct)
+    {
+        var evt = FindEventFor(memberId, eventId);
+        EnsureNotDeletionPending(memberId);
+        var expected = System.Text.Encoding.UTF8.GetBytes(identityProtector.EventCheckInToken(evt.EventId));
+        var given = System.Text.Encoding.UTF8.GetBytes(request.Token?.Trim() ?? "");
+        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expected, given)) throw new DomainException("CHECK_IN_TOKEN_INVALID");
+        var row = store.Registrations.SingleOrDefault(x => x.EventId == eventId && x.MemberId == memberId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
+            ?? throw new DomainException("EVENT_REGISTRATION_REQUIRED", 403);
+        if (row.Status == "CHECKED_IN") return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
+        var now = DateTimeOffset.UtcNow;
+        if (now < EventCheckIn.OpensAt(evt)) throw new DomainException("CHECK_IN_NOT_OPEN", 409);
+        if (evt.EndsAt <= now) throw new DomainException("CHECK_IN_CLOSED", 409);
+        AdminEventService.MarkCheckedIn(store, evt, row);
+        await store.SaveAsync(ct);
+        return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
+    }
+
     public async Task<LiveModeResponse> StartLiveModeAsync(string memberId, string eventId, LiveModeRequest request, CancellationToken ct)
     {
         var evt = FindEventFor(memberId, eventId);
@@ -1106,7 +1130,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         var now = DateTimeOffset.UtcNow;
         var rows = store.ConnectionRequests
-            .Where(x => x.RecipientMemberId == memberId && x.Status == "PENDING" && x.ExpiresAt > now && x.ContextId != null && (eventId == null || x.ContextId == eventId))
+            .Where(x => x.RecipientMemberId == memberId && x.Status == "PENDING" && x.ExpiresAt > now && (eventId == null || x.ContextId == eventId))
             .OrderByDescending(x => x.CreatedAt).Take(100).ToArray();
         var senders = rows.Select(x => x.SenderMemberId).Distinct().ToArray();
         var blocked = BlockedAmong(memberId, senders);
@@ -1122,7 +1146,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var profile = profiles.GetValueOrDefault(x.SenderMemberId);
             // A score counts only when it is this sender's match for this recipient.
             var score = x.MatchResultId is { } id && scores.TryGetValue(id, out var s) && s.RequesterId == x.SenderMemberId && s.CandidateId == memberId ? s.Score : (decimal?)null;
-            return new IncomingCommitResponse(x.RequestId, events[x.ContextId!], PlanOf(x), new CommitSenderSummary(profile?.Headline, profile?.Sector, Score: score), x.ExpiresAt, x.CreatedAt);
+            var isCommit = x.ContextId is not null;
+            return new IncomingCommitResponse(x.RequestId, x.ContextId, isCommit ? events[x.ContextId!] : null, isCommit ? PlanOf(x) : null,
+                new CommitSenderSummary(profile?.Headline, profile?.Sector, Score: score), x.ExpiresAt, x.CreatedAt, isCommit ? null : x.Note);
         }).ToArray();
     }
 
@@ -1131,7 +1157,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         ct.ThrowIfCancellationRequested();
         var now = DateTimeOffset.UtcNow;
         var rows = store.ConnectionRequests
-            .Where(x => x.SenderMemberId == memberId && x.ContextId != null && (eventId == null || x.ContextId == eventId))
+            .Where(x => x.SenderMemberId == memberId && (eventId == null || x.ContextId == eventId))
             .OrderByDescending(x => x.CreatedAt).Take(100).ToArray();
         var events = CommitEvents(rows);
         var profiles = ActiveProfiles(rows.Select(x => x.RecipientMemberId));
@@ -1147,8 +1173,10 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var accepted = x.Status == "ACCEPTED";
             // DECLINED is reported exactly like PENDING, then EXPIRED once the room closes.
             var status = accepted ? "ACCEPTED" : x.Status is "PENDING" or "DECLINED" && x.ExpiresAt > now ? "PENDING" : "EXPIRED";
-            return new OutgoingCommitResponse(x.RequestId, events[x.ContextId!], PlanOf(x), new CommitRecipientSummary(profile?.Headline, profile?.Sector, accepted ? profile?.DisplayName : null),
-                status, x.ExpiresAt, x.CreatedAt, accepted ? conversations.GetValueOrDefault(x.RequestId) : null);
+            var isCommit = x.ContextId is not null;
+            return new OutgoingCommitResponse(x.RequestId, x.ContextId, isCommit ? events[x.ContextId!] : null, isCommit ? PlanOf(x) : null,
+                new CommitRecipientSummary(profile?.Headline, profile?.Sector, accepted ? profile?.DisplayName : null),
+                status, x.ExpiresAt, x.CreatedAt, accepted ? conversations.GetValueOrDefault(x.RequestId) : null, isCommit ? null : x.Note);
         }).ToArray();
         return Task.FromResult(result);
     }
@@ -1168,7 +1196,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         {
             row.Status = "DECLINED"; row.RespondedAt = DateTimeOffset.UtcNow; row.UpdatedAt = row.RespondedAt.Value;
             await store.SaveAsync(ct);
-            return isCommit ? null : new("", row.SenderMemberId, row.Status, "");
+            // No body for any decline, so a general request's sender stays as anonymous as a Commit's.
+            return null;
         }
         var accepted = await AcceptAsync(memberId, row, requestId, idempotencyKey, ct);
         // Names are revealed from the moment of Accept.
@@ -1234,9 +1263,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return BlockAsync(memberId, new(commit.SenderMemberId), ct);
     }
 
-    // Any status counts, so a declined, expired or accepted Commit can still be reported or blocked.
+    // Any status counts, so a declined, expired or accepted Commit can still be reported or blocked; so can a general request.
     private ConnectionRequest RequireIncomingCommit(string memberId, string requestId) =>
-        store.ConnectionRequests.SingleOrDefault(x => x.RequestId == requestId && x.RecipientMemberId == memberId && x.ContextId != null) ?? throw new DomainException("COMMIT_NOT_FOUND", 404);
+        store.ConnectionRequests.SingleOrDefault(x => x.RequestId == requestId && x.RecipientMemberId == memberId) ?? throw new DomainException("COMMIT_NOT_FOUND", 404);
 
     public Task<IReadOnlyList<BlockedMemberResponse>> GetBlocksAsync(string memberId, CancellationToken ct)
     {
@@ -1795,7 +1824,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     private bool IsAttending(string eventId, string memberId) => store.Registrations.Any(x => x.EventId == eventId && x.MemberId == memberId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"));
     private Dictionary<string, CommitEventSummary> CommitEvents(ConnectionRequest[] rows)
     {
-        var ids = rows.Select(x => x.ContextId!).Distinct().ToArray();
+        var ids = rows.Where(x => x.ContextId != null).Select(x => x.ContextId!).Distinct().ToArray();
         var names = store.Events.Where(x => ids.Contains(x.EventId)).ToDictionary(x => x.EventId, x => x.Name);
         return ids.ToDictionary(id => id, id => new CommitEventSummary(id, names.GetValueOrDefault(id, "")));
     }

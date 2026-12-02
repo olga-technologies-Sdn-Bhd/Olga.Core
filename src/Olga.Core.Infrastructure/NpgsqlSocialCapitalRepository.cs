@@ -245,12 +245,12 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
             """, connection, transaction))
         { Add(request,"request_id",requestId); Add(request,"sender_member_id",recipientMemberId); Add(request,"recipient_member_id",senderMemberId); await request.ExecuteNonQueryAsync(ct); }
         await using (var update = new NpgsqlCommand("""
-            UPDATE social.invitation i SET status='ACCEPTED', accepted_at=COALESCE(accepted_at,CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP
+            UPDATE social.invitation i SET status='ACCEPTED', accepted_at=COALESCE(i.accepted_at,CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP
             FROM social.contact_link l
             WHERE i.invitation_id=@invitation_id AND l.contact_link_pk=i.contact_link_pk
               AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id);
             UPDATE social.contact_link l SET contact_member_id=@recipient_member_id,
-              lifecycle_state='JOINED', joined_at=COALESCE(joined_at,CURRENT_TIMESTAMP),
+              lifecycle_state='JOINED', joined_at=COALESCE(l.joined_at,CURRENT_TIMESTAMP),
               last_transition_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
             FROM social.invitation i WHERE i.invitation_id=@invitation_id AND i.contact_link_pk=l.contact_link_pk
               AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id)
@@ -302,6 +302,31 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         }
         var page = rows.Take(limit).ToArray();
         return new(page.Select(x => x.Value).ToArray(), rows.Count > limit ? EncodeSciCursor(page[^1].ScoreKey, page[^1].ProjectionId) : null);
+    }
+
+    public async Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        // The last snapshot of each UTC day; today's point is the live summary, so the line ends where the ring is.
+        await using var command = new NpgsqlCommand("""
+            SELECT DISTINCT ON (day) day, sci_count, potential_count
+            FROM (
+                SELECT (snapshot_bucket_at AT TIME ZONE 'UTC')::date AS day, sci_count, potential_count, captured_at, 0 AS live
+                FROM social.sci_snapshot
+                WHERE owner_member_id=@owner_member_id AND snapshot_bucket_at >= @from
+                UNION ALL
+                SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date, sci_count, potential_count, CURRENT_TIMESTAMP, 1
+                FROM social.sci_summary_projection
+                WHERE owner_member_id=@owner_member_id AND projection_version > 0
+            ) points
+            ORDER BY day, live DESC, captured_at DESC
+            """, connection);
+        Add(command, "owner_member_id", ownerMemberId);
+        command.Parameters.Add("from", NpgsqlDbType.TimestampTz).Value = new DateTimeOffset(from.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        var points = new List<SciHistoryPoint>();
+        while (await reader.ReadAsync(ct)) points.Add(new(DateOnly.FromDateTime(reader.GetDateTime(0)), reader.GetInt32(1), reader.GetInt32(2)));
+        return points;
     }
 
     public async Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct)

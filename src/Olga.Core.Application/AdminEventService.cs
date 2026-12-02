@@ -16,6 +16,16 @@ public interface IAdminEventService
     Task<IReadOnlyList<AdminAttendeeResponse>> GetAttendeesAsync(string communityId, string eventId, CancellationToken ct);
     Task<EventStaffSummaryResponse> GetEventStaffSummaryAsync(string communityId, string eventId, CancellationToken ct);
     Task<RegistrationResponse> CheckInAsync(string communityId, string eventId, string memberId, string actorId, string correlationId, CancellationToken ct);
+    Task<AdminEventResponse> UpdateEventAsync(string eventId, AdminEventUpdateRequest request, CancellationToken ct);
+    Task<AdminEventResponse> PublishEventAsync(string eventId, CancellationToken ct);
+    Task<AdminEventResponse> CancelEventAsync(string eventId, CancellationToken ct);
+    Task<AdminEventResponse> UpdateMatchingPolicyAsync(string eventId, AdminEventMatchingPolicyUpdateRequest request, CancellationToken ct);
+    Task<IReadOnlyList<AdminAttendeeResponse>> GetAttendeesAsync(string eventId, CancellationToken ct);
+    Task<RegistrationResponse> CheckInAsync(string eventId, string memberId, CancellationToken ct);
+    // What the venue QR code holds, for members to check themselves in.
+    Task<AdminEventCheckInQrResponse> GetCheckInQrAsync(string eventId, CancellationToken ct);
+    // Partner report: registrations, check-ins, no-shows, Commits, connections and NLP matches.
+    Task<AdminEventReportResponse> GetReportAsync(string eventId, CancellationToken ct);
     // Who is live now, soonest to expire first.
     Task<IReadOnlyList<AdminLiveSessionResponse>> GetLiveSessionsAsync(string communityId, string eventId, CancellationToken ct);
     // Same effect as the member stopping Live Mode.
@@ -24,7 +34,7 @@ public interface IAdminEventService
     Task<AdminVenueResponse> CreateVenueAsync(string communityId, AdminVenueCreateRequest request, string idempotencyKey, CancellationToken ct);
 }
 
-public sealed class AdminEventService(ICoreStore store) : IAdminEventService
+public sealed class AdminEventService(ICoreStore store, IIdentityProtector? identityProtector = null) : IAdminEventService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
     private static readonly string[] EventStatuses = ["DRAFT", "PUBLISHED", "ACTIVE", "COMPLETED", "CANCELLED"];
@@ -197,6 +207,7 @@ public sealed class AdminEventService(ICoreStore store) : IAdminEventService
     {
         ct.ThrowIfCancellationRequested();
         _ = FindEvent(communityId, eventId);
+        var evt = FindEvent(eventId);
         var now = DateTimeOffset.UtcNow;
         var registrations = store.Registrations.Where(x => x.EventId == eventId).OrderByDescending(x => x.RegisteredAt).ToArray();
         var memberIds = registrations.Select(x => x.MemberId).ToArray();
@@ -205,7 +216,8 @@ public sealed class AdminEventService(ICoreStore store) : IAdminEventService
         IReadOnlyList<AdminAttendeeResponse> result = registrations.Select(x =>
         {
             var p = profiles.GetValueOrDefault(x.MemberId);
-            return new AdminAttendeeResponse(x.MemberId, p?.DisplayName ?? x.MemberId, p?.Headline, x.Status, x.RegisteredAt, x.CheckedInAt, live.Contains(x.MemberId));
+            return new AdminAttendeeResponse(x.MemberId, p?.DisplayName ?? x.MemberId, p?.Headline, x.Status, x.RegisteredAt, x.CheckedInAt, live.Contains(x.MemberId),
+                EventCheckIn.Attendance(evt, x, now) == "NO_SHOW");
         }).ToArray();
         return Task.FromResult(result);
     }
@@ -235,6 +247,16 @@ public sealed class AdminEventService(ICoreStore store) : IAdminEventService
         if (row.Status == "CHECKED_IN") return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
         if (row.Status != "REGISTERED") throw new DomainException("EVENT_REGISTRATION_STATE_CONFLICT", 409);
 
+        MarkCheckedIn(store, evt, row);
+        await store.SaveAsync(ct);
+        return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
+    }
+
+    // Shared by the admin check-in and the member's own QR check-in; the caller saves.
+    internal static void MarkCheckedIn(ICoreStore store, EventRecord evt, EventRegistration row)
+    {
+        var eventId = evt.EventId;
+        var memberId = row.MemberId;
         var now = DateTimeOffset.UtcNow;
         row.Status = "CHECKED_IN";
         row.CheckedInAt = now;
@@ -267,6 +289,43 @@ public sealed class AdminEventService(ICoreStore store) : IAdminEventService
         });
         await store.SaveAsync(ct);
         return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
+    }
+
+    public Task<AdminEventCheckInQrResponse> GetCheckInQrAsync(string eventId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var evt = FindEvent(eventId);
+        var protector = identityProtector ?? throw new InvalidOperationException("Check-in QR codes need the identity protector.");
+        var token = protector.EventCheckInToken(evt.EventId);
+        return Task.FromResult(new AdminEventCheckInQrResponse(evt.EventId, token, EventCheckIn.QrPayload(evt.EventId, token), EventCheckIn.OpensAt(evt), evt.EndsAt));
+    }
+
+    public async Task<AdminEventReportResponse> GetReportAsync(string eventId, CancellationToken ct)
+    {
+        var evt = FindEvent(eventId);
+        var now = DateTimeOffset.UtcNow;
+        var registrations = store.Registrations.Where(x => x.EventId == eventId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
+            .OrderBy(x => x.RegisteredAt).ToArray();
+        var memberIds = registrations.Select(x => x.MemberId).ToArray();
+        var profiles = store.Profiles.Where(x => memberIds.Contains(x.MemberId)).ToDictionary(x => x.MemberId);
+        // Commits are the event's connection requests; a connection is made when one of them is accepted.
+        var commits = store.ConnectionRequests.Where(x => x.ContextId == eventId).Select(x => new { x.RequestId, x.SenderMemberId, x.RecipientMemberId }).ToArray();
+        var commitIds = commits.Select(x => x.RequestId).ToArray();
+        var acceptedIds = store.Connections.Where(x => commitIds.Contains(x.AcceptedRequestId)).Select(x => x.AcceptedRequestId).ToHashSet();
+        var made = commits.Where(x => acceptedIds.Contains(x.RequestId)).ToArray();
+        var pairs = await store.GetEventMatchPairsAsync(eventId, ct);
+
+        var attendees = registrations.Select(x =>
+        {
+            var p = profiles.GetValueOrDefault(x.MemberId);
+            return new AdminEventReportAttendee(x.MemberId, p?.DisplayName, p?.Headline, EventCheckIn.Attendance(evt, x, now), x.RegisteredAt, x.CheckedInAt,
+                commits.Count(c => c.SenderMemberId == x.MemberId), commits.Count(c => c.RecipientMemberId == x.MemberId),
+                made.Count(c => c.SenderMemberId == x.MemberId || c.RecipientMemberId == x.MemberId),
+                pairs?.Count(m => m.RequesterId == x.MemberId || m.CandidateId == x.MemberId));
+        }).ToArray();
+        return new(evt.EventId, evt.Name, evt.StartsAt, evt.EndsAt, evt.EndsAt <= now, registrations.Length,
+            attendees.Count(x => x.Attendance == "CHECKED_IN"), attendees.Count(x => x.Attendance == "NO_SHOW"),
+            commits.Length, made.Length, pairs?.Count, now, attendees);
     }
 
     public Task<IReadOnlyList<AdminLiveSessionResponse>> GetLiveSessionsAsync(string communityId, string eventId, CancellationToken ct)
