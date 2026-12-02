@@ -705,14 +705,24 @@ communityAdminV1.MapPost("/events/{eventId}/attendees/{memberId}/check-in", asyn
 communityAdminV1.MapGet("/events/{eventId}/live-sessions", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
     Results.Ok(await s.GetLiveSessionsAsync(communityId, eventId, ct)))
     .WithName("AdminListCommunityLiveSessions").WithTags("Admin events").Produces<IReadOnlyList<AdminLiveSessionResponse>>(200);
-adminV1.MapGet("/events/{eventId}/check-in-qr", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetCheckInQrAsync(eventId, ct)))
+// These compatibility endpoints read from a fixed community. Apply the same assignment
+// check as community-scoped routes before resolving any event or returning its data.
+var legacyEventAdminV1 = adminV1.MapGroup("/events/{eventId}");
+legacyEventAdminV1.AddEndpointFilter(async (invocation, next) =>
+{
+    var http = invocation.HttpContext;
+    await http.RequestServices.GetRequiredService<IAdminContextService>()
+        .RequireCommunityAsync(http.User, AdminEventService.LegacyEventCommunityId, http.RequestAborted);
+    return await next(invocation);
+});
+legacyEventAdminV1.MapGet("/check-in-qr", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetCheckInQrAsync(eventId, ct)))
     .WithName("AdminGetEventCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInQrResponse>(200).Produces<ApiError>(404);
-adminV1.MapGet("/events/{eventId}/report", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetReportAsync(eventId, ct)))
+legacyEventAdminV1.MapGet("/report", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetReportAsync(eventId, ct)))
     .WithName("AdminGetEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);
-adminV1.MapGet("/events/{eventId}/report.csv", async (string eventId, IAdminEventService s, CancellationToken ct) =>
+legacyEventAdminV1.MapGet("/report.csv", async (string eventId, IAdminEventService s, CancellationToken ct) =>
     Results.File(System.Text.Encoding.UTF8.GetBytes(EventCheckIn.ToCsv(await s.GetReportAsync(eventId, ct))), "text/csv; charset=utf-8", $"olga-event-report-{eventId}.csv"))
     .WithName("AdminDownloadEventReportCsv").WithTags("Admin events").Produces<string>(200, "text/csv").Produces<ApiError>(404);
-adminV1.MapGet("/events/{eventId}/live-sessions", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetLiveSessionsAsync(eventId, ct)))
+legacyEventAdminV1.MapGet("/live-sessions", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetLiveSessionsAsync(eventId, ct)))
     .WithName("AdminListLiveSessions").WithTags("Admin events").Produces<IReadOnlyList<AdminLiveSessionResponse>>(200);
 communityAdminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async (HttpContext c, string communityId, string eventId, string memberId, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {

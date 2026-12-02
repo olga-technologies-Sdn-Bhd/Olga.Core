@@ -97,19 +97,33 @@ public sealed class AdminAuthorizationTests(WebApplicationFactory<Program> facto
                 ProviderSubjectHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("test-user"))).ToLowerInvariant(),
                 DisplayName = "Test admin"
             });
-            db.AdminCommunityAccessRows.Add(new AdminCommunityAccess { AdminPrincipalId = "adm_test", CommunityId = "olga", RoleCode = "Olga.CommunityAdmin", GrantedAt = DateTimeOffset.UtcNow });
+            db.AdminCommunityAccessRows.Add(new AdminCommunityAccess { AdminPrincipalId = "adm_test", CommunityId = "other", RoleCode = "Olga.CommunityAdmin", GrantedAt = DateTimeOffset.UtcNow });
             await db.SaveChangesAsync();
         }
         using var client = app.CreateClient();
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/admin/communities/other/stats");
-        request.Headers.Add("X-Test-Admin-Role", "Olga.CommunityAdmin");
+        string[] paths =
+        [
+            "/v1/admin/communities/olga/stats",
+            "/v1/admin/events/test-event/check-in-qr",
+            "/v1/admin/events/test-event/report",
+            "/v1/admin/events/test-event/report.csv",
+            "/v1/admin/events/test-event/live-sessions"
+        ];
+        foreach (var path in paths)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, path);
+            request.Headers.Add("X-Test-Admin-Role", "Olga.CommunityAdmin");
 
-        using var response = await client.SendAsync(request);
-
-        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
-        using var verifyScope = app.Services.CreateScope();
-        var audit = Assert.Single(verifyScope.ServiceProvider.GetRequiredService<CoreDbContext>().AuditEvents, value => value.Action == "ADMIN_OPERATION_DENIED");
-        Assert.Equal("DENIED", audit.Outcome);
+            using var response = await client.SendAsync(request);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal("COMMUNITY_NOT_FOUND", body.RootElement.GetProperty("code").GetString());
+            var correlationId = body.RootElement.GetProperty("correlation_id").GetString();
+            using var verifyScope = app.Services.CreateScope();
+            var audit = Assert.Single(verifyScope.ServiceProvider.GetRequiredService<CoreDbContext>().AuditEvents,
+                value => value.Action == "ADMIN_OPERATION_DENIED" && value.CorrelationId == correlationId);
+            Assert.Equal("DENIED", audit.Outcome);
+        }
     }
 }
 

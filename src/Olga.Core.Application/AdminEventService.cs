@@ -36,6 +36,7 @@ public interface IAdminEventService
 
 public sealed class AdminEventService(ICoreStore store, IIdentityProtector? identityProtector = null) : IAdminEventService
 {
+    public const string LegacyEventCommunityId = "olga";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
     private static readonly string[] EventStatuses = ["DRAFT", "PUBLISHED", "ACTIVE", "COMPLETED", "CANCELLED"];
 
@@ -47,7 +48,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
     public Task<AdminEventResponse> CancelEventAsync(string eventId, CancellationToken ct) => CancelEventAsync("olga", eventId, ct);
     public Task<AdminEventResponse> UpdateMatchingPolicyAsync(string eventId, AdminEventMatchingPolicyUpdateRequest request, CancellationToken ct) => UpdateMatchingPolicyAsync("olga", eventId, request, ct);
     public Task<IReadOnlyList<AdminAttendeeResponse>> GetAttendeesAsync(string eventId, CancellationToken ct) => GetAttendeesAsync("olga", eventId, ct);
-    public Task<IReadOnlyList<AdminLiveSessionResponse>> GetLiveSessionsAsync(string eventId, CancellationToken ct) => GetLiveSessionsAsync("olga", eventId, ct);
+    public Task<IReadOnlyList<AdminLiveSessionResponse>> GetLiveSessionsAsync(string eventId, CancellationToken ct) => GetLiveSessionsAsync(LegacyEventCommunityId, eventId, ct);
     public Task EndLiveSessionAsync(string eventId, string memberId, CancellationToken ct) => EndLiveSessionAsync("olga", eventId, memberId, ct);
     public Task<IReadOnlyList<AdminVenueResponse>> GetVenuesAsync(CancellationToken ct) => GetVenuesAsync("olga", ct);
     public Task<AdminVenueResponse> CreateVenueAsync(AdminVenueCreateRequest request, string idempotencyKey, CancellationToken ct) => CreateVenueAsync("olga", request, idempotencyKey, ct);
@@ -291,7 +292,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
     public Task<AdminEventCheckInQrResponse> GetCheckInQrAsync(string eventId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var evt = FindEvent("olga", eventId);
+        var evt = FindEvent(LegacyEventCommunityId, eventId);
         var protector = identityProtector ?? throw new InvalidOperationException("Check-in QR codes need the identity protector.");
         var token = protector.EventCheckInToken(evt.EventId);
         return Task.FromResult(new AdminEventCheckInQrResponse(evt.EventId, token, EventCheckIn.QrPayload(evt.EventId, token), EventCheckIn.OpensAt(evt), evt.EndsAt));
@@ -299,7 +300,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
 
     public async Task<AdminEventReportResponse> GetReportAsync(string eventId, CancellationToken ct)
     {
-        var evt = FindEvent("olga", eventId);
+        var evt = FindEvent(LegacyEventCommunityId, eventId);
         var now = DateTimeOffset.UtcNow;
         var registrations = store.Registrations.Where(x => x.EventId == eventId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
             .OrderBy(x => x.RegisteredAt).ToArray();
