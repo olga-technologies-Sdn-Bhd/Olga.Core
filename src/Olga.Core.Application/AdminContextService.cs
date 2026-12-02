@@ -86,7 +86,7 @@ public sealed class AdminContextService(ICoreStore store) : IAdminContextService
     private AdminPrincipal ResolvePrincipal(ClaimsPrincipal user)
     {
         var tenant = RequiredClaim(user, "tid");
-        var subject = user.FindFirstValue("oid") ?? user.FindFirstValue("sub") ?? throw new DomainException("ADMIN_IDENTITY_CLAIM_MISSING", 403);
+        var subject = user.FindFirst("oid")?.Value ?? user.FindFirst("sub")?.Value ?? throw new DomainException("ADMIN_IDENTITY_CLAIM_MISSING", 403);
         var subjectHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(subject))).ToLowerInvariant();
         return store.AdminPrincipals.SingleOrDefault(value =>
             value.IdentityProvider == "ENTRA" && value.ProviderTenantId == tenant && value.ProviderSubjectHash == subjectHash && value.Status == "ACTIVE")
@@ -94,5 +94,5 @@ public sealed class AdminContextService(ICoreStore store) : IAdminContextService
     }
 
     private static string RequiredClaim(ClaimsPrincipal user, string type) =>
-        user.FindFirstValue(type) ?? throw new DomainException("ADMIN_IDENTITY_CLAIM_MISSING", 403);
+        user.FindFirst(type)?.Value ?? throw new DomainException("ADMIN_IDENTITY_CLAIM_MISSING", 403);
 }
