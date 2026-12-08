@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Olga.Core.Contracts;
 using Olga.Core.Domain;
@@ -8,6 +10,11 @@ public interface ICoreStore
 {
     bool IsRelational { get; }
     IQueryable<MemberProfile> Profiles { get; }
+    IQueryable<Community> Communities { get; }
+    IQueryable<AdminPrincipal> AdminPrincipals { get; }
+    IQueryable<AdminCommunityAccess> AdminCommunityAccess { get; }
+    IQueryable<AdminEventAccess> AdminEventAccess { get; }
+    IQueryable<AuditEvent> AuditEvents { get; }
     IQueryable<MemberProfileImage> ProfileImages { get; }
     IQueryable<Sector> Sectors { get; }
     IQueryable<MemberSector> MemberSectors { get; }
@@ -140,6 +147,7 @@ public interface ICoreService
     Task<MessageReportResponse> ReportMessageAsync(string memberId, string messageId, MessageReportRequest request, CancellationToken ct);
     Task<MemberReportResponse> ReportMemberAsync(string memberId, string reportedMemberId, MemberReportRequest request, CancellationToken ct);
     Task<IReadOnlyList<MessageResponse>> GetMessagesAsync(string memberId, string conversationId, long after, int limit, CancellationToken ct);
+    Task<MessageHistoryResponse> GetMessageHistoryAsync(string memberId, string conversationId, string? cursor, int limit, CancellationToken ct);
     Task<NotificationPreferenceResponse> SetNotificationPreferenceAsync(string memberId, NotificationPreferenceRequest request, CancellationToken ct);
     // Registers or refreshes this installation for the member; with a push token, replaces the device's previous token.
     Task<DeviceResponse> RegisterDeviceAsync(string memberId, string deviceId, DeviceRegistrationRequest request, CancellationToken ct);
@@ -1420,11 +1428,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var fileAssetId = $"fil_{Hash("chat.attachment", memberId, idempotencyKey)[..32]}";
         var blobPath = ChatFiles.BlobPath(conversationId, fileAssetId);
         var existing = store.FileAssets.SingleOrDefault(x => x.FileAssetId == fileAssetId);
-        if (existing is not null)
-        {
-            if (existing.BlobPath != blobPath || existing.SizeBytes != contentLength) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
-            return new(existing.FileAssetId, existing.MediaType, existing.SizeBytes, existing.FileName);
-        }
+        if (existing is not null && (existing.BlobPath != blobPath || existing.SizeBytes != contentLength))
+            throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
 
         // Read at most one byte past the limit, so a wrong Content-Length can't push a larger file through.
         using var buffer = new MemoryStream((int)contentLength);
@@ -1436,13 +1441,20 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             if (buffer.Length > options.MaxBytes) throw new DomainException("ATTACHMENT_TOO_LARGE", 413);
         }
         var bytes = buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
+        var sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.Span)).ToLowerInvariant();
+        if (existing is not null)
+        {
+            if (existing.Sha256 != sha256) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+            return new(existing.FileAssetId, existing.MediaType, existing.SizeBytes, existing.FileName);
+        }
+
         var detected = ChatFiles.Detect(bytes.Span, declaredContentType) ?? throw new DomainException("ATTACHMENT_TYPE_INVALID", 415);
         if (bytes.Length > ChatFiles.MaxBytes(options, detected.Kind)) throw new DomainException("ATTACHMENT_TOO_LARGE", 413);
         if (detected.DurationMs > options.AudioMaxSeconds * 1000L) throw new DomainException("ATTACHMENT_TOO_LONG", 413);
 
         var safeName = ChatFiles.SafeFileName(fileName, detected);
         await (chatFileStorage ?? throw new InvalidOperationException("Chat file storage is not configured."))
-            .UploadAsync(blobPath, new MemoryStream(buffer.GetBuffer(), 0, (int)buffer.Length, writable: false), detected.MediaType, ct);
+            .UploadAsync(blobPath, new MemoryStream(buffer.GetBuffer(), 0, (int)buffer.Length, writable: false), detected.MediaType, sha256, ct);
         var now = DateTimeOffset.UtcNow;
         store.Add(new FileAsset
         {
@@ -1456,7 +1468,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             FileName = safeName,
             MediaType = detected.MediaType,
             SizeBytes = bytes.Length,
-            Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.Span)).ToLowerInvariant(),
+            Sha256 = sha256,
             ExpiresAt = now.AddHours(options.UnsentFileExpiryHours),
             CreatedAt = now,
             UpdatedAt = now
@@ -1541,7 +1553,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var report = new MemberReport { ReporterMemberId = memberId, ReportedMemberId = message.SenderMemberId, ResourceType = "MESSAGE", ResourceId = messageId, Category = category, Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim() };
         store.Add(report);
         // The admin reports list reads moderation cases, so each member report opens one.
-        store.Add(new ModerationCase { SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = message.SenderMemberId, ResourceType = "MESSAGE", ResourceId = messageId });
+        store.Add(new ModerationCase { CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = message.SenderMemberId, ResourceType = "MESSAGE", ResourceId = messageId });
         await store.SaveAsync(ct);
         return new(report.ReportId, messageId, report.Category, report.Status, report.CreatedAt);
     }
@@ -1556,7 +1568,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             || resourceType is not (null or "PROFILE" or "REQUEST" or "MESSAGE") || resourceId?.Length > 64 || (resourceId is not null && resourceType is null))
             throw new DomainException("MEMBER_REPORT_INVALID");
         // Any profile row counts, so a member who blocked or hid from the reporter can still be reported without revealing it.
-        if (!store.Profiles.Any(x => x.MemberId == reportedMemberId)) throw new DomainException("PROFILE_NOT_FOUND", 404);
+        var communityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
+        if (!store.Profiles.Any(x => x.MemberId == reportedMemberId)
+            || MemberCommunity(reportedMemberId) != communityId) throw new DomainException("PROFILE_NOT_FOUND", 404);
         // A named resource must belong to the reported member and involve the reporter.
         var resourceValid = (resourceType, resourceId) switch
         {
@@ -1573,7 +1587,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (open) throw new DomainException("REPORT_ALREADY_OPEN", 409);
         var report = new MemberReport { ReporterMemberId = memberId, ReportedMemberId = reportedMemberId, ResourceType = resourceType ?? "PROFILE", ResourceId = resourceId ?? reportedMemberId, Category = category, Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim() };
         store.Add(report);
-        store.Add(new ModerationCase { SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = reportedMemberId, ResourceType = report.ResourceType, ResourceId = report.ResourceId });
+        store.Add(new ModerationCase { CommunityId = communityId, SourceType = "MEMBER_REPORT", SourceId = report.ReportId, SubjectMemberId = reportedMemberId, ResourceType = report.ResourceType, ResourceId = report.ResourceId });
         await store.SaveAsync(ct);
         return new(report.ReportId, report.Category, report.Status, report.CreatedAt);
     }
@@ -1586,6 +1600,47 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var attachments = AttachmentsFor(page);
         IReadOnlyList<MessageResponse> result = page.Select(x => Map(x, attachments)).ToArray();
         return Task.FromResult(result);
+    }
+
+    public Task<MessageHistoryResponse> GetMessageHistoryAsync(string memberId, string conversationId, string? cursor, int limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        _ = RequireConversationMember(memberId, conversationId);
+        var messages = store.Messages.Where(x => x.ConversationId == conversationId);
+        if (cursor is not null)
+        {
+            var before = DecodeMessageHistoryCursor(conversationId, cursor);
+            messages = messages.Where(x => x.ServerSequence < before);
+        }
+
+        limit = Math.Clamp(limit, 1, 100);
+        var rows = messages.OrderByDescending(x => x.ServerSequence).Take(limit + 1).ToArray();
+        var page = rows.Take(limit).ToArray();
+        var attachments = AttachmentsFor(page);
+        var hasMore = rows.Length > limit;
+        var nextCursor = hasMore
+            ? Convert.ToBase64String(Encoding.UTF8.GetBytes($"{conversationId}\n{page[^1].ServerSequence.ToString(CultureInfo.InvariantCulture)}"))
+            : null;
+        return Task.FromResult(new MessageHistoryResponse(page.Select(x => Map(x, attachments)).ToArray(), nextCursor, hasMore));
+    }
+
+    private static long DecodeMessageHistoryCursor(string conversationId, string cursor)
+    {
+        if (cursor.Length <= 128)
+        {
+            try
+            {
+                var parts = Encoding.UTF8.GetString(Convert.FromBase64String(cursor)).Split('\n');
+                if (parts.Length == 2 && parts[0] == conversationId &&
+                    long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var before) && before > 0)
+                    return before;
+            }
+            catch (FormatException)
+            {
+                throw new DomainException("MESSAGE_HISTORY_CURSOR_INVALID");
+            }
+        }
+        throw new DomainException("MESSAGE_HISTORY_CURSOR_INVALID");
     }
 
     public async Task<NotificationPreferenceResponse> SetNotificationPreferenceAsync(string memberId, NotificationPreferenceRequest request, CancellationToken ct)
@@ -1650,7 +1705,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var isDelete = request.RequestType == "DELETE";
         if (isDelete && store.PrivacyRequests.Any(x => x.MemberId == memberId && x.RequestType == "DELETE" && OpenPrivacyStatuses.Contains(x.Status)))
             throw new DomainException("PRIVACY_REQUEST_ALREADY_OPEN", 409);
-        var row = new PrivacyRequest { MemberId = memberId, RequestType = request.RequestType, DueAt = DateTimeOffset.UtcNow.AddDays(30) };
+        var row = new PrivacyRequest { MemberId = memberId, CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), RequestType = request.RequestType, DueAt = DateTimeOffset.UtcNow.AddDays(30) };
         store.Add(row);
         if (isDelete) StartDeletion(memberId);
         AddChange(memberId, "PRIVACY_REQUEST", row.PrivacyRequestId, "UPSERT", new { row.PrivacyRequestId, row.RequestType, row.Status, row.CreatedAt, row.DueAt });
@@ -1727,7 +1782,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
         // The export itself is recorded as a completed EXPORT request, so it is part of this file too. The database
         // completes a request only once each domain task is completed with evidence, so the tasks are saved first.
-        var record = new PrivacyRequest { MemberId = memberId, RequestType = "EXPORT", Status = "PROCESSING", VerifiedAt = now, DueAt = now };
+        var record = new PrivacyRequest { MemberId = memberId, CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), RequestType = "EXPORT", Status = "PROCESSING", VerifiedAt = now, DueAt = now };
         store.Add(record);
         foreach (var domain in ExportDomains)
             store.Add(new PrivacyRequestTask { PrivacyRequestId = record.PrivacyRequestId, DomainCode = domain, ActionType = "EXPORT", Status = "COMPLETED", AttemptCount = 1, EvidenceCode = "CORE_SELF_SERVICE_EXPORT", StartedAt = now, CompletedAt = now });

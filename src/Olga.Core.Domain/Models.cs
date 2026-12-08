@@ -1,5 +1,67 @@
 namespace Olga.Core.Domain;
 
+public sealed class Community
+{
+    public string CommunityId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Status { get; set; } = "ACTIVE";
+    public string DefaultLocale { get; set; } = "en-IN";
+    public long RowVersion { get; set; } = 1;
+}
+
+public sealed class AdminPrincipal
+{
+    public long AdminPrincipalKey { get; set; }
+    public string AdminPrincipalId { get; set; } = "";
+    public string IdentityProvider { get; set; } = "ENTRA";
+    public string ProviderTenantId { get; set; } = "";
+    public string ProviderSubjectHash { get; set; } = "";
+    public byte[]? ProviderSubjectCiphertext { get; set; }
+    public string DisplayName { get; set; } = "";
+    public string Status { get; set; } = "ACTIVE";
+    public long RowVersion { get; set; } = 1;
+}
+
+public sealed class AdminCommunityAccess
+{
+    public long AdminCommunityAccessId { get; set; }
+    public string AdminPrincipalId { get; set; } = "";
+    public string CommunityId { get; set; } = "";
+    public string RoleCode { get; set; } = "";
+    public string Status { get; set; } = "ACTIVE";
+    public DateTimeOffset GrantedAt { get; set; }
+    public DateTimeOffset? ExpiresAt { get; set; }
+    public DateTimeOffset? RevokedAt { get; set; }
+    public long RowVersion { get; set; } = 1;
+}
+
+public sealed class AdminEventAccess
+{
+    public long AdminEventAccessId { get; set; }
+    public string AdminPrincipalId { get; set; } = "";
+    public string EventId { get; set; } = "";
+    public string PermissionCode { get; set; } = "";
+    public DateTimeOffset GrantedAt { get; set; }
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? RevokedAt { get; set; }
+    public long RowVersion { get; set; } = 1;
+}
+
+public sealed class AuditEvent
+{
+    public long AuditEventId { get; set; }
+    public string? CommunityId { get; set; }
+    public string ActorType { get; set; } = "ADMIN";
+    public string? ActorId { get; set; }
+    public string Action { get; set; } = "";
+    public string? ResourceType { get; set; }
+    public string? ResourceId { get; set; }
+    public string Outcome { get; set; } = "SUCCESS";
+    public string CorrelationId { get; set; } = "";
+    public string? MetadataJson { get; set; }
+    public DateTimeOffset OccurredAt { get; set; } = DateTimeOffset.UtcNow;
+}
+
 // iam.member: the account row the database checks for community and status.
 public sealed class MemberAccount
 {
@@ -189,6 +251,7 @@ public sealed class EventMatchingPolicy
 public sealed class Venue
 {
     public string VenueId { get; set; } = "";
+    public string CommunityId { get; set; } = "olga";
     public string Name { get; set; } = "";
     public string? City { get; set; }
     public string? Region { get; set; }
@@ -393,6 +456,7 @@ public sealed class PrivacyRequest
 {
     public string PrivacyRequestId { get; set; } = Guid.NewGuid().ToString("N");
     public string MemberId { get; set; } = "";
+    public string CommunityId { get; set; } = "olga";
     public string RequestType { get; set; } = "ACCESS";
     public string Status { get; set; } = "OPEN";
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -519,6 +583,7 @@ public sealed class ModerationCase
 {
     public string ModerationCaseId { get; set; } = Guid.NewGuid().ToString("N");
     public string SourceType { get; set; } = "MEMBER_REPORT";
+    public string CommunityId { get; set; } = "olga";
     public string? SourceId { get; set; }
     public string? SubjectMemberId { get; set; }
     public string? ResourceType { get; set; }

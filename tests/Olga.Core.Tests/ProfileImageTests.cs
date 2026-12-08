@@ -172,6 +172,7 @@ public sealed class ProfileImageTests
         var storage = new InMemoryProfileImageStorage();
         var row = new MemberProfileImage { ImageId = $"img_{Guid.NewGuid():N}", MemberId = "A", Status = "PENDING", DeclaredContentType = contentType };
         row.OriginalBlobPath = CoreService.OriginalImagePath(row.MemberId, row.ImageId);
+        db.MemberAccounts.Add(new MemberAccount { MemberId = row.MemberId, CommunityId = "olga" });
         db.MemberProfiles.Add(new MemberProfile { MemberId = "A", DisplayName = "A", Status = "ACTIVE" });
         db.MemberProfileImages.Add(row);
         await db.SaveChangesAsync();

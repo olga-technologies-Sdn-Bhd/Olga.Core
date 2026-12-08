@@ -12,6 +12,10 @@ public sealed class AdminServiceTests
     public async Task Stats_count_members_upcoming_events_open_work_and_recent_connections()
     {
         await using var db = Db();
+        db.MemberAccounts.AddRange(
+            new MemberAccount { MemberId = "A", CommunityId = "olga" },
+            new MemberAccount { MemberId = "B", CommunityId = "olga" },
+            new MemberAccount { MemberId = "C", CommunityId = "olga" });
         db.MemberProfiles.AddRange(new MemberProfile { MemberId = "A", Status = "ACTIVE" }, new MemberProfile { MemberId = "B" });
         db.EventRecords.AddRange(
             new EventRecord { EventId = "future", Name = "F", Status = "PUBLISHED", StartsAt = DateTimeOffset.UtcNow.AddDays(1), EndsAt = DateTimeOffset.UtcNow.AddDays(2) },
@@ -32,6 +36,10 @@ public sealed class AdminServiceTests
     public async Task Member_list_filters_by_status_and_search_and_rejects_unknown_status()
     {
         await using var db = Db();
+        db.MemberAccounts.AddRange(
+            new MemberAccount { MemberId = "A1", CommunityId = "olga" },
+            new MemberAccount { MemberId = "B2", CommunityId = "olga" },
+            new MemberAccount { MemberId = "C3", CommunityId = "olga" });
         db.MemberProfiles.AddRange(
             new MemberProfile { MemberId = "A1", DisplayName = "Asha Rao", Status = "ACTIVE" },
             new MemberProfile { MemberId = "B2", DisplayName = "Ben Lee", Status = "ACTIVE" },
@@ -50,6 +58,7 @@ public sealed class AdminServiceTests
     public async Task Hiding_a_member_disables_live_sessions_and_emits_a_sync_change()
     {
         await using var db = Db();
+        db.MemberAccounts.Add(new MemberAccount { MemberId = "A", CommunityId = "olga" });
         db.MemberProfiles.Add(new MemberProfile { MemberId = "A", Status = "ACTIVE" });
         db.LiveModeSessions.Add(new LiveModeSession { EventId = "e", MemberId = "A", ActiveUntil = DateTimeOffset.UtcNow.AddHours(1) });
         await db.SaveChangesAsync();

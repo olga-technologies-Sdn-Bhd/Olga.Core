@@ -6,13 +6,14 @@ namespace Olga.Core.Application;
 
 public interface IAdminService
 {
-    Task<AdminStatsResponse> GetStatsAsync(CancellationToken ct);
-    Task<IReadOnlyList<AdminMemberResponse>> GetMembersAsync(string? status, string? search, CancellationToken ct);
-    Task<AdminMemberResponse> SetMemberStatusAsync(string memberId, AdminMemberStatusRequest request, CancellationToken ct);
-    Task<IReadOnlyList<AdminReportResponse>> GetReportsAsync(string? status, CancellationToken ct);
-    Task<AdminReportResponse> SetReportStatusAsync(string reportId, AdminStatusRequest request, CancellationToken ct);
-    Task<IReadOnlyList<AdminPrivacyRequestResponse>> GetPrivacyRequestsAsync(string? status, CancellationToken ct);
-    Task<AdminPrivacyRequestResponse> SetPrivacyRequestStatusAsync(string privacyRequestId, AdminStatusRequest request, CancellationToken ct);
+    Task<AdminStatsResponse> GetStatsAsync(string communityId, CancellationToken ct);
+    Task<IReadOnlyList<AdminMemberResponse>> GetMembersAsync(string communityId, string? status, string? search, CancellationToken ct);
+    Task<AdminMemberResponse> SetMemberStatusAsync(string communityId, string memberId, AdminMemberStatusRequest request, string? ifMatch, CancellationToken ct);
+    Task<IReadOnlyList<AdminReportResponse>> GetReportsAsync(string communityId, string? status, CancellationToken ct);
+    Task<AdminReportResponse> SetReportStatusAsync(string communityId, string reportId, AdminStatusRequest request, string? ifMatch, CancellationToken ct);
+    Task<IReadOnlyList<AdminPrivacyRequestResponse>> GetPrivacyRequestsAsync(string communityId, string? status, CancellationToken ct);
+    Task<AdminPrivacyRequestResponse> SetPrivacyRequestStatusAsync(string communityId, string privacyRequestId, AdminStatusRequest request, string? ifMatch, CancellationToken ct);
+    Task<IReadOnlyList<AdminAuditEventResponse>> GetAuditEventsAsync(string communityId, CancellationToken ct);
     Task<IReadOnlyList<AdminConsentPolicyResponse>> GetConsentPoliciesAsync(CancellationToken ct);
     Task<AdminConsentPolicyResponse> CreateConsentPolicyAsync(AdminConsentPolicyCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<AdminConsentPolicyResponse> RetireConsentPolicyAsync(string policyId, CancellationToken ct);
@@ -26,25 +27,55 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     private static readonly string[] ReportStatuses = ["OPEN", "TRIAGED", "ACTIONED", "CLOSED"];
     private static readonly string[] PrivacyStatuses = ["OPEN", "VERIFIED", "PROCESSING", "COMPLETED", "REJECTED"];
 
-    public Task<AdminStatsResponse> GetStatsAsync(CancellationToken ct)
+    // Test/in-process compatibility only. HTTP admin routes always supply an authorized community.
+    public Task<AdminStatsResponse> GetStatsAsync(CancellationToken ct) => GetStatsAsync("olga", ct);
+    public Task<IReadOnlyList<AdminMemberResponse>> GetMembersAsync(string? status, string? search, CancellationToken ct) => GetMembersAsync("olga", status, search, ct);
+    public Task<AdminMemberResponse> SetMemberStatusAsync(string memberId, AdminMemberStatusRequest request, CancellationToken ct) => SetMemberStatusAsync("olga", memberId, request, ct);
+    public Task<IReadOnlyList<AdminReportResponse>> GetReportsAsync(string? status, CancellationToken ct) => GetReportsAsync("olga", status, ct);
+    public Task<AdminReportResponse> SetReportStatusAsync(string reportId, AdminStatusRequest request, CancellationToken ct) => SetReportStatusAsync("olga", reportId, request, ct);
+    public Task<IReadOnlyList<AdminPrivacyRequestResponse>> GetPrivacyRequestsAsync(string? status, CancellationToken ct) => GetPrivacyRequestsAsync("olga", status, ct);
+    public Task<AdminPrivacyRequestResponse> SetPrivacyRequestStatusAsync(string privacyRequestId, AdminStatusRequest request, CancellationToken ct) => SetPrivacyRequestStatusAsync("olga", privacyRequestId, request, ct);
+
+    public Task<AdminMemberResponse> SetMemberStatusAsync(string communityId, string memberId, AdminMemberStatusRequest request, string? ifMatch, CancellationToken ct)
+    {
+        var row = store.Profiles.SingleOrDefault(x => x.MemberId == memberId && store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId)) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+        RequireVersion(ifMatch, row.Version);
+        return SetMemberStatusAsync(communityId, memberId, request, ct);
+    }
+
+    public Task<AdminReportResponse> SetReportStatusAsync(string communityId, string reportId, AdminStatusRequest request, string? ifMatch, CancellationToken ct)
+    {
+        var row = store.ModerationCases.SingleOrDefault(x => x.ModerationCaseId == reportId && x.CommunityId == communityId) ?? throw new DomainException("REPORT_NOT_FOUND", 404);
+        RequireVersion(ifMatch, row.RowVersion);
+        return SetReportStatusAsync(communityId, reportId, request, ct);
+    }
+
+    public Task<AdminPrivacyRequestResponse> SetPrivacyRequestStatusAsync(string communityId, string privacyRequestId, AdminStatusRequest request, string? ifMatch, CancellationToken ct)
+    {
+        var row = store.PrivacyRequests.SingleOrDefault(x => x.PrivacyRequestId == privacyRequestId && x.CommunityId == communityId) ?? throw new DomainException("PRIVACY_REQUEST_NOT_FOUND", 404);
+        RequireVersion(ifMatch, row.RowVersion);
+        return SetPrivacyRequestStatusAsync(communityId, privacyRequestId, request, ct);
+    }
+
+    public Task<AdminStatsResponse> GetStatsAsync(string communityId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var now = DateTimeOffset.UtcNow;
         var weekAgo = now.AddDays(-7);
         return Task.FromResult(new AdminStatsResponse(
-            store.Profiles.Count(),
-            store.Profiles.Count(x => x.Status == "ACTIVE"),
-            store.Events.Count(x => x.Status == "PUBLISHED" && x.StartsAt > now),
-            store.ModerationCases.Count(x => x.Status == "OPEN" || x.Status == "TRIAGED"),
-            store.PrivacyRequests.Count(x => x.Status != "COMPLETED" && x.Status != "REJECTED"),
-            store.Connections.Count(x => x.ConnectedAt >= weekAgo)));
+            store.Profiles.Count(x => store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId)),
+            store.Profiles.Count(x => x.Status == "ACTIVE" && store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId)),
+            store.Events.Count(x => x.CommunityId == communityId && x.Status == "PUBLISHED" && x.StartsAt > now),
+            store.ModerationCases.Count(x => x.CommunityId == communityId && (x.Status == "OPEN" || x.Status == "TRIAGED")),
+            store.PrivacyRequests.Count(x => x.CommunityId == communityId && x.Status != "COMPLETED" && x.Status != "REJECTED"),
+            store.Connections.Count(x => x.ConnectedAt >= weekAgo && store.Accounts.Any(a => a.MemberId == x.MemberLowId && a.CommunityId == communityId))));
     }
 
-    public Task<IReadOnlyList<AdminMemberResponse>> GetMembersAsync(string? status, string? search, CancellationToken ct)
+    public Task<IReadOnlyList<AdminMemberResponse>> GetMembersAsync(string communityId, string? status, string? search, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (status is not null && !ProfileStatuses.Contains(status)) throw new DomainException("PROFILE_STATUS_INVALID");
-        var query = store.Profiles.Where(x => status == null || x.Status == status);
+        var query = store.Profiles.Where(x => store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId) && (status == null || x.Status == status));
         if (!string.IsNullOrWhiteSpace(search))
         {
             var term = search.Trim().ToLower();
@@ -54,10 +85,10 @@ public sealed class AdminService(ICoreStore store) : IAdminService
         return Task.FromResult(result);
     }
 
-    public async Task<AdminMemberResponse> SetMemberStatusAsync(string memberId, AdminMemberStatusRequest request, CancellationToken ct)
+    public async Task<AdminMemberResponse> SetMemberStatusAsync(string communityId, string memberId, AdminMemberStatusRequest request, CancellationToken ct)
     {
         if (!ProfileStatuses.Contains(request.ProfileStatus)) throw new DomainException("PROFILE_STATUS_INVALID");
-        var row = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+        var row = store.Profiles.SingleOrDefault(x => x.MemberId == memberId && store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId)) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
         var now = DateTimeOffset.UtcNow;
         row.Status = request.ProfileStatus;
         row.UpdatedAt = now;
@@ -70,26 +101,26 @@ public sealed class AdminService(ICoreStore store) : IAdminService
                 session.RevokedAt = now;
                 session.UpdatedAt = now;
             }
-        AddChange(memberId, "PROFILE", memberId, new { member_id = memberId, profile_status = row.Status, row.UpdatedAt });
+        AddChange(communityId, memberId, "PROFILE", memberId, new { member_id = memberId, profile_status = row.Status, row.UpdatedAt });
         await store.SaveAsync(ct);
         return Map(row);
     }
 
-    public Task<IReadOnlyList<AdminReportResponse>> GetReportsAsync(string? status, CancellationToken ct)
+    public Task<IReadOnlyList<AdminReportResponse>> GetReportsAsync(string communityId, string? status, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (status is not null && !ReportStatuses.Contains(status)) throw new DomainException("REPORT_STATUS_INVALID");
-        var cases = store.ModerationCases.Where(x => status == null || x.Status == status).OrderByDescending(x => x.CreatedAt).Take(500).ToArray();
+        var cases = store.ModerationCases.Where(x => x.CommunityId == communityId && (status == null || x.Status == status)).OrderByDescending(x => x.CreatedAt).Take(500).ToArray();
         var subjectIds = cases.Where(x => x.SubjectMemberId != null).Select(x => x.SubjectMemberId!).Distinct().ToArray();
         var names = store.Profiles.Where(x => subjectIds.Contains(x.MemberId)).ToDictionary(x => x.MemberId, x => x.DisplayName);
         IReadOnlyList<AdminReportResponse> result = cases.Select(x => Map(x, x.SubjectMemberId is null ? null : names.GetValueOrDefault(x.SubjectMemberId))).ToArray();
         return Task.FromResult(result);
     }
 
-    public async Task<AdminReportResponse> SetReportStatusAsync(string reportId, AdminStatusRequest request, CancellationToken ct)
+    public async Task<AdminReportResponse> SetReportStatusAsync(string communityId, string reportId, AdminStatusRequest request, CancellationToken ct)
     {
         if (!ReportStatuses.Contains(request.Status)) throw new DomainException("REPORT_STATUS_INVALID");
-        var row = store.ModerationCases.SingleOrDefault(x => x.ModerationCaseId == reportId) ?? throw new DomainException("REPORT_NOT_FOUND", 404);
+        var row = store.ModerationCases.SingleOrDefault(x => x.ModerationCaseId == reportId && x.CommunityId == communityId) ?? throw new DomainException("REPORT_NOT_FOUND", 404);
         var now = DateTimeOffset.UtcNow;
         row.Status = request.Status;
         row.ClosedAt = request.Status is "ACTIONED" or "CLOSED" ? row.ClosedAt ?? now : null;
@@ -99,18 +130,30 @@ public sealed class AdminService(ICoreStore store) : IAdminService
         return Map(row, name);
     }
 
-    public Task<IReadOnlyList<AdminPrivacyRequestResponse>> GetPrivacyRequestsAsync(string? status, CancellationToken ct)
+    public Task<IReadOnlyList<AdminPrivacyRequestResponse>> GetPrivacyRequestsAsync(string communityId, string? status, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         if (status is not null && !PrivacyStatuses.Contains(status)) throw new DomainException("PRIVACY_REQUEST_STATUS_INVALID");
-        IReadOnlyList<AdminPrivacyRequestResponse> result = store.PrivacyRequests.Where(x => status == null || x.Status == status).OrderBy(x => x.DueAt).Take(500).AsEnumerable().Select(Map).ToArray();
+        IReadOnlyList<AdminPrivacyRequestResponse> result = store.PrivacyRequests.Where(x => x.CommunityId == communityId && (status == null || x.Status == status)).OrderBy(x => x.DueAt).Take(500).AsEnumerable().Select(Map).ToArray();
         return Task.FromResult(result);
     }
 
-    public async Task<AdminPrivacyRequestResponse> SetPrivacyRequestStatusAsync(string privacyRequestId, AdminStatusRequest request, CancellationToken ct)
+    public Task<IReadOnlyList<AdminAuditEventResponse>> GetAuditEventsAsync(string communityId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        IReadOnlyList<AdminAuditEventResponse> result = store.AuditEvents
+            .Where(value => value.CommunityId == communityId)
+            .OrderByDescending(value => value.OccurredAt)
+            .Take(200)
+            .Select(value => new AdminAuditEventResponse(value.AuditEventId, value.Action, value.ActorId, value.ResourceType, value.ResourceId, value.OccurredAt))
+            .ToArray();
+        return Task.FromResult(result);
+    }
+
+    public async Task<AdminPrivacyRequestResponse> SetPrivacyRequestStatusAsync(string communityId, string privacyRequestId, AdminStatusRequest request, CancellationToken ct)
     {
         if (!PrivacyStatuses.Contains(request.Status)) throw new DomainException("PRIVACY_REQUEST_STATUS_INVALID");
-        var row = store.PrivacyRequests.SingleOrDefault(x => x.PrivacyRequestId == privacyRequestId) ?? throw new DomainException("PRIVACY_REQUEST_NOT_FOUND", 404);
+        var row = store.PrivacyRequests.SingleOrDefault(x => x.PrivacyRequestId == privacyRequestId && x.CommunityId == communityId) ?? throw new DomainException("PRIVACY_REQUEST_NOT_FOUND", 404);
         if (row.Status is "COMPLETED" or "REJECTED" && row.Status != request.Status) throw new DomainException("PRIVACY_REQUEST_CLOSED", 409);
         var now = DateTimeOffset.UtcNow;
         row.Status = request.Status;
@@ -124,7 +167,7 @@ public sealed class AdminService(ICoreStore store) : IAdminService
             var account = store.Accounts.SingleOrDefault(x => x.MemberId == row.MemberId);
             if (account is not null) account.DeletedAt = null;
         }
-        AddChange(row.MemberId, "PRIVACY_REQUEST", row.PrivacyRequestId, new { row.PrivacyRequestId, row.RequestType, row.Status, row.CreatedAt, row.DueAt });
+        AddChange(communityId, row.MemberId, "PRIVACY_REQUEST", row.PrivacyRequestId, new { row.PrivacyRequestId, row.RequestType, row.Status, row.CreatedAt, row.DueAt });
         await store.SaveAsync(ct);
         return Map(row);
     }
@@ -182,12 +225,17 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     }
 
     private static string Hash(params string[] values) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join('\n', values)))).ToLowerInvariant();
+    private static void RequireVersion(string? ifMatch, long version)
+    {
+        if (string.IsNullOrWhiteSpace(ifMatch)) throw new DomainException("IF_MATCH_REQUIRED", 428);
+        if (!string.Equals(ifMatch, $"\"{version}\"", StringComparison.Ordinal)) throw new DomainException("RESOURCE_VERSION_CONFLICT", 412);
+    }
     private static AdminConsentPolicyResponse Map(ConsentPolicy x, DateTimeOffset now) => new(x.PolicyId, x.PurposeCode, x.Version, x.Locale, x.ContentHash, x.EffectiveFrom, x.RetiredAt,
         x.RetiredAt is not null && x.RetiredAt <= now ? "RETIRED" : x.EffectiveFrom > now ? "SCHEDULED" : "ACTIVE");
 
-    private void AddChange(string memberId, string type, string id, object payload) => store.Add(new SyncChange { MemberScopeId = memberId, ResourceType = type, ResourceId = id, ChangeType = "UPSERT", PayloadJson = JsonSerializer.Serialize(payload, JsonOptions) });
+    private void AddChange(string communityId, string memberId, string type, string id, object payload) => store.Add(new SyncChange { CommunityId = communityId, MemberScopeId = memberId, ResourceType = type, ResourceId = id, ChangeType = "UPSERT", PayloadJson = JsonSerializer.Serialize(payload, JsonOptions) });
 
-    private static AdminMemberResponse Map(MemberProfile x) => new(x.MemberId, x.DisplayName, x.Headline, x.Sector, x.Status, x.Visibility, x.CompletenessScore, x.CreatedAt, x.UpdatedAt);
-    private static AdminReportResponse Map(ModerationCase x, string? subjectName) => new(x.ModerationCaseId, x.SourceType, x.SubjectMemberId, subjectName, x.ResourceType, x.ResourceId, x.Priority, x.Status, x.CreatedAt, x.ClosedAt);
-    private static AdminPrivacyRequestResponse Map(PrivacyRequest x) => new(x.PrivacyRequestId, x.MemberId, x.RequestType, x.Status, x.CreatedAt, x.DueAt, x.VerifiedAt, x.CompletedAt);
+    private static AdminMemberResponse Map(MemberProfile x) => new(x.MemberId, x.DisplayName, x.Headline, x.Sector, x.Status, x.Visibility, x.CompletenessScore, x.CreatedAt, x.UpdatedAt, $"\"{x.Version}\"");
+    private static AdminReportResponse Map(ModerationCase x, string? subjectName) => new(x.ModerationCaseId, x.SourceType, x.SubjectMemberId, subjectName, x.ResourceType, x.ResourceId, x.Priority, x.Status, x.CreatedAt, x.ClosedAt, $"\"{x.RowVersion}\"");
+    private static AdminPrivacyRequestResponse Map(PrivacyRequest x) => new(x.PrivacyRequestId, x.MemberId, x.RequestType, x.Status, x.CreatedAt, x.DueAt, x.VerifiedAt, x.CompletedAt, $"\"{x.RowVersion}\"");
 }

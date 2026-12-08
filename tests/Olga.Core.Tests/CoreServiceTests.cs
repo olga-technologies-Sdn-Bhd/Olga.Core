@@ -363,7 +363,7 @@ public sealed class CoreServiceTests
 
         var listed = Assert.Single(await service.GetEventsAsync("A", default));
         var session = await service.StartLiveModeAsync("A", "E", new(30), default);
-        var checkedIn = await new AdminEventService(db).CheckInAsync("E", "A", default);
+        var checkedIn = await new AdminEventService(db).CheckInAsync("olga", "E", "A", "adm_test", "check-in", default);
 
         Assert.True(listed.CheckInRequired);
         Assert.Equal("REGISTERED", listed.RegistrationStatus);
@@ -446,7 +446,10 @@ public sealed class CoreServiceTests
     [Fact]
     public async Task Reporting_a_member_opens_a_report_and_an_admin_case_next_to_message_reports()
     {
-        await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
+        await using var db = Db();
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B");
+        await db.SaveChangesAsync();
         var service = Service(db);
         var conversationId = await ConnectAsync(service, "A", "B");
         await service.SendMessageAsync("B", conversationId, new("r1", "Spam link"), "rep-m1", default);
@@ -467,6 +470,7 @@ public sealed class CoreServiceTests
     public async Task Member_report_rules_self_duplicate_resource_and_reopen_after_closing()
     {
         await using var db = Db(); SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B", "C");
         db.MemberProfiles.Add(new MemberProfile { MemberId = "C", DisplayName = "C", Status = "ACTIVE" });
         await db.SaveChangesAsync();
         var service = Service(db);
@@ -526,6 +530,35 @@ public sealed class CoreServiceTests
         Assert.Equal(item.LastMessage!.CreatedAt, item.LastActivityAt);
         Assert.Equal(("B", 1), (forA.Items.Single().MemberId, forA.Items.Single().UnreadCount));
         Assert.False(forB.HasMore); Assert.Null(forB.NextCursor);
+    }
+
+    [Fact]
+    public async Task Message_history_pages_backwards_while_forward_sync_still_returns_new_messages()
+    {
+        await using var db = Db(); SeedMembersAndEvent(db);
+        db.MemberProfiles.Add(new MemberProfile { MemberId = "C", DisplayName = "C", Status = "ACTIVE" });
+        await db.SaveChangesAsync();
+        var service = Service(db);
+        var conversation = await ConnectAsync(service, "A", "B");
+        var other = await ConnectAsync(service, "A", "C");
+        await service.SendMessageAsync("A", conversation, new("history-1", "One"), "history-key-1", default);
+        await service.SendMessageAsync("B", conversation, new("history-2", "Two"), "history-key-2", default);
+        var third = await service.SendMessageAsync("A", conversation, new("history-3", "Three"), "history-key-3", default);
+
+        var first = await service.GetMessageHistoryAsync("A", conversation, null, 2, default);
+        Assert.Equal(new[] { "history-3", "history-2" }, first.Items.Select(x => x.MessageId));
+        Assert.True(first.HasMore);
+        Assert.NotNull(first.NextCursor);
+
+        var fourth = await service.SendMessageAsync("B", conversation, new("history-4", "Four"), "history-key-4", default);
+        var older = await service.GetMessageHistoryAsync("A", conversation, first.NextCursor, 2, default);
+        Assert.Equal("history-1", Assert.Single(older.Items).MessageId);
+        Assert.False(older.HasMore);
+        Assert.Null(older.NextCursor);
+        Assert.Equal(fourth.MessageId, Assert.Single(await service.GetMessagesAsync("A", conversation, third.ServerSequence, 2, default)).MessageId);
+        await AssertCode("MESSAGE_HISTORY_CURSOR_INVALID", 400, () => service.GetMessageHistoryAsync("A", other, first.NextCursor, 2, default));
+        await AssertCode("MESSAGE_HISTORY_CURSOR_INVALID", 400, () => service.GetMessageHistoryAsync("A", conversation, "invalid!", 2, default));
+        await AssertCode("CONVERSATION_FORBIDDEN", 403, () => service.GetMessageHistoryAsync("C", conversation, first.NextCursor, 2, default));
     }
 
     [Fact]
@@ -762,7 +795,10 @@ public sealed class CoreServiceTests
     [Fact]
     public async Task Reporting_a_message_opens_one_report_and_moderation_case_even_after_blocking()
     {
-        await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
+        await using var db = Db();
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B");
+        await db.SaveChangesAsync();
         var service = Service(db);
         var conversationId = await ConnectAsync(service, "A", "B");
         await service.SendMessageAsync("A", conversationId, new("p1", "Rude"), "rep-m1", default);
@@ -1145,7 +1181,7 @@ public sealed class CoreServiceTests
     public async Task Delete_request_takes_the_member_out_of_the_product_straight_away()
     {
         await using var db = Db();
-        var service = await DeletionSetupAsync(db);
+        var service = await CommitSetupAsync(db);
         var commit = await service.CreateConnectionRequestAsync("A", Commit("B"), "commit-1", default);
 
         var request = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
@@ -1215,7 +1251,7 @@ public sealed class CoreServiceTests
     public async Task Member_can_read_their_privacy_requests_and_cannot_open_a_second_deletion()
     {
         await using var db = Db();
-        var service = await DeletionSetupAsync(db);
+        var service = await CommitSetupAsync(db);
         var first = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
 
         await AssertCode("PRIVACY_REQUEST_ALREADY_OPEN", 409, () => service.CreatePrivacyRequestAsync("A", new("DELETE"), default));
@@ -1229,7 +1265,7 @@ public sealed class CoreServiceTests
     public async Task Rejecting_a_deletion_request_restores_the_member()
     {
         await using var db = Db();
-        var service = await DeletionSetupAsync(db);
+        var service = await CommitSetupAsync(db);
         var request = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
 
         await new AdminService(db).SetPrivacyRequestStatusAsync(request.PrivacyRequestId, new("REJECTED"), default);
@@ -1284,17 +1320,10 @@ public sealed class CoreServiceTests
         Assert.Empty(db.MemberPrivacyRequests);
     }
 
-    private static async Task<CoreService> DeletionSetupAsync(CoreDbContext db)
-    {
-        var service = await CommitSetupAsync(db);
-        db.MemberAccounts.AddRange(new MemberAccount { MemberId = "A", CommunityId = "olga" }, new MemberAccount { MemberId = "B", CommunityId = "olga" });
-        await db.SaveChangesAsync();
-        return service;
-    }
-
     private static async Task<CoreService> CommitSetupAsync(CoreDbContext db, params string[] others)
     {
         SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, new[] { "A", "B" }.Concat(others).ToArray());
         await db.SaveChangesAsync();
         db.MemberProfiles.Single(x => x.MemberId == "A").Headline = "A headline";
         db.MemberProfiles.Single(x => x.MemberId == "A").Sector = "SALES";
@@ -1861,6 +1890,9 @@ public sealed class CoreServiceTests
         db.EventRecords.Add(new EventRecord { EventId = "E", Name = "Event", StartsAt = DateTimeOffset.UtcNow.AddHours(-1), EndsAt = DateTimeOffset.UtcNow.AddDays(1), LiveModeEnabled = true });
     }
 
+    private static void SeedCommunityAccounts(CoreDbContext db, params string[] memberIds) =>
+        db.MemberAccounts.AddRange(memberIds.Select(id => new MemberAccount { MemberId = id, CommunityId = "olga" }));
+
     [Theory]
     [InlineData("jpeg", null, "image/jpeg")]
     [InlineData("png", null, "image/png")]
@@ -1906,6 +1938,9 @@ public sealed class CoreServiceTests
 
         var upload = await service.UploadChatAttachmentAsync("A", conversationId, new MemoryStream(ChatSample("jpeg")), ChatSample("jpeg").Length, "application/octet-stream", "beach.jpeg", "up-1", default);
         var replay = await service.UploadChatAttachmentAsync("A", conversationId, new MemoryStream(ChatSample("jpeg")), ChatSample("jpeg").Length, "image/jpeg", "beach.jpeg", "up-1", default);
+        var differentBytes = ChatSample("jpeg");
+        differentBytes[^1] ^= 1;
+        await AssertCode("IDEMPOTENCY_KEY_REUSED", 409, () => service.UploadChatAttachmentAsync("A", conversationId, new MemoryStream(differentBytes), differentBytes.Length, "image/jpeg", "beach.jpeg", "up-1", default));
         Assert.Equal(upload, replay);
         Assert.Equal(("image/jpeg", "beach.jpg"), (upload.MediaType, upload.FileName));
         var asset = db.FileAssets.Single();
