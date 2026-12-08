@@ -200,7 +200,7 @@ public sealed class ProductNotificationDeliveryWorker(
             "CONNECTION_REQUEST"=>"New connection request",
             "CONNECTION_ACCEPTED"=>"Your connection request was accepted",
             "INTRODUCTION_REQUEST"=>"New introduction to confirm",
-            "SCI_GOAL_MILESTONE"=>"You reached an SCI milestone",
+            "SCI_GOAL_MILESTONE"=>"You reached a Social Capital Index milestone",
             "SCI_HIGH_MATCH"=>"A relevant contact is ready",
             _=>"You have an OLGA update"
         };

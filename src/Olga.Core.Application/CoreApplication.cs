@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using Olga.Core.Contracts;
 using Olga.Core.Domain;
@@ -145,6 +147,7 @@ public interface ICoreService
     Task<MessageReportResponse> ReportMessageAsync(string memberId, string messageId, MessageReportRequest request, CancellationToken ct);
     Task<MemberReportResponse> ReportMemberAsync(string memberId, string reportedMemberId, MemberReportRequest request, CancellationToken ct);
     Task<IReadOnlyList<MessageResponse>> GetMessagesAsync(string memberId, string conversationId, long after, int limit, CancellationToken ct);
+    Task<MessageHistoryResponse> GetMessageHistoryAsync(string memberId, string conversationId, string? cursor, int limit, CancellationToken ct);
     Task<NotificationPreferenceResponse> SetNotificationPreferenceAsync(string memberId, NotificationPreferenceRequest request, CancellationToken ct);
     // Registers or refreshes this installation for the member; with a push token, replaces the device's previous token.
     Task<DeviceResponse> RegisterDeviceAsync(string memberId, string deviceId, DeviceRegistrationRequest request, CancellationToken ct);
@@ -1425,11 +1428,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var fileAssetId = $"fil_{Hash("chat.attachment", memberId, idempotencyKey)[..32]}";
         var blobPath = ChatFiles.BlobPath(conversationId, fileAssetId);
         var existing = store.FileAssets.SingleOrDefault(x => x.FileAssetId == fileAssetId);
-        if (existing is not null)
-        {
-            if (existing.BlobPath != blobPath || existing.SizeBytes != contentLength) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
-            return new(existing.FileAssetId, existing.MediaType, existing.SizeBytes, existing.FileName);
-        }
+        if (existing is not null && (existing.BlobPath != blobPath || existing.SizeBytes != contentLength))
+            throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
 
         // Read at most one byte past the limit, so a wrong Content-Length can't push a larger file through.
         using var buffer = new MemoryStream((int)contentLength);
@@ -1441,13 +1441,20 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             if (buffer.Length > options.MaxBytes) throw new DomainException("ATTACHMENT_TOO_LARGE", 413);
         }
         var bytes = buffer.GetBuffer().AsMemory(0, (int)buffer.Length);
+        var sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.Span)).ToLowerInvariant();
+        if (existing is not null)
+        {
+            if (existing.Sha256 != sha256) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+            return new(existing.FileAssetId, existing.MediaType, existing.SizeBytes, existing.FileName);
+        }
+
         var detected = ChatFiles.Detect(bytes.Span, declaredContentType) ?? throw new DomainException("ATTACHMENT_TYPE_INVALID", 415);
         if (bytes.Length > ChatFiles.MaxBytes(options, detected.Kind)) throw new DomainException("ATTACHMENT_TOO_LARGE", 413);
         if (detected.DurationMs > options.AudioMaxSeconds * 1000L) throw new DomainException("ATTACHMENT_TOO_LONG", 413);
 
         var safeName = ChatFiles.SafeFileName(fileName, detected);
         await (chatFileStorage ?? throw new InvalidOperationException("Chat file storage is not configured."))
-            .UploadAsync(blobPath, new MemoryStream(buffer.GetBuffer(), 0, (int)buffer.Length, writable: false), detected.MediaType, ct);
+            .UploadAsync(blobPath, new MemoryStream(buffer.GetBuffer(), 0, (int)buffer.Length, writable: false), detected.MediaType, sha256, ct);
         var now = DateTimeOffset.UtcNow;
         store.Add(new FileAsset
         {
@@ -1461,7 +1468,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             FileName = safeName,
             MediaType = detected.MediaType,
             SizeBytes = bytes.Length,
-            Sha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.Span)).ToLowerInvariant(),
+            Sha256 = sha256,
             ExpiresAt = now.AddHours(options.UnsentFileExpiryHours),
             CreatedAt = now,
             UpdatedAt = now
@@ -1593,6 +1600,47 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var attachments = AttachmentsFor(page);
         IReadOnlyList<MessageResponse> result = page.Select(x => Map(x, attachments)).ToArray();
         return Task.FromResult(result);
+    }
+
+    public Task<MessageHistoryResponse> GetMessageHistoryAsync(string memberId, string conversationId, string? cursor, int limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        _ = RequireConversationMember(memberId, conversationId);
+        var messages = store.Messages.Where(x => x.ConversationId == conversationId);
+        if (cursor is not null)
+        {
+            var before = DecodeMessageHistoryCursor(conversationId, cursor);
+            messages = messages.Where(x => x.ServerSequence < before);
+        }
+
+        limit = Math.Clamp(limit, 1, 100);
+        var rows = messages.OrderByDescending(x => x.ServerSequence).Take(limit + 1).ToArray();
+        var page = rows.Take(limit).ToArray();
+        var attachments = AttachmentsFor(page);
+        var hasMore = rows.Length > limit;
+        var nextCursor = hasMore
+            ? Convert.ToBase64String(Encoding.UTF8.GetBytes($"{conversationId}\n{page[^1].ServerSequence.ToString(CultureInfo.InvariantCulture)}"))
+            : null;
+        return Task.FromResult(new MessageHistoryResponse(page.Select(x => Map(x, attachments)).ToArray(), nextCursor, hasMore));
+    }
+
+    private static long DecodeMessageHistoryCursor(string conversationId, string cursor)
+    {
+        if (cursor.Length <= 128)
+        {
+            try
+            {
+                var parts = Encoding.UTF8.GetString(Convert.FromBase64String(cursor)).Split('\n');
+                if (parts.Length == 2 && parts[0] == conversationId &&
+                    long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var before) && before > 0)
+                    return before;
+            }
+            catch (FormatException)
+            {
+                throw new DomainException("MESSAGE_HISTORY_CURSOR_INVALID");
+            }
+        }
+        throw new DomainException("MESSAGE_HISTORY_CURSOR_INVALID");
     }
 
     public async Task<NotificationPreferenceResponse> SetNotificationPreferenceAsync(string memberId, NotificationPreferenceRequest request, CancellationToken ct)
