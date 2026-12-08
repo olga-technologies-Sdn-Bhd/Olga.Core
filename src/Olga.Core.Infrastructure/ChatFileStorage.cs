@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using Azure;
 using Azure.Identity;
 using Azure.Storage.Blobs;
@@ -6,6 +7,7 @@ using Azure.Storage.Blobs.Models;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Olga.Core.Application;
+using Olga.Core.Domain;
 
 namespace Olga.Core.Infrastructure;
 
@@ -27,7 +29,7 @@ public sealed class AzureChatFileStorage : IChatFileStorage
         bypassMalwareScanning = environment.IsDevelopment() && !malwareScanningRequired;
     }
 
-    public async Task UploadAsync(string blobPath, Stream content, string contentType, CancellationToken ct)
+    public async Task UploadAsync(string blobPath, Stream content, string contentType, string sha256, CancellationToken ct)
     {
         try
         {
@@ -37,9 +39,12 @@ public sealed class AzureChatFileStorage : IChatFileStorage
                 Conditions = new BlobRequestConditions { IfNoneMatch = ETag.All }
             }, ct);
         }
-        catch (RequestFailedException ex) when (ex.Status is 409 or 412)
+        catch (RequestFailedException ex) when (ex.Status == 412 || (ex.Status == 409 && ex.ErrorCode == "BlobAlreadyExists"))
         {
-            // The name comes from the member and Idempotency-Key, so a retry finds its own earlier upload.
+            // The blob can exist before the database row commits, including after a lost response.
+            await using var existing = await OpenReadAsync(blobPath, ct);
+            var existingHash = Convert.ToHexString(await SHA256.HashDataAsync(existing, ct)).ToLowerInvariant();
+            if (existingHash != sha256) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
         }
     }
 
@@ -62,11 +67,13 @@ public sealed class InMemoryChatFileStorage : IChatFileStorage
 {
     private readonly ConcurrentDictionary<string, byte[]> blobs = new(StringComparer.Ordinal);
 
-    public async Task UploadAsync(string blobPath, Stream content, string contentType, CancellationToken ct)
+    public async Task UploadAsync(string blobPath, Stream content, string contentType, string sha256, CancellationToken ct)
     {
         await using var buffer = new MemoryStream();
         await content.CopyToAsync(buffer, ct);
-        blobs.TryAdd(blobPath, buffer.ToArray());
+        var stored = blobs.GetOrAdd(blobPath, buffer.ToArray());
+        if (Convert.ToHexString(SHA256.HashData(stored)).ToLowerInvariant() != sha256)
+            throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
     }
 
     public Task<Stream> OpenReadAsync(string blobPath, CancellationToken ct)

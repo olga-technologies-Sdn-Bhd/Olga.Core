@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
 using Olga.Core.Application;
 using Olga.Core.Domain;
@@ -10,6 +11,19 @@ namespace Olga.Core.Tests;
 public sealed class AttachmentSafetyTests
 {
     [Fact]
+    public async Task Chat_blob_replay_before_the_asset_row_commits_requires_the_same_bytes()
+    {
+        var storage = new InMemoryChatFileStorage();
+        var uploaded = Event("application/pdf");
+        var bytes = "%PDF-1"u8.ToArray();
+        await StoreAsync(storage, uploaded, bytes);
+        await StoreAsync(storage, uploaded, bytes);
+
+        var mismatch = await Assert.ThrowsAsync<DomainException>(() => StoreAsync(storage, uploaded, "%PDF-2"u8.ToArray()));
+        Assert.Equal(("IDEMPOTENCY_KEY_REUSED", 409), (mismatch.Code, mismatch.StatusCode));
+    }
+
+    [Fact]
     public async Task Unsafe_chat_image_is_quarantined()
     {
         await using var db = Db();
@@ -18,7 +32,7 @@ public sealed class AttachmentSafetyTests
         var bytes = Png();
         db.FileAssets.Add(Row(uploaded, bytes.Length));
         await db.SaveChangesAsync();
-        await storage.UploadAsync(ChatFiles.BlobPath(uploaded.ConversationId, uploaded.FileAssetId), new MemoryStream(bytes), uploaded.MediaType, default);
+        await StoreAsync(storage, uploaded, bytes);
 
         var completed = await new ChatAttachmentProcessor(db, storage, new RejectImages())
             .ProcessAsync(uploaded with { SizeBytes = bytes.Length }, default);
@@ -36,13 +50,17 @@ public sealed class AttachmentSafetyTests
         var uploaded = Event("application/pdf") with { SizeBytes = 5 };
         db.FileAssets.Add(Row(uploaded, uploaded.SizeBytes));
         await db.SaveChangesAsync();
-        await storage.UploadAsync(ChatFiles.BlobPath(uploaded.ConversationId, uploaded.FileAssetId), new MemoryStream("%PDF"u8.ToArray()), uploaded.MediaType, default);
+        await StoreAsync(storage, uploaded, "%PDF"u8.ToArray());
 
         var completed = await new ChatAttachmentProcessor(db, storage, new RejectImages()).ProcessAsync(uploaded, default);
 
         Assert.True(completed);
         Assert.Equal(("CLEAN", "AVAILABLE"), (db.FileAssets.Single().ScanStatus, db.FileAssets.Single().LifecycleStatus));
     }
+
+    private static Task StoreAsync(IChatFileStorage storage, ChatFileUploaded uploaded, byte[] bytes) =>
+        storage.UploadAsync(ChatFiles.BlobPath(uploaded.ConversationId, uploaded.FileAssetId), new MemoryStream(bytes),
+            uploaded.MediaType, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), default);
 
     private static ChatFileUploaded Event(string mediaType) => new("fil_1", "con_1", "A", ChatFiles.ContainerName, mediaType, 1);
 

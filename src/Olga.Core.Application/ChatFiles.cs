@@ -24,7 +24,7 @@ public enum MalwareScanResult { Pending, Clean, Malicious, Failed }
 
 public interface IChatFileStorage
 {
-    Task UploadAsync(string blobPath, Stream content, string contentType, CancellationToken ct);
+    Task UploadAsync(string blobPath, Stream content, string contentType, string sha256, CancellationToken ct);
     Task<Stream> OpenReadAsync(string blobPath, CancellationToken ct);
     Task<MalwareScanResult> GetMalwareScanResultAsync(string blobPath, CancellationToken ct);
 }

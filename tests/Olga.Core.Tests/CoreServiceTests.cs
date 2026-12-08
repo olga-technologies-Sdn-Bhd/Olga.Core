@@ -533,6 +533,35 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Message_history_pages_backwards_while_forward_sync_still_returns_new_messages()
+    {
+        await using var db = Db(); SeedMembersAndEvent(db);
+        db.MemberProfiles.Add(new MemberProfile { MemberId = "C", DisplayName = "C", Status = "ACTIVE" });
+        await db.SaveChangesAsync();
+        var service = Service(db);
+        var conversation = await ConnectAsync(service, "A", "B");
+        var other = await ConnectAsync(service, "A", "C");
+        await service.SendMessageAsync("A", conversation, new("history-1", "One"), "history-key-1", default);
+        await service.SendMessageAsync("B", conversation, new("history-2", "Two"), "history-key-2", default);
+        var third = await service.SendMessageAsync("A", conversation, new("history-3", "Three"), "history-key-3", default);
+
+        var first = await service.GetMessageHistoryAsync("A", conversation, null, 2, default);
+        Assert.Equal(new[] { "history-3", "history-2" }, first.Items.Select(x => x.MessageId));
+        Assert.True(first.HasMore);
+        Assert.NotNull(first.NextCursor);
+
+        var fourth = await service.SendMessageAsync("B", conversation, new("history-4", "Four"), "history-key-4", default);
+        var older = await service.GetMessageHistoryAsync("A", conversation, first.NextCursor, 2, default);
+        Assert.Equal("history-1", Assert.Single(older.Items).MessageId);
+        Assert.False(older.HasMore);
+        Assert.Null(older.NextCursor);
+        Assert.Equal(fourth.MessageId, Assert.Single(await service.GetMessagesAsync("A", conversation, third.ServerSequence, 2, default)).MessageId);
+        await AssertCode("MESSAGE_HISTORY_CURSOR_INVALID", 400, () => service.GetMessageHistoryAsync("A", other, first.NextCursor, 2, default));
+        await AssertCode("MESSAGE_HISTORY_CURSOR_INVALID", 400, () => service.GetMessageHistoryAsync("A", conversation, "invalid!", 2, default));
+        await AssertCode("CONVERSATION_FORBIDDEN", 403, () => service.GetMessageHistoryAsync("C", conversation, first.NextCursor, 2, default));
+    }
+
+    [Fact]
     public async Task Conversation_list_orders_by_latest_activity_and_pages_with_an_opaque_cursor()
     {
         await using var db = Db(); SeedMembersAndEvent(db);
@@ -1909,6 +1938,9 @@ public sealed class CoreServiceTests
 
         var upload = await service.UploadChatAttachmentAsync("A", conversationId, new MemoryStream(ChatSample("jpeg")), ChatSample("jpeg").Length, "application/octet-stream", "beach.jpeg", "up-1", default);
         var replay = await service.UploadChatAttachmentAsync("A", conversationId, new MemoryStream(ChatSample("jpeg")), ChatSample("jpeg").Length, "image/jpeg", "beach.jpeg", "up-1", default);
+        var differentBytes = ChatSample("jpeg");
+        differentBytes[^1] ^= 1;
+        await AssertCode("IDEMPOTENCY_KEY_REUSED", 409, () => service.UploadChatAttachmentAsync("A", conversationId, new MemoryStream(differentBytes), differentBytes.Length, "image/jpeg", "beach.jpeg", "up-1", default));
         Assert.Equal(upload, replay);
         Assert.Equal(("image/jpeg", "beach.jpg"), (upload.MediaType, upload.FileName));
         var asset = db.FileAssets.Single();

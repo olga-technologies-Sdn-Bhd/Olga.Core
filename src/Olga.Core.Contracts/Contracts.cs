@@ -100,6 +100,7 @@ public sealed record ChatAttachmentUploadResponse(string FileAssetId, string Med
 // A deleted message keeps its place in the conversation with a null body and deleted_at set.
 // attachment is set on a FILE message until it is deleted; the file itself comes from GET /v1/messages/{id}/attachment.
 public sealed record MessageResponse(string MessageId, string ConversationId, string SenderMemberId, string MessageType, string? Body, long ServerSequence, string ModerationStatus, DateTimeOffset CreatedAt, DateTimeOffset? DeletedAt = null, MessageAttachment? Attachment = null);
+public sealed record MessageHistoryResponse(IReadOnlyList<MessageResponse> Items, string? NextCursor, bool HasMore);
 // Category: SPAM, HARASSMENT, INAPPROPRIATE, SCAM or OTHER.
 public sealed record MessageReportRequest(string Category, string? Description = null);
 // Category: SPAM, HARASSMENT, INAPPROPRIATE, FAKE_PROFILE or OTHER. resource_type: PROFILE, REQUEST or MESSAGE (optional).

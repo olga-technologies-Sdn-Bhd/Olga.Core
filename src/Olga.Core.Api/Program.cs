@@ -553,6 +553,8 @@ memberV1.MapPut("/conversations/{conversationId}/mute", async (HttpContext c, st
     .WithName("MuteConversation").WithTags("Chat").Produces<ConversationResponse>(200);
 memberV1.MapGet("/conversations/{conversationId}/messages", async (HttpContext c, string conversationId, long? after, int? limit, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetMessagesAsync(Member(c), conversationId, after ?? 0, limit ?? 50, ct)))
     .WithName("ListMessages").WithTags("Chat").Produces<IReadOnlyList<MessageResponse>>(200);
+memberV1.MapGet("/conversations/{conversationId}/messages/history", async (HttpContext c, string conversationId, string? cursor, int? limit, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetMessageHistoryAsync(Member(c), conversationId, cursor, limit ?? 50, ct)))
+    .WithName("ListMessageHistory").WithTags("Chat").Produces<MessageHistoryResponse>(200);
 memberV1.MapPost("/conversations/{conversationId}/messages", async (HttpContext c, string conversationId, MessageCreateRequest body, ICoreService s, CancellationToken ct) => Results.Created($"/v1/conversations/{conversationId}/messages/{body.MessageId}", await s.SendMessageAsync(Member(c), conversationId, body, Idempotency(c), ct)))
     .WithName("SendMessage").WithTags("Chat").Produces<MessageResponse>(201);
 memberV1.MapPost("/conversations/{conversationId}/attachments", async (HttpContext c, string conversationId, ICoreService s, CancellationToken ct) =>
