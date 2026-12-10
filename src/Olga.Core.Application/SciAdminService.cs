@@ -173,12 +173,18 @@ public sealed class SciAdminService(ISciAdminRepository repository) : ISciAdminS
                 or "estimated_score_cap" or "waitlist_threshold" or "network_threshold" or "cosine_floor" or "cosine_span"
                 or "recency_full_days" or "recency_decay_days" or "estimated_recency"))
             throw new DomainException("SCI_CHANGE_PAYLOAD_INVALID");
-        if (request.ChangeType == "OUTCOME_CORRECTION"
-            && (!request.Payload.TryGetProperty("corrected_status",out var status) || status.ValueKind!=JsonValueKind.String
+        if (request.ChangeType == "OUTCOME_CORRECTION")
+        {
+            if (keys.Length != 2
+                || !request.Payload.TryGetProperty("corrected_status", out var status) || status.ValueKind != JsonValueKind.String
                 || status.GetString() is not ("VERIFIED" or "WITHDRAWN")
-                || !request.Payload.TryGetProperty("reason",out var reason) || reason.ValueKind!=JsonValueKind.String
-                || string.IsNullOrWhiteSpace(reason.GetString()) || reason.GetString()!.Length>1000))
-            throw new DomainException("SCI_CHANGE_PAYLOAD_INVALID");
+                || !request.Payload.TryGetProperty("reason", out var reason) || reason.ValueKind != JsonValueKind.String
+                || string.IsNullOrWhiteSpace(reason.GetString()) || reason.GetString()!.Length > 1000)
+                throw new DomainException("SCI_CHANGE_PAYLOAD_INVALID");
+
+            // Outcome corrections contain text fields, not scoring configuration values.
+            return;
+        }
 
         foreach (var property in request.Payload.EnumerateObject())
         {
