@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Olga.Core.Application;
+using Olga.Core.Contracts;
 using Olga.Core.Domain;
 using Olga.Core.Infrastructure;
 
@@ -88,6 +89,47 @@ public sealed class AdminContextServiceTests
         var error = await Assert.ThrowsAsync<DomainException>(() => new AdminContextService(db).ResolveAsync(User("Olga.CommunityAdmin"), default));
 
         Assert.Equal(("ADMIN_PRINCIPAL_NOT_FOUND", 403), (error.Code, error.StatusCode));
+    }
+
+    [Theory]
+    [InlineData("Olga.CommunityAdmin")]
+    [InlineData("Olga.AdminProvisioner")]
+    public async Task Non_platform_admin_cannot_create_a_community(string role)
+    {
+        await using var db = Database();
+        SeedPrincipal(db);
+        await db.SaveChangesAsync();
+        var service = new CommunityAdminService(new AdminContextService(db), new CommunityAdminRepository(db));
+        var input = new AdminCommunityCreateRequest("gs_centriq", "GS CentriQ", "en");
+
+        var denied = await Assert.ThrowsAsync<DomainException>(() => service.CreateAsync(User(role), input, "key", "ref", default));
+
+        Assert.Equal(403, denied.StatusCode);
+        Assert.Empty(db.Communities);
+        Assert.Empty(db.AuditEvents);
+    }
+
+    [Fact]
+    public async Task Platform_community_creation_replays_and_audits_once()
+    {
+        await using var db = Database();
+        SeedPrincipal(db);
+        await db.SaveChangesAsync();
+        var service = new CommunityAdminService(new AdminContextService(db), new CommunityAdminRepository(db));
+        var user = User("Olga.PlatformAdmin");
+        var input = new AdminCommunityCreateRequest("gs_centriq", "GS CentriQ", "en");
+
+        var created = await service.CreateAsync(user, input, "key", "ref", default);
+        var replay = await service.CreateAsync(user, input, "key", "retry", default);
+        var reused = await Assert.ThrowsAsync<DomainException>(() => service.CreateAsync(user, input with { Name = "Other" }, "key", "ref", default));
+        var duplicate = await Assert.ThrowsAsync<DomainException>(() => service.CreateAsync(user, input, "new-key", "ref", default));
+
+        Assert.Equal("gs_centriq", created.CommunityId);
+        Assert.Equal(created.CommunityId, replay.CommunityId);
+        Assert.Equal("IDEMPOTENCY_KEY_REUSED", reused.Code);
+        Assert.Equal("COMMUNITY_ID_ALREADY_EXISTS", duplicate.Code);
+        Assert.Single(db.Communities);
+        Assert.Equal("ADMIN_COMMUNITY_CREATE", Assert.Single(db.AuditEvents).Action);
     }
 
     private static CoreDbContext Database() => new(new DbContextOptionsBuilder<CoreDbContext>()

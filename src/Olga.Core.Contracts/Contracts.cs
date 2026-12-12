@@ -172,6 +172,7 @@ public sealed record AdminConsentPolicyResponse(string PolicyId, string PurposeC
 public sealed record ActiveConsentPolicyResponse(string PolicyId, string PurposeCode, string Version, string Locale, string ContentHash, DateTimeOffset EffectiveFrom, string? CurrentDecision, DateTimeOffset? DecisionCapturedAt);
 public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt, string ETag = "");
 public sealed record AdminCommunityResponse(string CommunityId, string Name, string Status, string DefaultLocale);
+public sealed record AdminCommunityCreateRequest(string? CommunityId, string? Name, string? DefaultLocale);
 public sealed record AdminContextResponse(
     string ActorId,
     string DisplayName,
