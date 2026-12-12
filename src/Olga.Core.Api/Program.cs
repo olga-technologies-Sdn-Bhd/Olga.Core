@@ -199,6 +199,8 @@ builder.Services.AddScoped<IAdminEventService, AdminEventService>();
 builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IAdminContextService, AdminContextService>();
 builder.Services.AddScoped<IAdminAuditService, AdminAuditService>();
+builder.Services.AddScoped<ICommunityAdminRepository, CommunityAdminRepository>();
+builder.Services.AddScoped<CommunityAdminService>();
 if (provisioningOptions is not null)
 {
     if (local) throw new InvalidOperationException("Admin provisioning requires PostgreSQL.");
@@ -825,6 +827,14 @@ eventStaffV1.MapPost("/{eventId}/attendees/{memberId}/check-in", async (HttpCont
 }).WithName("EventStaffCheckInAttendee").Produces(204);
 
 var platformAdminV1 = app.MapGroup("/v1/platform-admin").RequireAuthorization("PlatformAdmin");
+platformAdminV1.MapPost("/communities", async (HttpContext c, AdminCommunityCreateRequest body,
+    CommunityAdminService service, CancellationToken ct) =>
+{
+    var community = await service.CreateAsync(c.User, body, Idempotency(c), c.TraceIdentifier, ct);
+    c.Response.Headers.ETag = FormattableString.Invariant($"\"{community.RowVersion}\"");
+    var value = new AdminCommunityResponse(community.CommunityId, community.Name, community.Status, community.DefaultLocale);
+    return Results.Created($"/v1/admin/communities/{community.CommunityId}", value);
+}).WithName("PlatformAdminCreateCommunity").WithTags("Admin communities").Produces<AdminCommunityResponse>(201);
 var sciAdminV1 = platformAdminV1.MapGroup("/sci");
 sciAdminV1.MapGet("/overview", async (HttpContext c, IAdminContextService contextService, ISciAdminService s, CancellationToken ct) =>
     Results.Ok(await s.GetOverviewAsync(AdminActor(await contextService.ResolveAsync(c.User, ct)), ct)))
