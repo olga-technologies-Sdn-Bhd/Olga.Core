@@ -34,6 +34,11 @@ var adminAudience = builder.Configuration["AdminAuthentication:Audience"] ?? "";
 var adminScope = builder.Configuration["AdminAuthentication:RequiredScope"] ?? "";
 var adminRoles = (builder.Configuration["AdminAuthentication:AllowedRoles"] ?? "Olga.PlatformAdmin,Olga.CommunityAdmin")
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+var provisioningEnabled = builder.Configuration.GetValue<bool>("AdminProvisioning:Enabled");
+var provisioningOptions = provisioningEnabled ? new AdminDirectoryOptions(
+    ProvisioningId(builder.Configuration, "ManagedIdentityClientId"),
+    ProvisioningId(builder.Configuration, "TenantId"), ProvisioningId(builder.Configuration, "ServicePrincipalId"),
+    ProvisioningId(builder.Configuration, "CommunityAdminRoleId")) : null;
 var adminOrigins = builder.Configuration
     .GetSection("Cors:AdminOrigins")
     .GetChildren()
@@ -74,6 +79,9 @@ builder.Services.AddAuthorization(options =>
 {
     options.AddPolicy("AdminAccess", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
         HasScope(context.User, adminScope) && context.User.FindAll("roles").Any(claim => adminRoles.Contains(claim.Value, StringComparer.Ordinal))));
+    options.AddPolicy("AdminProvisioner", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
+        provisioningOptions is not null && context.User.FindFirst("tid")?.Value == provisioningOptions.TenantId.ToString("D")
+        && context.User.IsInRole(AdminProvisioningService.Role)));
     options.AddPolicy("PlatformAdmin", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
         HasScope(context.User, adminScope) && context.User.FindAll("roles").Any(claim => claim.Value == "Olga.PlatformAdmin")));
     options.AddPolicy("EventStaff", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
@@ -191,6 +199,16 @@ builder.Services.AddScoped<IAdminEventService, AdminEventService>();
 builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IAdminContextService, AdminContextService>();
 builder.Services.AddScoped<IAdminAuditService, AdminAuditService>();
+if (provisioningOptions is not null)
+{
+    if (local) throw new InvalidOperationException("Admin provisioning requires PostgreSQL.");
+    builder.Services.AddSingleton(provisioningOptions);
+    builder.Services.AddSingleton<Azure.Core.TokenCredential>(new ManagedIdentityCredential(ManagedIdentityId.FromUserAssignedClientId(provisioningOptions.ManagedIdentityClientId.ToString("D"))));
+    builder.Services.AddHttpClient<IAdminDirectory, EntraAdminDirectory>(client => client.Timeout = TimeSpan.FromSeconds(10))
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+    builder.Services.AddScoped<IAdminProvisioningRepository, AdminProvisioningRepository>();
+    builder.Services.AddScoped<AdminProvisioningService>();
+}
 builder.Services.AddScoped<ISocialCapitalRepository, NpgsqlSocialCapitalRepository>();
 builder.Services.AddScoped<ISocialCapitalService, SocialCapitalService>();
 builder.Services.AddScoped<ISciAdminRepository, NpgsqlSciAdminRepository>();
@@ -611,9 +629,34 @@ memberV1.MapGet("/sync/changes", async (HttpContext c, string? cursor, int? limi
     .WithName("GetSyncChanges").WithTags("Offline sync").Produces<SyncResponse>(200);
 
 var adminV1 = app.MapGroup("/v1/admin").RequireAuthorization("AdminAccess");
-adminV1.MapGet("/context", async (HttpContext c, IAdminContextService s, CancellationToken ct) =>
-    Results.Ok(await s.ResolveAsync(c.User, ct)))
+adminV1.MapGet("/context", async (HttpContext c, IAdminContextService s, IAuthorizationService authorization, CancellationToken ct) =>
+{
+    var context = await s.ResolveAsync(c.User, ct);
+    if ((await authorization.AuthorizeAsync(c.User, "AdminProvisioner")).Succeeded)
+        context = context with { Permissions = context.Permissions.Append(AdminProvisioningService.Permission).ToArray() };
+    return Results.Ok(context);
+})
     .WithName("AdminGetContext").WithTags("Admin context").Produces<AdminContextResponse>(200);
+if (provisioningOptions is not null)
+{
+    var provision = adminV1.MapGroup("/provisioning").RequireAuthorization("AdminProvisioner").WithTags("Admin provisioning");
+    provision.MapGet("/communities", async (HttpContext c, IAdminContextService s, CancellationToken ct) =>
+        Results.Ok((await s.ResolveAsync(c.User, ct)).Communities));
+    provision.MapPost("/lookup", async (HttpContext c, AdminDirectoryLookupRequest body,
+        IAdminContextService context, AdminProvisioningService s, CancellationToken ct) =>
+    {
+        var actor = await context.ResolveAsync(c.User, ct);
+        if (actor.Communities.Count == 0) throw new DomainException("ADMIN_COMMUNITY_REQUIRED", 403);
+        c.Response.Headers.CacheControl = "no-store";
+        return Results.Ok(await s.LookupAsync(body.WorkEmail, ct));
+    });
+    provision.MapPost("/grants", async (HttpContext c, AdminCommunityGrantRequest body,
+        AdminProvisioningService s, CancellationToken ct) =>
+    {
+        await s.GrantAsync(c.User, body, c.TraceIdentifier, ct);
+        return Results.NoContent();
+    });
+}
 adminV1.MapGet("/communities", async (HttpContext c, IAdminContextService s, CancellationToken ct) =>
     Results.Ok((await s.ResolveAsync(c.User, ct)).Communities))
     .WithName("AdminListCommunities").WithTags("Admin context").Produces<IReadOnlyList<AdminCommunityResponse>>(200);
@@ -864,6 +907,11 @@ static bool IsInvitationOpen(PathString path) =>
     path.StartsWithSegments("/v1/invitations", out var rest) && rest.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries) is [_, "open"];
 
 string Idempotency(HttpContext context) => context.Request.Headers[idempotencyKeyHeader].ToString();
+
+static Guid ProvisioningId(IConfiguration configuration, string key) =>
+    Guid.TryParse(configuration[$"AdminProvisioning:{key}"], out var value) && value != Guid.Empty
+        ? value
+        : throw new InvalidOperationException($"AdminProvisioning:{key} must contain a valid ID.");
 
 static SciAdminActor AdminActor(AdminContextResponse context) =>
     new(context.ActorId, context.Roles.ToHashSet(StringComparer.Ordinal));
