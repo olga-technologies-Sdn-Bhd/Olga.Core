@@ -114,9 +114,12 @@ builder.Services.AddOpenApi(options =>
         {
             var adminMutation = context.Description.RelativePath?.StartsWith("v1/admin/", StringComparison.OrdinalIgnoreCase) == true
                 || context.Description.RelativePath?.StartsWith("v1/platform-admin/", StringComparison.OrdinalIgnoreCase) == true;
-            AddHeaderParameter(operation, ifMatchHeader, adminMutation, adminMutation
+            var fieldVisibility = context.Description.RelativePath?.StartsWith("v1/me/field-visibility/", StringComparison.OrdinalIgnoreCase) == true;
+            AddHeaderParameter(operation, ifMatchHeader, adminMutation || fieldVisibility, adminMutation
                 ? "Strong ETag returned with the latest admin resource representation."
-                : "ETag returned by GET /v1/me/profile. Required after the initial empty draft update.");
+                : fieldVisibility
+                    ? "ETag of the field returned by GET /v1/me/field-visibility; \"0\" before the field is first saved."
+                    : "ETag returned by GET /v1/me/profile. Required after the initial empty draft update.");
         }
 
         return Task.CompletedTask;
@@ -396,6 +399,13 @@ memberV1.MapGet("/me/discovery-preference", async (HttpContext c, ISocialCapital
 memberV1.MapPut("/me/discovery-preference", async (HttpContext c, MemberDiscoveryPreferenceRequest body, ISocialCapitalService s, CancellationToken ct) =>
     { var value=await s.SaveDiscoveryPreferenceAsync(Member(c),body,c.Request.Headers[ifMatchHeader].ToString(),ct); c.Response.Headers.ETag=value.ETag; return Results.Ok(value); })
     .WithMetadata(new IfMatchMetadata()).WithName("SaveDiscoveryPreference").WithTags("Privacy").Produces<MemberDiscoveryPreferenceResponse>(200);
+memberV1.MapGet("/me/field-visibility", async (HttpContext c, ICoreService s, CancellationToken ct) =>
+    { var value = await s.GetFieldVisibilityAsync(Member(c), ct); c.Response.Headers.ETag = value.ETag; return Results.Ok(value); })
+    .WithName("GetFieldVisibility").WithTags("Privacy").Produces<FieldVisibilityPage>(200);
+memberV1.MapPut("/me/field-visibility/{fieldCode}", async (HttpContext c, string fieldCode, FieldVisibilityUpdateRequest body, ICoreService s, CancellationToken ct) =>
+    { var value = await s.SetFieldVisibilityAsync(Member(c), fieldCode, body, c.Request.Headers[ifMatchHeader].ToString(), c.TraceIdentifier, ct); c.Response.Headers.ETag = value.ETag; return Results.Ok(value); })
+    .WithMetadata(new IfMatchMetadata()).WithName("SetFieldVisibility").WithTags("Privacy").Produces<FieldVisibilityResponse>(200)
+    .Produces<ApiError>(400).Produces<ApiError>(412).Produces<ApiError>(428);
 memberV1.MapGet("/notifications",async(HttpContext c,string? cursor,int? limit,ISocialCapitalService s,CancellationToken ct)=>
     Results.Ok(await s.GetInAppNotificationsAsync(Member(c),cursor,limit??20,ct)))
     .WithName("GetInAppNotifications").WithTags("Notifications").Produces<InAppNotificationPage>(200);
