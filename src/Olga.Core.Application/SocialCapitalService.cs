@@ -14,12 +14,15 @@ public sealed record ProtectedContactImport(
     byte[]? IndustryCiphertext,
     byte[]? CityCiphertext);
 
+public sealed record ContactIdentityHash(string Ref, string IdentifierType, string Hash);
+
 public interface ISocialCapitalRepository
 {
     Task<VentureResponse> CreateVentureAsync(string ownerMemberId, VentureCreateRequest request, CancellationToken ct);
     Task<IReadOnlyList<VentureResponse>> ListVenturesAsync(string ownerMemberId, CancellationToken ct);
     Task<VentureResponse?> GetVentureAsync(string ownerMemberId, string ventureId, CancellationToken ct);
     Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, IReadOnlyList<ProtectedContactImport> contacts, int retentionDays, CancellationToken ct);
+    Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
     Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -48,6 +51,7 @@ public interface ISocialCapitalService
     Task<IReadOnlyList<VentureResponse>> ListVenturesAsync(string ownerMemberId, CancellationToken ct);
     Task<VentureResponse> GetVentureAsync(string ownerMemberId, string ventureId, CancellationToken ct);
     Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, ContactImportRequest request, CancellationToken ct);
+    Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
     Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -124,6 +128,32 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
                 ProtectOptional(item.City, "CITY"));
         }).ToArray();
         return repository.ImportContactsAsync(ownerMemberId, protectedContacts, request.RetentionDays, ct);
+    }
+
+    // Which of the caller's contacts are members who chose to be found by that phone or email.
+    // Read-only: contacts are hashed for the lookup and never stored or logged.
+    public async Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct)
+    {
+        if (request.Contacts is null || request.Contacts.Count is < 1 or > 500
+            || request.Contacts.Any(x => string.IsNullOrWhiteSpace(x.Ref) || x.Ref.Length > 64 || TooLong(x.Email, 320) || TooLong(x.Phone, 32))
+            || request.Contacts.Select(x => x.Ref).Distinct(StringComparer.Ordinal).Count() != request.Contacts.Count)
+            throw new DomainException("CONTACT_MATCH_INVALID");
+
+        var identities = new List<ContactIdentityHash>(request.Contacts.Count);
+        foreach (var item in request.Contacts)
+        {
+            Add(item.Ref, "EMAIL", item.Email, identityProtector.EmailLookupHash);
+            Add(item.Ref, "PHONE", item.Phone, identityProtector.PhoneLookupHash);
+        }
+        return new(identities.Count == 0 ? [] : await repository.MatchContactsAsync(memberId, identities, ct));
+
+        // An address book holds odd values: one that isn't a valid email or phone matches nobody.
+        void Add(string contactRef, string type, string? value, Func<string, string> hash)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return;
+            try { identities.Add(new(contactRef, type, hash(value))); }
+            catch (DomainException) { }
+        }
     }
 
     public Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct)

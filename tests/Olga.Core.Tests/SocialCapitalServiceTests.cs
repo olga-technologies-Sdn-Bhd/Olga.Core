@@ -134,6 +134,35 @@ public sealed class SocialCapitalServiceTests
         Assert.Empty(repository.Calls);
     }
 
+    [Fact]
+    public async Task Matching_contacts_sends_only_hashes_and_skips_values_that_cannot_match()
+    {
+        var (service, repository) = Create();
+        var protector = new AesIdentityProtector(new byte[32]);
+
+        await service.MatchContactsAsync(Owner, new([new("a", "Person@Example.com", "+60123456789"), new("b", null, "not a phone"), new("c")]), default);
+
+        Assert.Equal([("a", "EMAIL", protector.EmailLookupHash("person@example.com")), ("a", "PHONE", protector.PhoneLookupHash("+60123456789"))],
+            repository.Identities.Select(x => (x.Ref, x.IdentifierType, x.Hash)));
+    }
+
+    [Fact]
+    public async Task Matching_contacts_rejects_empty_oversized_and_duplicate_requests()
+    {
+        var (service, repository) = Create();
+        ContactMatchRequest[] invalid =
+        [
+            new([]),
+            new(Enumerable.Range(0, 501).Select(x => new ContactMatchItem($"r{x}", "a@example.com")).ToArray()),
+            new([new("same", "a@example.com"), new("same", "b@example.com")]),
+            new([new("", "a@example.com")])
+        ];
+
+        foreach (var request in invalid)
+            Assert.Equal("CONTACT_MATCH_INVALID", (await Assert.ThrowsAsync<DomainException>(() => service.MatchContactsAsync(Owner, request, default))).Code);
+        Assert.Empty(repository.Identities);
+    }
+
     private static (SocialCapitalService Service, RecordingRepository Repository) Create()
     {
         var repository = new RecordingRepository();
@@ -143,7 +172,11 @@ public sealed class SocialCapitalServiceTests
     private sealed class RecordingRepository : ISocialCapitalRepository
     {
         public List<(string Method, string Member, string? Argument)> Calls { get; } = [];
+        public IReadOnlyList<ContactIdentityHash> Identities { get; private set; } = [];
         private static readonly DateTimeOffset Now = DateTimeOffset.UnixEpoch;
+
+        public Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct)
+        { Identities = identities; return Task.FromResult<IReadOnlyList<ContactMatchResponse>>([]); }
 
         public Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
         { Calls.Add(("ListContacts", ownerMemberId, cursor)); return Task.FromResult(new ImportedContactPage([], null)); }

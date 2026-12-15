@@ -145,6 +145,49 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         return new(importedLinkIds.Count, importedLinkIds);
     }
 
+    // Only members who turned on being found by that identifier, with a verified identity and a profile
+    // other members may see. Blocked (either way) and suppressed people are left out without saying so.
+    public async Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct)
+    {
+        await using var command = dataSource.CreateCommand("""
+            WITH contact AS (
+                SELECT ref, identifier_type, identifier_hash
+                FROM unnest(@refs, @types, @hashes) AS t(ref, identifier_type, identifier_hash)),
+            found AS (
+                SELECT DISTINCT ON (mi.member_id) mi.member_id, c.ref
+                FROM contact c
+                JOIN iam.member_identity mi ON mi.provider=c.identifier_type AND mi.provider_subject_hash=c.identifier_hash::character(64)
+                JOIN core.member_discovery_preference d ON d.member_id=mi.member_id
+                    AND ((mi.provider='EMAIL' AND d.find_by_email) OR (mi.provider='PHONE' AND d.find_by_phone))
+                WHERE mi.status='ACTIVE' AND mi.verified_at IS NOT NULL AND mi.member_id<>@member_id
+                  AND NOT EXISTS (SELECT 1 FROM social.contact_suppression s WHERE s.hash_key_version='identity-v1'
+                      AND s.identifier_type=mi.provider AND s.identifier_hash=mi.provider_subject_hash)
+                ORDER BY mi.member_id, c.ref)
+            SELECT f.ref, f.member_id, p.display_name, p.headline,
+                   CASE WHEN EXISTS (SELECT 1 FROM social.connection cn WHERE cn.status='ACTIVE'
+                                 AND cn.member_low_id IN (f.member_id,@member_id) AND cn.member_high_id IN (f.member_id,@member_id)) THEN 'CONNECTED'
+                        WHEN EXISTS (SELECT 1 FROM social.connection_request r WHERE r.status='PENDING' AND r.expires_at>CURRENT_TIMESTAMP
+                                 AND r.sender_member_id=@member_id AND r.recipient_member_id=f.member_id) THEN 'REQUESTED'
+                        ELSE 'NONE' END
+            FROM found f
+            JOIN iam.member m ON m.member_id=f.member_id AND m.deleted_at IS NULL
+            JOIN core.member_profile p ON p.member_id=f.member_id AND p.profile_status='ACTIVE' AND p.visibility IN ('PUBLIC','MEMBERS')
+            WHERE NOT EXISTS (SELECT 1 FROM social.member_block mb WHERE mb.removed_at IS NULL
+                AND ((mb.blocker_member_id=@member_id AND mb.blocked_member_id=f.member_id)
+                  OR (mb.blocker_member_id=f.member_id AND mb.blocked_member_id=@member_id)))
+            ORDER BY p.display_name, f.member_id
+            """);
+        Add(command, "member_id", memberId);
+        command.Parameters.Add("refs", NpgsqlDbType.Array | NpgsqlDbType.Text).Value = identities.Select(x => x.Ref).ToArray();
+        command.Parameters.Add("types", NpgsqlDbType.Array | NpgsqlDbType.Text).Value = identities.Select(x => x.IdentifierType).ToArray();
+        command.Parameters.Add("hashes", NpgsqlDbType.Array | NpgsqlDbType.Text).Value = identities.Select(x => x.Hash).ToArray();
+        var matches = new List<ContactMatchResponse>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            matches.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), NullableString(reader, 3), reader.GetString(4)));
+        return matches;
+    }
+
     public async Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);

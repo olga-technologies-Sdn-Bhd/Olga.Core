@@ -26,6 +26,7 @@ const string ifMatchHeader = "If-Match";
 const string adminCorsPolicy = "AdminPortal";
 const string phoneSendRateLimit = "PhoneVerificationSend";
 const string phoneCheckRateLimit = "PhoneVerificationCheck";
+const string contactMatchRateLimit = "ContactMatch";
 var defaultMemberId = builder.Configuration["Mvp:DefaultMemberId"] ?? "A123";
 var defaultCommunityId = builder.Configuration["Mvp:DefaultCommunityId"] ?? "olga";
 var includeExceptionDetails = builder.Configuration.GetValue<bool>("Diagnostics:IncludeExceptionDetails");
@@ -131,11 +132,16 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy(phoneCheckRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new SlidingWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
+    // Enough to check a large address book in batches, too slow to try every phone number.
+    // Per member: behind the Azure ingress every caller shares one address.
+    options.AddPolicy(contactMatchRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
+        context.Request.Headers[memberIdHeader].ToString() is { Length: > 0 and <= 64 } id ? id : defaultMemberId,
+        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
     options.OnRejected = async (context, ct) =>
     {
         if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
             context.HttpContext.Response.Headers["Retry-After"] = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        await Error(context.HttpContext, 429, "PHONE_VERIFICATION_RATE_LIMITED");
+        await Error(context.HttpContext, 429, context.HttpContext.Request.Path.StartsWithSegments("/v1/contacts") ? "CONTACT_MATCH_RATE_LIMITED" : "PHONE_VERIFICATION_RATE_LIMITED");
     };
 });
 // Realtime chat through Azure SignalR when SignalR:Endpoint is set (keyless, managed identity); in-process otherwise.
@@ -357,6 +363,10 @@ memberV1.MapGet("/ventures/{ventureId}", async (HttpContext c, string ventureId,
 memberV1.MapPost("/contacts/imports", async (HttpContext c, ContactImportRequest body, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.ImportContactsAsync(Member(c), body, ct)))
     .WithName("ImportContacts").WithTags("Social capital").Produces<ContactImportResponse>(200);
+memberV1.MapPost("/contacts/matches", async (HttpContext c, ContactMatchRequest body, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.MatchContactsAsync(Member(c), body, ct)))
+    .WithName("MatchContacts").WithTags("Social capital").RequireRateLimiting(contactMatchRateLimit)
+    .Produces<ContactMatchListResponse>(200).Produces<ApiError>(400).Produces<ApiError>(429);
 memberV1.MapPost("/invite-batches", async (HttpContext c, InviteBatchCreateRequest body, ISocialCapitalService s, CancellationToken ct) =>
 {
     var value = await s.CreateInviteBatchAsync(Member(c), body, Idempotency(c), ct); c.Response.Headers.ETag = value.ETag;
