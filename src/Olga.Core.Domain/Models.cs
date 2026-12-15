@@ -438,6 +438,16 @@ public sealed class MessageReceipt
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
+// core.profile_field_visibility: who can see one profile field (PRIVATE, MATCHED, CONNECTED or MEMBERS).
+public sealed class ProfileFieldVisibility
+{
+    public string MemberId { get; set; } = "";
+    public string FieldCode { get; set; } = "";
+    public string Audience { get; set; } = "CONNECTED";
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public long RowVersion { get; set; } = 1;
+}
+
 public sealed class NotificationPreference
 {
     public string MemberId { get; set; } = "";

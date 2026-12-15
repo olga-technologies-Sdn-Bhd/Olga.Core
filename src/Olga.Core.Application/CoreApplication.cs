@@ -43,6 +43,7 @@ public interface ICoreStore
     IQueryable<FileAsset> FileAssets { get; }
     IQueryable<FileAssetLink> FileAssetLinks { get; }
     IQueryable<NotificationPreference> NotificationPreferences { get; }
+    IQueryable<ProfileFieldVisibility> FieldVisibilities { get; }
     IQueryable<MemberDevice> Devices { get; }
     IQueryable<PushToken> PushTokens { get; }
     IQueryable<PrivacyRequest> PrivacyRequests { get; }
@@ -93,6 +94,8 @@ public interface ICoreService
     Task ProvisionMemberAsync(string memberId, CancellationToken ct);
     Task<ProfileResponse> GetOwnProfileAsync(string memberId, CancellationToken ct);
     Task<ProfileResponse> GetVisibleProfileAsync(string actorId, string memberId, CancellationToken ct);
+    Task<FieldVisibilityPage> GetFieldVisibilityAsync(string memberId, CancellationToken ct);
+    Task<FieldVisibilityResponse> SetFieldVisibilityAsync(string memberId, string fieldCode, FieldVisibilityUpdateRequest request, string? ifMatch, string correlationId, CancellationToken ct);
     Task<ProfileResponse> UpdateProfileAsync(string memberId, ProfileUpdateRequest request, string? ifMatch, CancellationToken ct);
     Task<IReadOnlyList<IndustryResponse>> GetIndustriesAsync(CancellationToken ct);
     Task<IndustryQuestionnaireResponse> GetIndustryQuestionnaireAsync(string sectorCode, CancellationToken ct);
@@ -397,15 +400,79 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return Task.FromResult(WithContactHints(Map(profile)));
     }
 
-    public Task<ProfileResponse> GetVisibleProfileAsync(string actorId, string memberId, CancellationToken ct)
+    public async Task<ProfileResponse> GetVisibleProfileAsync(string actorId, string memberId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var profile = FindProfile(memberId);
-        if ((profile.Visibility == "HIDDEN" || profile.Visibility == "CONNECTED" && !IsConnected(actorId, memberId)) && actorId != memberId)
+        var self = actorId == memberId;
+        var connected = !self && IsConnected(actorId, memberId);
+        if ((profile.Visibility == "HIDDEN" || profile.Visibility == "CONNECTED" && !connected) && !self)
             throw new DomainException("PROFILE_NOT_FOUND", 404);
         // Names stay hidden until members connect (a Commit is accepted).
         var mapped = Map(profile);
-        return Task.FromResult(actorId == memberId || IsConnected(actorId, memberId) ? mapped : mapped with { DisplayName = null });
+        if (!self && !connected) mapped = mapped with { DisplayName = null };
+        // The intent is left out entirely (never null) unless this viewer may see it, so its existence is not revealed.
+        if (self || connected && !IsBlocked(actorId, memberId) && FieldAudience(memberId, IntentField) == "CONNECTED")
+        {
+            var intent = LatestIntent(await store.GetMemberIntentsAsync(memberId, ct));
+            if (intent is not null) mapped = mapped with { Intent = intent };
+        }
+        return mapped;
+    }
+
+    public Task<FieldVisibilityPage> GetFieldVisibilityAsync(string memberId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        EnsureNotDeletionPending(memberId);
+        var rows = store.FieldVisibilities.Where(x => x.MemberId == memberId).ToList();
+        var items = VisibilityFields.Select(code => ToFieldVisibility(code, rows.SingleOrDefault(x => x.FieldCode == code))).ToArray();
+        // One field today, so the page ETag is that field's; each item also carries its own for PUT.
+        return Task.FromResult(new FieldVisibilityPage(items, items[0].ETag));
+    }
+
+    public async Task<FieldVisibilityResponse> SetFieldVisibilityAsync(string memberId, string fieldCode, FieldVisibilityUpdateRequest request, string? ifMatch, string correlationId, CancellationToken ct)
+    {
+        if (!VisibilityFields.Contains(fieldCode, StringComparer.Ordinal) || request?.Audience is not ("CONNECTED" or "PRIVATE"))
+            throw new DomainException("FIELD_VISIBILITY_INVALID");
+        if (string.IsNullOrWhiteSpace(ifMatch)) throw new DomainException("IF_MATCH_REQUIRED", 428);
+        if (!long.TryParse(ifMatch.Trim().Trim('"'), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var expectedVersion))
+            throw new DomainException("ETAG_MISMATCH", 412);
+        EnsureNotDeletionPending(memberId);
+        var row = store.FieldVisibilities.SingleOrDefault(x => x.MemberId == memberId && x.FieldCode == fieldCode);
+        // No row yet reads as version 0, the ETag GET returns for the default.
+        if (expectedVersion != (row?.RowVersion ?? 0)) throw new DomainException("ETAG_MISMATCH", 412);
+        var now = DateTimeOffset.UtcNow;
+        if (row is null) { row = new ProfileFieldVisibility { MemberId = memberId, FieldCode = fieldCode }; store.Add(row); }
+        else if (!store.IsRelational) row.RowVersion++;
+        row.Audience = request.Audience; row.UpdatedAt = now;
+        AddChange(memberId, "PROFILE", memberId, "UPSERT", new { field_visibility = new { field_code = fieldCode, audience = row.Audience, updated_at = now } });
+        store.Add(new AuditEvent
+        {
+            ActorType = "MEMBER", ActorId = memberId, Action = "PROFILE_FIELD_VISIBILITY_CHANGED", ResourceType = "PROFILE_FIELD_VISIBILITY",
+            ResourceId = memberId, CorrelationId = correlationId,
+            MetadataJson = JsonSerializer.Serialize(new { field_code = fieldCode, audience = row.Audience }, JsonOptions)
+        });
+        await store.SaveAsync(ct);
+        return ToFieldVisibility(fieldCode, row);
+    }
+
+    private const string IntentField = "INTENT";
+    private static readonly string[] VisibilityFields = [IntentField];
+
+    private string FieldAudience(string memberId, string fieldCode) =>
+        store.FieldVisibilities.Where(x => x.MemberId == memberId && x.FieldCode == fieldCode).Select(x => x.Audience).SingleOrDefault() ?? "CONNECTED";
+
+    private static FieldVisibilityResponse ToFieldVisibility(string fieldCode, ProfileFieldVisibility? row) => row is null
+        ? new(fieldCode, "CONNECTED", null, "\"0\"")
+        : new(fieldCode, row.Audience, row.UpdatedAt, $"\"{row.RowVersion}\"");
+
+    // The latest live (MATCH_READY, unexpired) intent; what the member is looking for (WANT) comes before what they offer.
+    private static MemberIntentSummary? LatestIntent(IReadOnlyList<ExportIntent> intents)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var live = intents.Where(x => x.Status == "MATCH_READY" && x.ExpiresAt > now && !string.IsNullOrWhiteSpace(x.Text))
+            .OrderByDescending(x => x.IntentType == "WANT").ThenByDescending(x => x.CreatedAt).FirstOrDefault();
+        return live is null ? null : new(live.Text, live.CreatedAt);
     }
 
     public async Task<ProfileImageUploadResponse> UploadProfileImageAsync(string memberId, Stream content, long contentLength, string declaredContentType, string idempotencyKey, string? ifMatch, CancellationToken ct)

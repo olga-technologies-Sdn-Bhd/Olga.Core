@@ -69,6 +69,17 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         AssertHeader(profileUpdate, "Idempotency-Key", required: true, maxLength: 128);
         AssertHeader(profileUpdate, "If-Match", required: false);
 
+        var fieldVisibilityGet = Operation(document, "/v1/me/field-visibility", "get");
+        AssertHeader(fieldVisibilityGet, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(fieldVisibilityGet, "Idempotency-Key");
+        AssertNoHeader(fieldVisibilityGet, "If-Match");
+
+        var fieldVisibilityPut = Operation(document, "/v1/me/field-visibility/{fieldCode}", "put");
+        AssertHeader(fieldVisibilityPut, "X-Member-Id", required: false, maxLength: 64);
+        AssertHeader(fieldVisibilityPut, "Idempotency-Key", required: true, maxLength: 128);
+        AssertHeader(fieldVisibilityPut, "If-Match", required: true);
+        Assert.Equal("SetFieldVisibility", fieldVisibilityPut.GetProperty("operationId").GetString());
+
         var industryQuestionnaire = Operation(document, "/v1/me/profile/industry-questionnaire", "put");
         AssertHeader(industryQuestionnaire, "X-Member-Id", required: false, maxLength: 64);
         AssertHeader(industryQuestionnaire, "Idempotency-Key", required: true, maxLength: 128);
@@ -182,6 +193,26 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         Assert.True(properties.TryGetProperty("live_count", out _));
         Assert.True(properties.TryGetProperty("check_in_required", out _));
         Assert.True(properties.TryGetProperty("registration_status", out _));
+    }
+
+    [Fact]
+    public async Task Member_profile_and_field_visibility_schemas_expose_intent_and_audience()
+    {
+        using var document = await GetDocumentAsync();
+        var schemas = document.RootElement.GetProperty("components").GetProperty("schemas");
+
+        var intent = schemas.GetProperty("ProfileResponse").GetProperty("properties").GetProperty("intent");
+        Assert.Contains("MemberIntentSummary", intent.ToString());
+        var summary = schemas.GetProperty("MemberIntentSummary").GetProperty("properties");
+        Assert.True(summary.TryGetProperty("text", out _));
+        Assert.True(summary.TryGetProperty("updated_at", out _));
+
+        var page = schemas.GetProperty("FieldVisibilityPage").GetProperty("properties");
+        Assert.True(page.TryGetProperty("items", out _));
+        Assert.True(page.TryGetProperty("e_tag", out _));
+        var item = schemas.GetProperty("FieldVisibilityResponse").GetProperty("properties");
+        foreach (var name in new[] { "field_code", "audience", "updated_at", "e_tag" }) Assert.True(item.TryGetProperty(name, out _), name);
+        Assert.True(schemas.GetProperty("FieldVisibilityUpdateRequest").GetProperty("properties").TryGetProperty("audience", out _));
     }
 
     [Fact]
