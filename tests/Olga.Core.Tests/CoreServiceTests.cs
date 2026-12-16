@@ -1458,6 +1458,138 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Events_list_returns_description_and_venue_id()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        await db.SaveChangesAsync();
+        db.Venues.Add(new Venue { VenueId = "V", Name = "Grand Hyatt KL", CountryCode = "MY" });
+        var evt = db.EventRecords.Single(x => x.EventId == "E");
+        evt.VenueId = "V";
+        evt.Description = "Breakfast for AI in education leaders";
+        await db.SaveChangesAsync();
+
+        var result = Assert.Single(await service.GetEventsAsync(null, default));
+
+        Assert.Equal("V", result.VenueId);
+        Assert.Equal("Breakfast for AI in education leaders", result.Description);
+    }
+
+    [Fact]
+    public async Task Venues_list_counts_members_live_now_and_upcoming_events()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A");
+        db.Venues.AddRange(
+            new Venue { VenueId = "V", Name = "Aurelia Hotel", City = "Kuala Lumpur", CountryCode = "MY" },
+            new Venue { VenueId = "W", Name = "Juniper Table", CountryCode = "MY" },
+            new Venue { VenueId = "X", Name = "Other community", CountryCode = "MY", CommunityId = "other" });
+        await db.SaveChangesAsync();
+        db.EventRecords.Single(x => x.EventId == "E").VenueId = "V";
+        db.EventRecords.AddRange(
+            new EventRecord { EventId = "F", Name = "HR leaders breakfast", VenueId = "V", StartsAt = DateTimeOffset.UtcNow.AddDays(2), EndsAt = DateTimeOffset.UtcNow.AddDays(2).AddHours(2) },
+            new EventRecord { EventId = "G", Name = "Past dinner", VenueId = "V", StartsAt = DateTimeOffset.UtcNow.AddDays(-3), EndsAt = DateTimeOffset.UtcNow.AddDays(-3).AddHours(2) });
+        db.LiveModeSessions.AddRange(
+            new LiveModeSession { EventId = "E", MemberId = "A", ActiveUntil = DateTimeOffset.UtcNow.AddMinutes(30) },
+            new LiveModeSession { EventId = "E", MemberId = "B", ActiveUntil = DateTimeOffset.UtcNow.AddMinutes(30) });
+        await db.SaveChangesAsync();
+
+        var venues = await service.GetVenuesAsync("A", default);
+
+        Assert.Equal(["Aurelia Hotel", "Juniper Table"], venues.Select(x => x.Name));
+        var aurelia = venues[0];
+        Assert.Equal(2, aurelia.MembersHereNow);
+        Assert.Equal(1, aurelia.UpcomingEventCount);
+        Assert.Equal("F", aurelia.NextEvent?.EventId);
+        Assert.Equal(0, venues[1].MembersHereNow);
+        Assert.Null(venues[1].NextEvent);
+    }
+
+    [Fact]
+    public async Task Updates_list_commits_then_recent_connections_then_events()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B", "C");
+        db.MemberProfiles.Add(new MemberProfile { MemberId = "C", DisplayName = "Cara Lim", Headline = "Founder, fintech", Status = "ACTIVE" });
+        db.EventRecords.AddRange(
+            new EventRecord { EventId = "F", Name = "Later", StartsAt = DateTimeOffset.UtcNow.AddDays(2), EndsAt = DateTimeOffset.UtcNow.AddDays(2).AddHours(2) },
+            new EventRecord { EventId = "G", Name = "Past", StartsAt = DateTimeOffset.UtcNow.AddDays(-3), EndsAt = DateTimeOffset.UtcNow.AddDays(-3).AddHours(2) });
+        db.SocialConnectionRequests.Add(new ConnectionRequest { RequestId = "R", SenderMemberId = "B", RecipientMemberId = "A", ContextId = "E", ExpiresAt = DateTimeOffset.UtcNow.AddDays(1) });
+        db.SocialConnections.AddRange(
+            new Connection { ConnectionId = "K1", MemberLowId = "A", MemberHighId = "C", AcceptedRequestId = "x", ConnectedAt = DateTimeOffset.UtcNow.AddHours(-2) },
+            new Connection { ConnectionId = "K2", MemberLowId = "A", MemberHighId = "B", AcceptedRequestId = "y", ConnectedAt = DateTimeOffset.UtcNow.AddDays(-40) });
+        db.ChatConversations.Add(new Conversation { ConversationId = "CV1", ConnectionId = "K1" });
+        await db.SaveChangesAsync();
+
+        var updates = await service.GetUpdatesAsync("A", default);
+
+        Assert.Equal(["COMMIT_RECEIVED", "CONNECTED", "EVENT_NOW", "EVENT_UPCOMING"], updates.Select(x => x.Kind));
+        Assert.Equal("R", updates[0].RequestId);
+        Assert.Null(updates[0].MemberId);
+        Assert.Equal(("C", "Cara Lim", "Founder, fintech", "CV1"), (updates[1].MemberId, updates[1].Title, updates[1].Detail, updates[1].ConversationId));
+        Assert.Equal(["E", "F"], updates.Skip(2).Select(x => x.EventId));
+    }
+
+    [Fact]
+    public async Task Updates_leave_out_blocked_members()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B");
+        db.SocialConnectionRequests.Add(new ConnectionRequest { RequestId = "R", SenderMemberId = "B", RecipientMemberId = "A", ContextId = "E", ExpiresAt = DateTimeOffset.UtcNow.AddDays(1) });
+        db.SocialConnections.Add(new Connection { ConnectionId = "K", MemberLowId = "A", MemberHighId = "B", AcceptedRequestId = "x" });
+        db.MemberBlocks.Add(new MemberBlock { BlockerMemberId = "A", BlockedMemberId = "B" });
+        await db.SaveChangesAsync();
+
+        var updates = await service.GetUpdatesAsync("A", default);
+
+        Assert.DoesNotContain(updates, x => x.Kind is "COMMIT_RECEIVED" or "CONNECTED");
+    }
+
+    [Fact]
+    public async Task Venue_detail_lists_current_and_upcoming_events_only()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A");
+        db.Venues.Add(new Venue { VenueId = "V", Name = "Aurelia Hotel", CountryCode = "MY" });
+        await db.SaveChangesAsync();
+        db.EventRecords.Single(x => x.EventId == "E").VenueId = "V";
+        db.EventRecords.AddRange(
+            new EventRecord { EventId = "F", Name = "Later", VenueId = "V", StartsAt = DateTimeOffset.UtcNow.AddDays(2), EndsAt = DateTimeOffset.UtcNow.AddDays(2).AddHours(2) },
+            new EventRecord { EventId = "G", Name = "Past", VenueId = "V", StartsAt = DateTimeOffset.UtcNow.AddDays(-3), EndsAt = DateTimeOffset.UtcNow.AddDays(-3).AddHours(2) });
+        await db.SaveChangesAsync();
+
+        var venue = await service.GetVenueAsync("A", "V", default);
+
+        Assert.Equal(["E", "F"], venue.Events.Select(x => x.EventId));
+    }
+
+    [Fact]
+    public async Task Venue_detail_is_not_found_for_unknown_or_other_community_venue()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A");
+        db.Venues.Add(new Venue { VenueId = "X", Name = "Elsewhere", CountryCode = "MY", CommunityId = "other" });
+        await db.SaveChangesAsync();
+
+        var missing = await Assert.ThrowsAsync<DomainException>(() => service.GetVenueAsync("A", "NOPE", default));
+        var other = await Assert.ThrowsAsync<DomainException>(() => service.GetVenueAsync("A", "X", default));
+
+        Assert.Equal("VENUE_NOT_FOUND", missing.Code);
+        Assert.Equal("VENUE_NOT_FOUND", other.Code);
+    }
+
+    [Fact]
     public async Task Events_list_excludes_cancelled_registrations_from_attendee_count()
     {
         await using var db = Db();

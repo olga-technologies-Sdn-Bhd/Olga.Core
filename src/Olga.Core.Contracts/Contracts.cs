@@ -51,7 +51,14 @@ public sealed record MemberIndustryQuestionnaireResponse(IndustryQuestionnaireRe
 public sealed record ConsentRequest(string PurposeCode, string PolicyVersion, string Decision, string CaptureChannel = "MOBILE", object? Evidence = null);
 public sealed record ConsentResponse(long MemberConsentId, string PolicyId, string PurposeCode, string PolicyVersion, string Decision, DateTimeOffset CapturedAt, DateTimeOffset? WithdrawnAt);
 // check_in_required gates matching eligibility only; it does not gate registration or Live Mode.
-public sealed record EventResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? Venue, int AttendeeCount, int LiveCount, bool? IsRegistered = null, string? RegistrationStatus = null, string? RegistrationETag = null, string? HostMemberId = null, short? Capacity = null, string? Theme = null, string? VenuePackage = null, int? RemainingSeats = null);
+public sealed record EventResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? Venue, int AttendeeCount, int LiveCount, bool? IsRegistered = null, string? RegistrationStatus = null, string? RegistrationETag = null, string? HostMemberId = null, short? Capacity = null, string? Theme = null, string? VenuePackage = null, int? RemainingSeats = null, string? Description = null, string? VenueId = null);
+// A venue as members see it: where it is, how many members are live there now, and its events still to come.
+public sealed record VenueResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, int UpcomingEventCount, EventResponse? NextEvent);
+// One item of the member's Updates feed (GET /v1/me/updates). Kind is COMMIT_RECEIVED (someone
+// wants to meet; the sender stays unnamed until accepted), CONNECTED (a new connection), EVENT_NOW
+// or EVENT_UPCOMING. Built on each request from existing data.
+public sealed record MemberUpdateResponse(string UpdateId, string Kind, DateTimeOffset OccurredAt, string Title, string? Detail, string? MemberId = null, string? EventId = null, string? RequestId = null, string? ConversationId = null);
+public sealed record VenueDetailResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, IReadOnlyList<EventResponse> Events);
 // Blinded attendee card: no name, email or phone until members connect.
 public sealed record EventAttendeeResponse(string MemberId, string? Headline, string? RoleCategory);
 public sealed record EventAttendeesResponse(IReadOnlyList<EventAttendeeResponse> Attendees, int Total);

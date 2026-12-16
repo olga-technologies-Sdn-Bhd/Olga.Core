@@ -112,6 +112,9 @@ public interface ICoreService
     Task<ActiveConsentPolicyResponse> GetActiveConsentPolicyAsync(string memberId, string purposeCode, CancellationToken ct);
     // memberId is optional: when supplied, each event carries registration state for that member.
     Task<IReadOnlyList<EventResponse>> GetEventsAsync(string? memberId, CancellationToken ct);
+    Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct);
+    Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct);
+    Task<IReadOnlyList<MemberUpdateResponse>> GetUpdatesAsync(string memberId, CancellationToken ct);
     Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct);
     Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct);
     Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct);
@@ -979,6 +982,86 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .ToArray();
         return Task.FromResult(result);
     }
+
+    public async Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct)
+    {
+        var community = MemberCommunity(memberId);
+        var events = await GetEventsAsync(memberId, ct);
+        var now = DateTimeOffset.UtcNow;
+        return store.Venues
+            .Where(x => x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+            .OrderBy(x => x.Name)
+            .ToList()
+            .Select(v =>
+            {
+                var here = VenueEvents(events, v.VenueId, now);
+                var next = here.FirstOrDefault(e => e.StartsAt > now);
+                return new VenueResponse(v.VenueId, v.Name, v.City, v.Region, v.CountryCode, MembersHereNow(here, now), here.Count(e => e.StartsAt > now), next);
+            })
+            .ToArray();
+    }
+
+    public async Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct)
+    {
+        var community = MemberCommunity(memberId);
+        var venue = store.Venues.SingleOrDefault(x => x.VenueId == venueId && x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+            ?? throw new DomainException("VENUE_NOT_FOUND", 404);
+        var now = DateTimeOffset.UtcNow;
+        var here = VenueEvents(await GetEventsAsync(memberId, ct), venue.VenueId, now);
+        return new VenueDetailResponse(venue.VenueId, venue.Name, venue.City, venue.Region, venue.CountryCode, MembersHereNow(here, now), here);
+    }
+
+    // The Updates feed: Commits waiting for an answer, then connections from the last 30 days (newest
+    // first), then events in the member's community that haven't ended (soonest first). Blocked and
+    // deleted members are left out. Computed on each request; nothing is stored.
+    public async Task<IReadOnlyList<MemberUpdateResponse>> GetUpdatesAsync(string memberId, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var commits = (await GetIncomingCommitsAsync(memberId, null, ct))
+            .Select(x => new MemberUpdateResponse("commit_" + x.RequestId, "COMMIT_RECEIVED", x.CreatedAt, "Someone wants to meet you",
+                Join(x.Sender.Headline, x.Event?.Name), EventId: x.ContextId, RequestId: x.RequestId));
+
+        var since = now.AddDays(-30);
+        var connections = store.Connections
+            .Where(x => x.Status == "ACTIVE" && (x.MemberLowId == memberId || x.MemberHighId == memberId) && x.ConnectedAt >= since)
+            .OrderByDescending(x => x.ConnectedAt).Take(20).ToArray();
+        var others = connections.Select(x => OtherMember(x, memberId)).ToArray();
+        var blocked = BlockedAmong(memberId, others);
+        var profiles = ActiveProfiles(others);
+        var connectionIds = connections.Select(x => x.ConnectionId).ToArray();
+        var conversations = store.Conversations.Where(x => connectionIds.Contains(x.ConnectionId)).ToDictionary(x => x.ConnectionId, x => x.ConversationId);
+        var connected = connections
+            .Where(x => !blocked.Contains(OtherMember(x, memberId)) && profiles.ContainsKey(OtherMember(x, memberId)))
+            .Select(x =>
+            {
+                var other = profiles[OtherMember(x, memberId)];
+                return new MemberUpdateResponse("connected_" + x.ConnectionId, "CONNECTED", x.ConnectedAt, other.DisplayName, other.Headline ?? "In your network",
+                    MemberId: other.MemberId, ConversationId: conversations.GetValueOrDefault(x.ConnectionId));
+            });
+
+        var events = (await GetEventsAsync(memberId, ct))
+            .Where(e => e.EndsAt > now)
+            .OrderBy(e => e.StartsAt)
+            .Select(e => new MemberUpdateResponse("event_" + e.EventId, e.StartsAt <= now ? "EVENT_NOW" : "EVENT_UPCOMING", e.StartsAt, e.Name,
+                Join(e.Venue, e.IsRegistered == true ? "Registered" : "Open for registration", e.AttendeeCount > 0 ? $"{e.AttendeeCount:N0} going" : null),
+                EventId: e.EventId));
+
+        return commits.Concat(connected).Concat(events).ToArray();
+    }
+
+    private static string? Join(params string?[] parts)
+    {
+        var text = string.Join(" · ", parts.Where(x => !string.IsNullOrWhiteSpace(x)));
+        return text.Length == 0 ? null : text;
+    }
+
+    // A venue's events that haven't ended, soonest first (happening now leads).
+    private static EventResponse[] VenueEvents(IReadOnlyList<EventResponse> events, string venueId, DateTimeOffset now) =>
+        events.Where(e => e.VenueId == venueId && e.EndsAt > now).OrderBy(e => e.StartsAt).ToArray();
+
+    // Members live at the venue right now: live sessions at its events under way.
+    private static int MembersHereNow(IEnumerable<EventResponse> events, DateTimeOffset now) =>
+        events.Where(e => e.StartsAt <= now).Sum(e => e.LiveCount);
 
     public Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct)
     {
@@ -2219,7 +2302,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     private static EventResponse Map(EventRecord x, bool checkInRequired, string? venue, int attendeeCount, int liveCount, bool? isRegistered, string? registrationStatus, string? registrationETag, string? venuePackage) => new(
         x.EventId, x.Name, x.StartsAt, x.EndsAt, x.Status, x.LiveModeEnabled, checkInRequired, venue ?? x.CustomVenueText,
         attendeeCount, liveCount, isRegistered, registrationStatus, registrationETag, x.HostMemberId, x.Capacity, x.Theme,
-        venuePackage, x.Capacity is { } capacity ? Math.Max(0, capacity - attendeeCount) : null);
+        venuePackage, x.Capacity is { } capacity ? Math.Max(0, capacity - attendeeCount) : null,
+        Description: x.Description, VenueId: x.VenueId);
     private static LiveModeResponse Map(LiveModeSession x) => new(x.SessionId, x.EventId, x.Status, x.ActiveUntil);
     private static ConnectionRequestResponse Map(ConnectionRequest x) => new(x.RequestId, x.SenderMemberId, x.RecipientMemberId, x.Status, x.ExpiresAt);
     // The sender sees a declined Commit as PENDING.
