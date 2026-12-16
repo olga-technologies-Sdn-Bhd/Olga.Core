@@ -27,6 +27,21 @@ public sealed class VenueImageService(ICoreStore store, IProfileImageStorage sto
         return storage.OpenReadAsync(DisplayPath(company, venueId, approved.ImageId), ct);
     }
 
+    public async Task<(Stream Content, string ETag)> ReadMemberApprovedAsync(string memberId, string venueId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var approved = (from venue in store.Venues
+                        join image in store.VenueImages on venue.VenueId equals image.VenueId
+                        where venue.VenueId == venueId && venue.Status == "ACTIVE" && image.Status == "APPROVED"
+                            && store.Accounts.Any(member => member.MemberId == memberId && member.CommunityId == venue.CommunityId
+                                && member.Status == "ACTIVE" && member.DeletedAt == null)
+                        orderby image.VenueImagePk descending
+                        select new { venue.CommunityId, image.ImageId, image.RowVersion }).FirstOrDefault()
+            ?? throw new DomainException("VENUE_IMAGE_NOT_FOUND", 404);
+        var content = await storage.OpenReadAsync(DisplayPath(approved.CommunityId, venueId, approved.ImageId), ct);
+        return (content, FormattableString.Invariant($"\"{approved.ImageId}-{approved.RowVersion}\""));
+    }
+
     public Task<VenueImageStatus> UploadAsync(string company, string venueId, byte[] bytes, string type,
         string key, string? version, string actor, string correlation, CancellationToken ct)
     {

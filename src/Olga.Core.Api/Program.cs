@@ -29,6 +29,8 @@ const string phoneCheckRateLimit = "PhoneVerificationCheck";
 const string contactMatchRateLimit = "ContactMatch";
 var defaultMemberId = builder.Configuration["Mvp:DefaultMemberId"] ?? "A123";
 var defaultCommunityId = builder.Configuration["Mvp:DefaultCommunityId"] ?? "olga";
+var allowDevelopmentVenueImageMemberHeader = builder.Environment.IsDevelopment()
+    && builder.Configuration.GetValue<bool>("Mvp:AllowInsecureMemberHeader");
 var includeExceptionDetails = builder.Configuration.GetValue<bool>("Diagnostics:IncludeExceptionDetails");
 var adminIssuer = builder.Configuration["AdminAuthentication:Issuer"] ?? "";
 var adminAudience = builder.Configuration["AdminAuthentication:Audience"] ?? "";
@@ -526,6 +528,31 @@ memberV1.MapGet("/venues", async (HttpContext c, ICoreService s, CancellationTok
     .WithName("ListVenues").WithTags("Venues").Produces<IReadOnlyList<VenueResponse>>(200);
 memberV1.MapGet("/venues/{venueId}", async (HttpContext c, string venueId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetVenueAsync(Member(c), venueId, ct)))
     .WithName("GetVenue").WithTags("Venues").Produces<VenueDetailResponse>(200).Produces<ApiError>(404);
+v1.MapGet("/venues/{venueId}/image", async (HttpContext c, string venueId, VenueImageService images, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "private, no-store";
+    c.Response.Headers["X-Content-Type-Options"] = "nosniff";
+
+    var memberId = c.User.Identity?.IsAuthenticated == true
+        ? c.User.FindFirst("member_id")?.Value
+        : allowDevelopmentVenueImageMemberHeader && !c.Request.Headers.ContainsKey("Authorization")
+            ? c.Request.Headers[memberIdHeader].FirstOrDefault()
+            : null;
+    if (string.IsNullOrWhiteSpace(memberId) || memberId.Length > 64)
+        throw new DomainException("MEMBER_AUTHENTICATION_REQUIRED", 401);
+
+    try
+    {
+        var image = await images.ReadMemberApprovedAsync(memberId, venueId, ct);
+        return Results.Stream(image.Content, "image/webp",
+            entityTag: new Microsoft.Net.Http.Headers.EntityTagHeaderValue(image.ETag));
+    }
+    catch (Exception ex) when (ex is FileNotFoundException or Azure.RequestFailedException { Status: 404 })
+    {
+        throw new DomainException("VENUE_IMAGE_NOT_FOUND", 404);
+    }
+}).WithName("GetMemberVenueImage").WithTags("Venues").Produces<byte[]>(200, contentType: "image/webp")
+    .Produces<ApiError>(401).Produces<ApiError>(404);
 memberV1.MapGet("/events/{eventId}/attendees", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetEventAttendeesAsync(Member(c), eventId, ct)))
     .WithName("GetEventAttendees").WithTags("Events").Produces<EventAttendeesResponse>(200);
 memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await MemberEventWrite(c, "register", eventId, null, 200, member => s.RegisterAsync(member, eventId, ct), ct)))

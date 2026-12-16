@@ -49,6 +49,19 @@ public sealed class AdminAuthorizationTests(WebApplicationFactory<Program> facto
     }
 
     [Fact]
+    public async Task Venue_photo_rejects_member_header_when_development_mode_is_disabled()
+    {
+        using var client = factory.WithWebHostBuilder(builder => builder.UseEnvironment("Testing")).CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/venues/venue-a/image");
+        request.Headers.Add("X-Member-Id", "A123");
+
+        using var response = await client.SendAsync(request);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore == true);
+    }
+
+    [Fact]
     public async Task Authenticated_identity_without_admin_role_is_forbidden()
     {
         using var client = factory.WithWebHostBuilder(builder =>

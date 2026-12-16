@@ -74,6 +74,50 @@ public sealed class AdminCommunityScopingTests
     }
 
     [Fact]
+    public async Task Member_venue_photo_serves_the_approved_derivative_only_to_active_members_of_the_community()
+    {
+        await using var db = Database();
+        var venue = new Venue { VenueId = "venue-a", CommunityId = "olga", Name = "Hall", CountryCode = "GB" };
+        db.Set<Venue>().Add(venue);
+        db.MemberAccounts.AddRange(
+            new MemberAccount { MemberId = "member-a", CommunityId = "olga" },
+            new MemberAccount { MemberId = "member-b", CommunityId = "other" },
+            new MemberAccount { MemberId = "member-c", CommunityId = "olga", Status = "SUSPENDED" },
+            new MemberAccount { MemberId = "member-d", CommunityId = "olga", DeletedAt = DateTimeOffset.UtcNow });
+        var approved = new VenueImage { VenueId = venue.VenueId, ImageId = "approved", Status = "APPROVED" };
+        db.Set<VenueImage>().AddRange(approved, new VenueImage { VenueId = venue.VenueId, ImageId = "pending" });
+        await db.SaveChangesAsync();
+        var storage = new InMemoryProfileImageStorage();
+        byte[] expected = [1, 2, 3];
+        await using var derivative = new MemoryStream(expected);
+        await storage.UploadAsync(VenueImageService.DisplayPath(venue.CommunityId, venue.VenueId, approved.ImageId), derivative, "image/webp", default);
+        var service = new VenueImageService(db, storage);
+
+        var photo = await service.ReadMemberApprovedAsync("member-a", venue.VenueId, default);
+        await using (var content = photo.Content)
+        {
+            using var buffer = new MemoryStream();
+            await content.CopyToAsync(buffer);
+            Assert.Equal(expected, buffer.ToArray());
+        }
+
+        foreach (var memberId in new[] { "member-b", "member-c", "member-d", "unknown" })
+        {
+            var denied = await Assert.ThrowsAsync<DomainException>(() => service.ReadMemberApprovedAsync(memberId, venue.VenueId, default));
+            Assert.Equal("VENUE_IMAGE_NOT_FOUND", denied.Code);
+        }
+
+        venue.Status = "RETIRED";
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<DomainException>(() => service.ReadMemberApprovedAsync("member-a", venue.VenueId, default));
+
+        venue.Status = "ACTIVE";
+        approved.Status = "REMOVED";
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<DomainException>(() => service.ReadMemberApprovedAsync("member-a", venue.VenueId, default));
+    }
+
+    [Fact]
     public async Task Member_cursor_preserves_tie_order_and_cannot_cross_companies()
     {
         await using var db = Database();
