@@ -84,7 +84,7 @@ builder.Services.AddAuthorization(options =>
         HasScope(context.User, adminScope) && context.User.FindAll("roles").Any(claim => adminRoles.Contains(claim.Value, StringComparer.Ordinal))));
     options.AddPolicy("AdminProvisioner", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
         provisioningOptions is not null && context.User.FindFirst("tid")?.Value == provisioningOptions.TenantId.ToString("D")
-        && context.User.IsInRole(AdminProvisioningService.Role)));
+        && (context.User.IsInRole("Olga.PlatformAdmin") || context.User.IsInRole(AdminProvisioningService.Role))));
     options.AddPolicy("PlatformAdmin", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
         HasScope(context.User, adminScope) && context.User.FindAll("roles").Any(claim => claim.Value == "Olga.PlatformAdmin")));
     options.AddPolicy("EventStaff", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
