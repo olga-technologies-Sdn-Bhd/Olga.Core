@@ -47,7 +47,9 @@ public sealed class AdminContextService(ICoreStore store) : IAdminContextService
                 && (value.ExpiresAt == null || value.ExpiresAt > now)).Select(value => value.CommunityId);
         var communities = store.Communities.Where(value => allowedIds.Contains(value.CommunityId) && value.Status == "ACTIVE")
             .OrderBy(value => value.Name)
-            .Select(value => new AdminCommunityResponse(value.CommunityId, value.Name, value.Status, value.DefaultLocale)).ToArray();
+            .Select(value => new { value.CommunityId, value.Name, value.Status, value.DefaultLocale, value.RowVersion })
+            .AsEnumerable()
+            .Select(value => new AdminCommunityResponse(value.CommunityId, value.Name, value.Status, value.DefaultLocale, FormattableString.Invariant($"\"{value.RowVersion}\""))).ToArray();
         var permissions = platformAdmin
             ? CommunityPermissions.Concat(["COMMUNITY_SWITCH", "SCI_ADMIN"]).ToArray()
             : CommunityPermissions;

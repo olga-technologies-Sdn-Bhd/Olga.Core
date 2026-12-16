@@ -25,6 +25,8 @@ public sealed class ServiceBusOutboxEventPublisher : IOutboxEventPublisher, IAsy
         var message = CreateMessage(outboxEvent);
         var sender = string.Equals(outboxEvent.EventType, ProfileImageUploaded.EventType, StringComparison.Ordinal)
             || string.Equals(outboxEvent.EventType, ChatFileUploaded.EventType, StringComparison.Ordinal)
+            || string.Equals(outboxEvent.EventType, VenueImageService.UploadedEvent, StringComparison.Ordinal)
+            || string.Equals(outboxEvent.EventType, VenueImageService.RemovedEvent, StringComparison.Ordinal)
             ? contentScanSender
             : integrationSender;
         await sender.SendMessageAsync(message, cancellationToken);

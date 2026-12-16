@@ -39,6 +39,13 @@ public sealed record ContactImportItem(
 public sealed record ContactImportRequest(IReadOnlyList<ContactImportItem> Contacts, int RetentionDays = 365);
 public sealed record ContactImportResponse(int ImportedCount, IReadOnlyList<string> LinkIds);
 
+// Ref is the caller's own handle for a contact and comes back on its match. Nothing here is stored.
+public sealed record ContactMatchItem(string Ref, string? Email = null, string? Phone = null);
+public sealed record ContactMatchRequest(IReadOnlyList<ContactMatchItem> Contacts);
+// Relationship: NONE, REQUESTED (by the caller) or CONNECTED. A request from them reads as NONE: senders stay anonymous until accepted.
+public sealed record ContactMatchResponse(string Ref, string MemberId, string DisplayName, string? Headline, string Relationship);
+public sealed record ContactMatchListResponse(IReadOnlyList<ContactMatchResponse> Matches);
+
 public sealed record InviteBatchCreateRequest(string BatchId, string? VentureId, IReadOnlyList<string> LinkIds, int ExpiresInDays = 14);
 public sealed record InvitationDispatch(string InvitationId, string LinkId, string Token, DateTimeOffset ExpiresAt);
 public sealed record InviteBatchResponse(string BatchId, string Status, IReadOnlyList<InvitationDispatch> Invitations, string ETag);
@@ -125,7 +132,9 @@ public sealed record InAppNotificationResponse(
     DateTimeOffset ScheduledAt,
     DateTimeOffset ExpiresAt,
     DateTimeOffset CreatedAt,
-    string ETag);
+    string ETag,
+    string? EventName = null,
+    string? CancellationReason = null);
 public sealed record InAppNotificationPage(IReadOnlyList<InAppNotificationResponse> Items,string? NextCursor);
 
 public sealed record RelationshipOutcomeCreateRequest(

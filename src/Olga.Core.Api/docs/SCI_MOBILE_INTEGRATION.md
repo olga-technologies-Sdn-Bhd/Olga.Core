@@ -422,6 +422,59 @@ If-Match: "<etag>"
 }
 ```
 
+### Intent visibility ("My intent – shown to people I've met")
+
+Field `INTENT` controls who sees the member's intent on their profile. Audiences are `CONNECTED` (default, switch on) and `PRIVATE` (switch off; only the member sees it). A field that was never saved returns the default with ETag `"0"` and no `updated_at`.
+
+```http
+GET /v1/me/field-visibility
+X-Member-Id: <member_id>
+```
+
+```json
+{
+  "items": [
+    { "field_code": "INTENT", "audience": "CONNECTED", "e_tag": "\"0\"" }
+  ],
+  "e_tag": "\"0\""
+}
+```
+
+Save with the item's ETag (`"0"` before the first save):
+
+```http
+PUT /v1/me/field-visibility/INTENT
+X-Member-Id: <member_id>
+Idempotency-Key: <new_key>
+If-Match: "<etag>"
+```
+
+```json
+{ "audience": "PRIVATE" }
+```
+
+Response `200`, with the new ETag in the body and the `ETag` header:
+
+```json
+{ "field_code": "INTENT", "audience": "PRIVATE", "updated_at": "2026-12-15T10:00:00+00:00", "e_tag": "\"1\"" }
+```
+
+| Status | Code | Meaning |
+|---:|---|---|
+| 400 | `FIELD_VISIBILITY_INVALID` | Unknown field, or an audience other than `CONNECTED`/`PRIVATE` |
+| 412 | `ETAG_MISMATCH` | Stale or malformed `If-Match`: reload with GET and retry |
+| 428 | `IF_MATCH_REQUIRED` | `If-Match` missing |
+
+`GET /v1/members/{member_id}` now includes an optional `intent` when the viewer may see it:
+
+```json
+"intent": { "text": "Meet university leaders to roll out AI workforce programmes", "updated_at": "2026-12-14T09:30:00+00:00" }
+```
+
+- Shown to the member themself, and to a connected member with no block in either direction while the audience is `CONNECTED`.
+- Otherwise the field is absent (never `null`), so a viewer can't tell whether an intent exists.
+- `intent` is the member's latest live intent (`MATCH_READY`, not expired), preferring what they are looking for (`WANT`) over what they offer (`OFFER`). `updated_at` is when that intent was created.
+
 ## 10. Client refresh strategy
 
 - On foreground/resume: refresh SCI summary and notification first page.
