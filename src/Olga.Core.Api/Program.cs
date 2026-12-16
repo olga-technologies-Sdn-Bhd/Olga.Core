@@ -542,6 +542,10 @@ memberV1.MapGet("/consent-policies/{purposeCode}", async (HttpContext c, string 
 v1.MapGet("/events", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetEventsAsync(OptionalMember(c), ct)))
     .WithMetadata(new OptionalMemberContextMetadata())
     .WithName("ListEvents").WithTags("Events").Produces<IReadOnlyList<EventResponse>>(200);
+memberV1.MapGet("/venues", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetVenuesAsync(Member(c), ct)))
+    .WithName("ListVenues").WithTags("Venues").Produces<IReadOnlyList<VenueResponse>>(200);
+memberV1.MapGet("/venues/{venueId}", async (HttpContext c, string venueId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetVenueAsync(Member(c), venueId, ct)))
+    .WithName("GetVenue").WithTags("Venues").Produces<VenueDetailResponse>(200).Produces<ApiError>(404);
 memberV1.MapGet("/events/{eventId}/attendees", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetEventAttendeesAsync(Member(c), eventId, ct)))
     .WithName("GetEventAttendees").WithTags("Events").Produces<EventAttendeesResponse>(200);
 memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.RegisterAsync(Member(c), eventId, ct)))

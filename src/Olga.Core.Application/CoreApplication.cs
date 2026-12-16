@@ -108,6 +108,8 @@ public interface ICoreService
     Task<ActiveConsentPolicyResponse> GetActiveConsentPolicyAsync(string memberId, string purposeCode, CancellationToken ct);
     // memberId is optional: when supplied, each event carries registration state for that member.
     Task<IReadOnlyList<EventResponse>> GetEventsAsync(string? memberId, CancellationToken ct);
+    Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct);
+    Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct);
     Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct);
     Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct);
     Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct);
@@ -967,6 +969,42 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .ToArray();
         return Task.FromResult(result);
     }
+
+    public async Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct)
+    {
+        var community = MemberCommunity(memberId);
+        var events = await GetEventsAsync(memberId, ct);
+        var now = DateTimeOffset.UtcNow;
+        return store.Venues
+            .Where(x => x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+            .OrderBy(x => x.Name)
+            .ToList()
+            .Select(v =>
+            {
+                var here = VenueEvents(events, v.VenueId, now);
+                var next = here.FirstOrDefault(e => e.StartsAt > now);
+                return new VenueResponse(v.VenueId, v.Name, v.City, v.Region, v.CountryCode, MembersHereNow(here, now), here.Count(e => e.StartsAt > now), next);
+            })
+            .ToArray();
+    }
+
+    public async Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct)
+    {
+        var community = MemberCommunity(memberId);
+        var venue = store.Venues.SingleOrDefault(x => x.VenueId == venueId && x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+            ?? throw new DomainException("VENUE_NOT_FOUND", 404);
+        var now = DateTimeOffset.UtcNow;
+        var here = VenueEvents(await GetEventsAsync(memberId, ct), venue.VenueId, now);
+        return new VenueDetailResponse(venue.VenueId, venue.Name, venue.City, venue.Region, venue.CountryCode, MembersHereNow(here, now), here);
+    }
+
+    // A venue's events that haven't ended, soonest first (happening now leads).
+    private static EventResponse[] VenueEvents(IReadOnlyList<EventResponse> events, string venueId, DateTimeOffset now) =>
+        events.Where(e => e.VenueId == venueId && e.EndsAt > now).OrderBy(e => e.StartsAt).ToArray();
+
+    // Members live at the venue right now: live sessions at its events under way.
+    private static int MembersHereNow(IEnumerable<EventResponse> events, DateTimeOffset now) =>
+        events.Where(e => e.StartsAt <= now).Sum(e => e.LiveCount);
 
     public Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct)
     {
@@ -2177,7 +2215,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     public static string DerivativeImagePath(string memberId, string imageId, int pixels) => $"members/{Uri.EscapeDataString(memberId)}/{Uri.EscapeDataString(imageId)}/avatar-{pixels}.webp";
     private static EventResponse Map(EventRecord x, bool checkInRequired, string? venue, int attendeeCount, int liveCount, bool? isRegistered, string? registrationStatus) => new(
         x.EventId, x.Name, x.StartsAt, x.EndsAt, x.Status, x.LiveModeEnabled, checkInRequired, venue,
-        attendeeCount, liveCount, isRegistered, registrationStatus);
+        attendeeCount, liveCount, isRegistered, registrationStatus, x.Description, x.VenueId);
     private static LiveModeResponse Map(LiveModeSession x) => new(x.SessionId, x.EventId, x.Status, x.ActiveUntil);
     private static ConnectionRequestResponse Map(ConnectionRequest x) => new(x.RequestId, x.SenderMemberId, x.RecipientMemberId, x.Status, x.ExpiresAt);
     // The sender sees a declined Commit as PENDING.
