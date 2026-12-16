@@ -25,9 +25,13 @@ The repository is independent from `Olga.Nlp` and can be versioned, built, teste
 
 This foundation is not the full product backlog. Entra token validation and external-identity linking, fine-grained permissions, general private-file lifecycle, provider notification delivery, privacy task orchestration, retention execution, database migrations, OpenTelemetry, and remaining production assets remain delivery work. See [Senior architecture review](docs/SENIOR_ARCHITECT_REVIEW.md).
 
-PostgreSQL deployments must be at schema v2.6. The database repository owns the generated v2.4
-baseline and the ordered v2.5 profile-image and v2.6 outbox-leasing migrations; application startup
-does not perform DDL.
+Before deploying the Core API and worker, bring PostgreSQL to schema v3.1 with the event change,
+venue image, and moderation case ownership updates. For an existing v3.0 database, apply
+`migrations/010_v3_0_to_v3_1_member_event_hosting.sql` from the database repository, then apply
+any pending migrations `011_event_change_notifications.sql`, `012_venue_images.sql`, and
+`013_moderation_case_ownership.sql` in order. Migration `010` adds `event.event.capacity` and
+the other member-hosting fields used by Core. Follow the database repository’s upgrade instructions
+for older baselines. Apply schema changes as the migration identity before deploying Core.
 
 ## Run locally
 
