@@ -38,7 +38,8 @@ var adminScope = builder.Configuration["AdminAuthentication:RequiredScope"] ?? "
 var adminRoles = (builder.Configuration["AdminAuthentication:AllowedRoles"] ?? "Olga.PlatformAdmin,Olga.CommunityAdmin")
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 var provisioningEnabled = builder.Configuration.GetValue<bool>("AdminProvisioning:Enabled");
-var inviteAndGrantEnabled = provisioningEnabled && builder.Environment.IsDevelopment()
+var inviteAndGrantEnabled = provisioningEnabled
+    && (builder.Environment.IsDevelopment() || builder.Environment.IsProduction())
     && builder.Configuration.GetValue<bool>("AdminProvisioning:InviteAndGrantEnabled");
 var provisioningOptions = provisioningEnabled ? new AdminDirectoryOptions(
     ProvisioningId(builder.Configuration, "ManagedIdentityClientId"),
