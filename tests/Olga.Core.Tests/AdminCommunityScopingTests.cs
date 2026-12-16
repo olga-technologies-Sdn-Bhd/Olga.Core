@@ -153,7 +153,7 @@ public sealed class AdminCommunityScopingTests
         db.MemberProfiles.AddRange(
             new MemberProfile { MemberId = "A", DisplayName = "Asha Rao" },
             new MemberProfile { MemberId = "B", DisplayName = "Foreign member" });
-        db.PrivacyRequests.AddRange(
+        db.MemberPrivacyRequests.AddRange(
             new PrivacyRequest { PrivacyRequestId = "own", MemberId = "A", CommunityId = "olga" },
             new PrivacyRequest { PrivacyRequestId = "foreign-member", MemberId = "B", CommunityId = "olga" });
         await db.SaveChangesAsync();
