@@ -1054,13 +1054,13 @@ communityAdminV1.MapGet("/venues/{venueId}/image-status", (HttpContext c, string
     var value = images.ReadStatus(communityId, venueId);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
-}).WithName("AdminGetVenueImageStatus").Produces<VenueImageStatus>(200);
+}).WithName("AdminGetVenueImageStatus").WithTags("Admin venues").Produces<VenueImageStatus>(200);
 communityAdminV1.MapGet("/venues/{venueId}/image", async (HttpContext c, string communityId, string venueId, VenueImageService images, CancellationToken ct) =>
 {
     c.Response.Headers.CacheControl = "private, no-store";
     c.Response.Headers["X-Content-Type-Options"] = "nosniff";
     return Results.Stream(await images.ReadApprovedAsync(communityId, venueId, ct), "image/webp");
-}).WithName("AdminGetApprovedVenueImage").Produces(200, contentType: "image/webp");
+}).WithName("AdminGetApprovedVenueImage").WithTags("Admin venues").Produces<byte[]>(200, contentType: "image/webp");
 communityAdminV1.MapPut("/venues/{venueId}/image", async (HttpContext c, string communityId, string venueId, VenueImageService images,
     IAdminContextService contexts, CancellationToken ct) =>
 {
@@ -1079,7 +1079,7 @@ communityAdminV1.MapPut("/venues/{venueId}/image", async (HttpContext c, string 
     c.Response.Headers.ETag = value.ETag;
     return Results.Accepted(value: value);
 }).WithMetadata(new IfMatchMetadata(), new RequestSizeLimitAttribute(5_500_000)).DisableAntiforgery()
-    .Accepts<IFormFile>("multipart/form-data").WithName("AdminUploadVenueImage").Produces<VenueImageStatus>(202);
+    .Accepts<IFormFile>("multipart/form-data").WithName("AdminUploadVenueImage").WithTags("Admin venues").Produces<VenueImageStatus>(202);
 communityAdminV1.MapDelete("/venues/{venueId}/image", async (HttpContext c, string communityId, string venueId, VenueImageService images,
     IAdminContextService contexts, CancellationToken ct) =>
 {
@@ -1088,7 +1088,7 @@ communityAdminV1.MapDelete("/venues/{venueId}/image", async (HttpContext c, stri
         () => images.RemoveAsync(communityId, venueId, c.Request.Headers.IfMatch.ToString(), actor.ActorId, c.TraceIdentifier, ct), ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
-}).WithMetadata(new IfMatchMetadata()).WithName("AdminRemoveVenueImage").Produces<VenueImageStatus>(200);
+}).WithMetadata(new IfMatchMetadata()).WithName("AdminRemoveVenueImage").WithTags("Admin venues").Produces<VenueImageStatus>(200);
 
 var platformAdminV1 = app.MapGroup("/v1/platform-admin").RequireAuthorization("PlatformAdmin");
 platformAdminV1.MapPut("/communities/{communityId}", async (HttpContext c, string communityId, AdminCommunityUpdateRequest body,
