@@ -13,12 +13,24 @@ public sealed class AdminProvisioningRepository(CoreDbContext db) : IAdminProvis
     {
         var subjectHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(account.ObjectId.ToString("D"))));
         var lockKey = $"admin-principal:{tenantId}:{subjectHash}";
+        if (db.Database.CurrentTransaction is not null)
+        {
+            await WriteGrantAsync(acceptAllChangesOnSuccess: true);
+            return;
+        }
+
         // Lock per target identity so simultaneous requests cannot create duplicate active grants.
         var strategy = db.Database.CreateExecutionStrategy();
         await strategy.ExecuteAsync(async _ =>
         {
             db.ChangeTracker.Clear();
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await WriteGrantAsync(acceptAllChangesOnSuccess: false);
+            await transaction.CommitAsync(ct);
+        }, ct);
+
+        async Task WriteGrantAsync(bool acceptAllChangesOnSuccess)
+        {
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtextextended({lockKey}, 0))", ct);
             if (!await db.Set<Community>().AnyAsync(x => x.CommunityId == communityId && x.Status == "ACTIVE", ct))
                 throw new DomainException("COMMUNITY_NOT_FOUND", 404);
@@ -63,9 +75,8 @@ public sealed class AdminProvisioningRepository(CoreDbContext db) : IAdminProvis
                     CorrelationId = correlationId,
                     OccurredAt = now
                 });
-                await db.SaveChangesAsync(acceptAllChangesOnSuccess: false, cancellationToken: ct);
+                await db.SaveChangesAsync(acceptAllChangesOnSuccess, ct);
             }
-            await transaction.CommitAsync(ct);
-        }, ct);
+        }
     }
 }
