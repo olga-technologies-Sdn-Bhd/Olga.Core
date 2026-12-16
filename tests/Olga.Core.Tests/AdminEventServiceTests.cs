@@ -9,6 +9,30 @@ namespace Olga.Core.Tests;
 public sealed class AdminEventServiceTests
 {
     [Fact]
+    public async Task Admin_cancellation_requires_a_reason_and_queues_notices_for_confirmed_attendees()
+    {
+        await using var db = Db();
+        var admin = new AdminEventService(db);
+        var evt = await admin.CreateEventAsync("olga",
+            new("Summit", DateTimeOffset.UtcNow.AddDays(1), DateTimeOffset.UtcNow.AddDays(2), Publish: true), "create-notices", default);
+        db.Set<EventRegistration>().AddRange(
+            new EventRegistration { EventId = evt.EventId, MemberId = "registered", Status = "REGISTERED" },
+            new EventRegistration { EventId = evt.EventId, MemberId = "checked_in", Status = "CHECKED_IN" },
+            new EventRegistration { EventId = evt.EventId, MemberId = "invited", Status = "INVITED" });
+        await db.SaveChangesAsync();
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            admin.CancelEventWithReasonAsync("olga", evt.EventId, "  ", evt.ETag, default));
+        Assert.Equal("EVENT_CANCELLATION_REASON_INVALID", error.Code);
+        Assert.Empty(db.OutboxEvents.Where(x => x.EventType == "EventCancelled.v1"));
+
+        var cancelled = await admin.CancelEventWithReasonAsync("olga", evt.EventId, " Venue unavailable. ", evt.ETag, default);
+        Assert.Equal("Venue unavailable.", cancelled.CancellationReason);
+        Assert.Equal("CANCELLED", cancelled.Status);
+        Assert.Equal(2, db.OutboxEvents.Count(x => x.EventType == "EventCancelled.v1"));
+    }
+
+    [Fact]
     public async Task Created_draft_is_hidden_until_published_and_create_is_idempotent()
     {
         await using var db = Db();
