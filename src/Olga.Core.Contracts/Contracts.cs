@@ -204,7 +204,7 @@ public sealed record AdminStatusRequest(string Status, string? Reason = null);
 public sealed record AdminConsentPolicyCreateRequest(string PurposeCode, string Version, DateTimeOffset? EffectiveFrom = null, string Locale = "en", string? Text = null, string? ContentHash = null);
 public sealed record AdminConsentPolicyResponse(string PolicyId, string PurposeCode, string Version, string Locale, string ContentHash, DateTimeOffset EffectiveFrom, DateTimeOffset? RetiredAt, string Status);
 public sealed record ActiveConsentPolicyResponse(string PolicyId, string PurposeCode, string Version, string Locale, string ContentHash, DateTimeOffset EffectiveFrom, string? CurrentDecision, DateTimeOffset? DecisionCapturedAt);
-public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt, string ETag = "", bool CanComplete = false, DateTimeOffset? ExportGeneratedAt = null);
+public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt, string ETag = "", bool CanComplete = false, DateTimeOffset? ExportGeneratedAt = null, string? MemberDisplayName = null);
 public sealed record AdminCommunityResponse(string CommunityId, string Name, string Status, string DefaultLocale, string ETag = "");
 public sealed record AdminCommunityUpdateRequest(string? Name, string? DefaultLocale);
 public sealed record AdminPage<T>(IReadOnlyList<T> Items, string? NextCursor);
