@@ -21,6 +21,107 @@ public sealed class AdminCommunityScopingTests
     }
 
     [Fact]
+    public async Task Event_reports_read_only_the_selected_community()
+    {
+        await using var db = Database();
+        var now = DateTimeOffset.UtcNow;
+        db.EventRecords.Add(new EventRecord { EventId = "evt_other", CommunityId = "other", Name = "Other", StartsAt = now.AddHours(-2), EndsAt = now.AddHours(-1) });
+        await db.SaveChangesAsync();
+        var service = new AdminEventService(db);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.GetReportAsync("olga", "evt_other", default));
+        Assert.Equal(404, error.StatusCode);
+        Assert.Equal("evt_other", (await service.GetReportAsync("other", "evt_other", default)).EventId);
+    }
+
+    [Fact]
+    public async Task Completion_persists_once_and_does_not_complete_drafts()
+    {
+        await using var db = Database();
+        var now = DateTimeOffset.UtcNow;
+        var published = new EventRecord { EventId = "evt_published", CommunityId = "olga", Name = "Published", Status = "PUBLISHED", StartsAt = now.AddHours(-2), EndsAt = now };
+        var draft = new EventRecord { EventId = "evt_draft", CommunityId = "olga", Name = "Draft", Status = "DRAFT", StartsAt = now.AddHours(-2), EndsAt = now };
+        db.EventRecords.AddRange(published, draft);
+        await db.SaveChangesAsync();
+        var service = new AdminEventService(db);
+
+        await service.CompleteDueEventAsync("olga", published.EventId, now, default);
+        await service.CompleteDueEventAsync("olga", published.EventId, now.AddMinutes(1), default);
+        await service.CompleteDueEventAsync("olga", draft.EventId, now, default);
+
+        Assert.Equal("COMPLETED", published.Status);
+        Assert.Equal(now, published.UpdatedAt);
+        Assert.Equal("DRAFT", draft.Status);
+    }
+
+    [Fact]
+    public async Task Pending_venue_images_are_private_and_never_servable()
+    {
+        await using var db = Database();
+        db.Set<Venue>().Add(new Venue { VenueId = "venue-a", CommunityId = "olga", Name = "Hall", CountryCode = "GB" });
+        await db.SaveChangesAsync();
+        var service = new VenueImageService(db, new InMemoryProfileImageStorage());
+        await service.UploadAsync("olga", "venue-a", [1, 2, 3], "image/png", "image-key", "\"1\"", "admin-a", "request-a", default);
+        var pending = service.ReadStatus("olga", "venue-a");
+        Assert.Equal("PENDING", pending.Status);
+        Assert.False(pending.HasApprovedImage);
+        Assert.Single(db.OutboxEvents.Where(x => x.EventType == VenueImageService.UploadedEvent));
+
+        var hidden = await Assert.ThrowsAsync<DomainException>(() => service.ReadApprovedAsync("olga", "venue-a", default));
+        Assert.Equal("VENUE_IMAGE_NOT_FOUND", hidden.Code);
+        var foreign = Assert.Throws<DomainException>(() => service.ReadStatus("other", "venue-a"));
+        Assert.Equal(404, foreign.StatusCode);
+    }
+
+    [Fact]
+    public async Task Member_cursor_preserves_tie_order_and_cannot_cross_companies()
+    {
+        await using var db = Database();
+        var now = DateTimeOffset.UtcNow;
+        db.MemberAccounts.AddRange(
+            new MemberAccount { MemberId = "A", CommunityId = "olga" },
+            new MemberAccount { MemberId = "B", CommunityId = "olga" },
+            new MemberAccount { MemberId = "C", CommunityId = "other" });
+        db.MemberProfiles.AddRange(
+            new MemberProfile { MemberId = "A", DisplayName = "A", CreatedAt = now },
+            new MemberProfile { MemberId = "B", DisplayName = "B", CreatedAt = now },
+            new MemberProfile { MemberId = "C", DisplayName = "C", CreatedAt = now });
+        await db.SaveChangesAsync();
+        var service = new AdminService(db);
+
+        var first = await service.PageMembersAsync("olga", null, null, null, 1, default);
+        Assert.Equal("B", Assert.Single(first.Items).MemberId);
+        Assert.NotNull(first.NextCursor);
+        var second = await service.PageMembersAsync("olga", null, null, first.NextCursor, 1, default);
+        Assert.Equal("A", Assert.Single(second.Items).MemberId);
+        Assert.Null(second.NextCursor);
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.PageMembersAsync("other", null, null, first.NextCursor, 1, default));
+        Assert.Equal("CURSOR_INVALID", error.Code);
+    }
+
+    [Fact]
+    public async Task Moderation_handoffs_require_escalation_and_cannot_cross_companies()
+    {
+        await using var db = Database();
+        db.Set<ModerationCase>().Add(new ModerationCase { ModerationCaseId = "case_1", CommunityId = "olga", Status = "OPEN" });
+        await db.SaveChangesAsync();
+        var service = new AdminService(db);
+        var initial = await service.GetReportAsync("olga", "case_1", default);
+        var assigned = await service.UpdateReportWorkflowAsync("olga", "case_1", "reviewer-a", new("CLAIM", null), initial.ETag, default);
+        Assert.Equal("reviewer-a", assigned.AssignedAdminPrincipalId);
+        var beforeEscalation = await Assert.ThrowsAsync<DomainException>(() =>
+            service.UpdateReportWorkflowAsync("olga", "case_1", "reviewer-b", new("TAKE_ESCALATED", "Specialist review"), assigned.ETag, default));
+        Assert.Equal("REPORT_WORKFLOW_CONFLICT", beforeEscalation.Code);
+        var escalated = await service.UpdateReportWorkflowAsync("olga", "case_1", "reviewer-a", new("ESCALATE", "Specialist review"), assigned.ETag, default);
+        Assert.NotNull(escalated.EscalatedAt);
+        var foreign = await Assert.ThrowsAsync<DomainException>(() =>
+            service.UpdateReportWorkflowAsync("other", "case_1", "reviewer-b", new("TAKE_ESCALATED", "Specialist review"), escalated.ETag, default));
+        Assert.Equal(404, foreign.StatusCode);
+        var handedOver = await service.UpdateReportWorkflowAsync("olga", "case_1", "reviewer-b", new("TAKE_ESCALATED", "Specialist review"), escalated.ETag, default);
+        Assert.Equal("reviewer-b", handedOver.AssignedAdminPrincipalId);
+    }
+
+    [Fact]
     public async Task Statistics_and_idempotency_are_community_scoped()
     {
         await using var db = Database();

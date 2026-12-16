@@ -9,6 +9,19 @@ public sealed class CommunityAdminRepository(CoreDbContext db) : ICommunityAdmin
     private const string Scope = "admin_community_create";
     private static readonly SemaphoreSlim InMemoryGate = new(1, 1);
 
+    public async Task<Community> UpdateAsync(string communityId, string name, string locale, string? ifMatch, CancellationToken ct)
+    {
+        var row = await db.Communities.SingleOrDefaultAsync(x => x.CommunityId == communityId && x.Status == "ACTIVE", ct)
+            ?? throw new DomainException("COMMUNITY_NOT_FOUND", 404);
+        if (string.IsNullOrWhiteSpace(ifMatch)) throw new DomainException("IF_MATCH_REQUIRED", 428);
+        if (ifMatch != FormattableString.Invariant($"\"{row.RowVersion}\""))
+            throw new DomainException("RESOURCE_VERSION_CONFLICT", 412);
+        row.Name = name;
+        row.DefaultLocale = locale;
+        await db.SaveChangesAsync(ct);
+        return row;
+    }
+
     public async Task<Community> CreateAsync(Community community, string actorId, string key, string requestHash,
         string correlationId, CancellationToken ct)
     {

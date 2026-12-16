@@ -204,7 +204,12 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<ChatTypingThrottle>();
 builder.Services.AddSingleton<IChatTypingPublisher, SignalRChatTypingPublisher>();
 builder.Services.AddScoped<ICoreService, CoreService>();
-builder.Services.AddScoped<IAdminEventService, AdminEventService>();
+builder.Services.AddScoped<AdminEventService>();
+builder.Services.AddScoped<IAdminEventService>(sp => sp.GetRequiredService<AdminEventService>());
+builder.Services.AddScoped<VenueImageService>();
+builder.Services.AddScoped<IEventAuthoringService>(sp => sp.GetRequiredService<AdminEventService>());
+builder.Services.AddScoped<IHostedEventService, HostedEventService>();
+builder.Services.AddScoped<EventCommandReplay>();
 builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IAdminContextService, AdminContextService>();
 builder.Services.AddScoped<IAdminAuditService, AdminAuditService>();
@@ -269,7 +274,9 @@ app.Use(async (context, next) =>
     context.Response.Headers["X-Correlation-Id"] = context.TraceIdentifier;
     try
     {
-        var requestLimit = context.Request.Path.StartsWithSegments("/v1/me/profile-picture") ? 5_500_000
+        var venueImageUpload = context.Request.Method == "PUT" && context.Request.Path.StartsWithSegments("/v1/admin/communities")
+            && context.Request.Path.Value?.EndsWith("/image", StringComparison.OrdinalIgnoreCase) == true;
+        var requestLimit = context.Request.Path.StartsWithSegments("/v1/me/profile-picture") || venueImageUpload ? 5_500_000
             : IsChatAttachmentUpload(context.Request.Path) ? chatFileOptions.MaxBytes + 512_000
             : 256_000;
         if (context.Request.ContentLength > requestLimit) { await Error(context, 413, "PAYLOAD_TOO_LARGE"); return; }
@@ -304,35 +311,6 @@ app.Use(async (context, next) =>
     {
         app.Logger.LogError(ex, "Unhandled exception for {Method} {Path}; correlation ID {CorrelationId}", context.Request.Method, context.Request.Path, context.TraceIdentifier);
         await Error(context, 500, "INTERNAL_ERROR", ex, includeExceptionDetails);
-    }
-});
-app.Use(async (context, next) =>
-{
-    var isAdminMutation = context.Request.Method is "POST" or "PUT" or "PATCH" or "DELETE"
-        && (context.Request.Path.StartsWithSegments("/v1/admin") || context.Request.Path.StartsWithSegments("/v1/platform-admin"));
-    if (!isAdminMutation)
-    {
-        await next();
-        return;
-    }
-    var db = context.RequestServices.GetRequiredService<CoreDbContext>();
-    if (!db.Database.IsRelational())
-    {
-        await next();
-        return;
-    }
-
-    await using var transaction = await db.Database.BeginTransactionAsync(context.RequestAborted);
-    try
-    {
-        await next();
-        if (context.Response.StatusCode < 400) await transaction.CommitAsync(context.RequestAborted);
-        else await transaction.RollbackAsync(context.RequestAborted);
-    }
-    catch
-    {
-        await transaction.RollbackAsync(context.RequestAborted);
-        throw;
     }
 });
 app.MapOpenApi("/swagger/{documentName}/swagger.json");
@@ -544,7 +522,7 @@ v1.MapGet("/events", async (HttpContext c, ICoreService s, CancellationToken ct)
     .WithName("ListEvents").WithTags("Events").Produces<IReadOnlyList<EventResponse>>(200);
 memberV1.MapGet("/events/{eventId}/attendees", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetEventAttendeesAsync(Member(c), eventId, ct)))
     .WithName("GetEventAttendees").WithTags("Events").Produces<EventAttendeesResponse>(200);
-memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.RegisterAsync(Member(c), eventId, ct)))
+memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await MemberEventWrite(c, "register", eventId, null, 200, member => s.RegisterAsync(member, eventId, ct), ct)))
     .WithName("RegisterForEvent").WithTags("Events").Produces<RegistrationResponse>(200);
 memberV1.MapPost("/events/{eventId}/check-in", async (HttpContext c, string eventId, EventCheckInRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.CheckInAsync(Member(c), eventId, body, ct)))
     .WithName("CheckInToEvent").WithTags("Events").Produces<RegistrationResponse>(200).Produces<ApiError>(400).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
@@ -556,6 +534,48 @@ memberV1.MapDelete("/events/{eventId}/live-mode", async (HttpContext c, string e
     .WithName("StopLiveMode").WithTags("Events").Produces(204);
 memberV1.MapPost("/events/{eventId}/presence", async (HttpContext c, string eventId, PresenceRequest body, ICoreService s, CancellationToken ct) => { await s.RecordPresenceAsync(Member(c), eventId, body, ct); return Results.Accepted(); })
     .WithName("RecordPresence").WithTags("Events").Produces(202);
+memberV1.MapGet("/me/hosted-events", async (HttpContext c, IHostedEventService s, CancellationToken ct) => Results.Ok(await s.ListAsync(Member(c), ct)))
+    .WithName("ListHostedEvents").WithTags("Hosted events").Produces<IReadOnlyList<HostedEventResponse>>(200);
+memberV1.MapGet("/me/hosting-venue-options", async (HttpContext c, IHostedEventService s, CancellationToken ct) => Results.Ok(await s.GetVenueOptionsAsync(Member(c), ct)))
+    .WithName("ListHostingVenueOptions").WithTags("Hosted events").Produces<IReadOnlyList<HostedVenueOption>>(200);
+memberV1.MapPost("/me/hosted-events", async (HttpContext c, HostedEventCreateRequest body, IHostedEventService s, CancellationToken ct) =>
+{
+    var value = await MemberEventWrite(c, "create", "new:" + Member(c), body, 201, member => s.CreateAsync(member, body, Idempotency(c), ct), ct); c.Response.Headers.ETag = value.ETag;
+    return Results.Created($"/v1/me/hosted-events/{value.EventId}", value);
+}).WithName("CreateHostedEvent").WithTags("Hosted events").Produces<HostedEventResponse>(201);
+memberV1.MapGet("/me/hosted-events/{eventId}", async (HttpContext c, string eventId, IHostedEventService s, CancellationToken ct) =>
+{
+    var value = await s.GetAsync(Member(c), eventId, ct); c.Response.Headers.ETag = value.ETag; return Results.Ok(value);
+}).WithName("GetHostedEvent").WithTags("Hosted events").Produces<HostedEventResponse>(200);
+memberV1.MapPut("/me/hosted-events/{eventId}", async (HttpContext c, string eventId, HostedEventUpdateRequest body, IHostedEventService s, CancellationToken ct) =>
+{
+    var value = await MemberEventWrite(c, "update", eventId, body, 200, member => s.UpdateAsync(member, eventId, body, c.Request.Headers.IfMatch.FirstOrDefault(), ct), ct); c.Response.Headers.ETag = value.ETag; return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("UpdateHostedEvent").WithTags("Hosted events").Produces<HostedEventResponse>(200);
+memberV1.MapPost("/me/hosted-events/{eventId}/publish", async (HttpContext c, string eventId, IHostedEventService s, CancellationToken ct) =>
+{
+    var value = await MemberEventWrite(c, "publish", eventId, null, 200, member => s.PublishAsync(member, eventId, c.Request.Headers.IfMatch.FirstOrDefault(), ct), ct); c.Response.Headers.ETag = value.ETag; return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("PublishHostedEvent").WithTags("Hosted events").Produces<HostedEventResponse>(200);
+memberV1.MapPost("/me/hosted-events/{eventId}/cancel", async (HttpContext c, string eventId, IHostedEventService s, CancellationToken ct) =>
+{
+    var value = await MemberEventWrite(c, "cancel", eventId, null, 200, member => s.CancelAsync(member, eventId, c.Request.Headers.IfMatch.FirstOrDefault(), ct), ct); c.Response.Headers.ETag = value.ETag; return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("CancelHostedEvent").WithTags("Hosted events").Produces<HostedEventResponse>(200);
+memberV1.MapPost("/me/hosted-events/{eventId}/invitations", async (HttpContext c, string eventId, HostedEventInvitationRequest body, IHostedEventService s, CancellationToken ct) =>
+    Results.Ok(await MemberEventWrite(c, "invite", eventId, body, 200, member => s.InviteAsync(member, eventId, body, c.Request.Headers.IfMatch.FirstOrDefault(), ct), ct)))
+    .WithMetadata(new IfMatchMetadata()).WithName("InviteToHostedEvent").WithTags("Hosted events").Produces<IReadOnlyList<HostedEventInvitationResponse>>(200);
+memberV1.MapGet("/me/hosted-events/{eventId}/dashboard", async (HttpContext c, string eventId, IHostedEventService s, CancellationToken ct) => Results.Ok(await s.DashboardAsync(Member(c), eventId, ct)))
+    .WithName("GetHostedEventDashboard").WithTags("Hosted events").Produces<HostedEventDashboardResponse>(200);
+memberV1.MapGet("/me/event-invitations/{eventId}", async (HttpContext c, string eventId, IHostedEventService s, CancellationToken ct) =>
+{
+    var value = await s.GetInvitationAsync(Member(c), eventId, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("GetHostedEventInvitation").WithTags("Hosted events").Produces<HostedEventInvitationResponse>(200);
+memberV1.MapPost("/me/event-invitations/{eventId}/accept", async (HttpContext c, string eventId, IHostedEventService s, CancellationToken ct) =>
+    Results.Ok(await MemberEventWrite(c, "accept", eventId, null, 200, member => s.DecideInvitationAsync(member, eventId, true, c.Request.Headers.IfMatch.FirstOrDefault(), ct), ct)))
+    .WithMetadata(new IfMatchMetadata()).WithName("AcceptHostedEventInvitation").WithTags("Hosted events").Produces<HostedEventInvitationResponse>(200);
+memberV1.MapPost("/me/event-invitations/{eventId}/decline", async (HttpContext c, string eventId, IHostedEventService s, CancellationToken ct) =>
+    Results.Ok(await MemberEventWrite(c, "decline", eventId, null, 200, member => s.DecideInvitationAsync(member, eventId, false, c.Request.Headers.IfMatch.FirstOrDefault(), ct), ct)))
+    .WithMetadata(new IfMatchMetadata()).WithName("DeclineHostedEventInvitation").WithTags("Hosted events").Produces<HostedEventInvitationResponse>(200);
 memberV1.MapPost("/connection-requests", async (HttpContext c, ConnectionRequestCreate body, ICoreService s, CancellationToken ct) => Results.Created("/v1/connection-requests", await s.CreateConnectionRequestAsync(Member(c), body, Idempotency(c), ct)))
     .WithName("CreateConnectionRequest").WithTags("Social").Produces<ConnectionRequestResponse>(201);
 memberV1.MapPatch("/connection-requests/{requestId}", async (HttpContext c, string requestId, ConnectionDecisionRequest body, ICoreService s, CancellationToken ct) => await s.DecideConnectionRequestAsync(Member(c), requestId, body, Idempotency(c), ct) is { } value ? Results.Ok(value) : Results.NoContent())
@@ -664,6 +684,20 @@ if (provisioningOptions is not null)
     var provision = adminV1.MapGroup("/provisioning").RequireAuthorization("AdminProvisioner").WithTags("Admin provisioning");
     provision.MapGet("/communities", async (HttpContext c, IAdminContextService s, CancellationToken ct) =>
         Results.Ok((await s.ResolveAsync(c.User, ct)).Communities));
+    provision.MapGet("/communities/{communityId}/grants", async (HttpContext c, string communityId, AdminProvisioningService s, CancellationToken ct) =>
+        Results.Ok(await s.ListAsync(c.User, communityId, ct)));
+    provision.MapDelete("/communities/{communityId}/grants/{principalId}", async (HttpContext c, string communityId, string principalId,
+        AdminProvisioningService s, IAdminContextService contexts, IAdminAuditService audit, CancellationToken ct) =>
+    {
+        var value = await AdminEventWrite(c, communityId, contexts, "COMMUNITY_READ", "administrator.revoke", $"grant:{communityId}:{principalId}", null, 200, async () =>
+        {
+            var changed = await s.RevokeAsync(c.User, communityId, principalId, c.Request.Headers.IfMatch.ToString(), ct);
+            await AuditAdminAsync(c, communityId, "ADMIN_ACCESS_REVOKED", "ADMIN_PRINCIPAL", principalId, contexts, audit, ct);
+            return changed;
+        }, ct);
+        c.Response.Headers.ETag = value.ETag;
+        return Results.Ok(value);
+    }).WithMetadata(new IfMatchMetadata()).WithName("AdminRevokeCommunityGrant").Produces<AdminCommunityGrantResponse>(200);
     provision.MapPost("/lookup", async (HttpContext c, AdminDirectoryLookupRequest body,
         IAdminContextService context, AdminProvisioningService s, CancellationToken ct) =>
     {
@@ -685,7 +719,9 @@ adminV1.MapGet("/communities", async (HttpContext c, IAdminContextService s, Can
 adminV1.MapGet("/communities/{communityId}", async (HttpContext c, string communityId, IAdminContextService s, CancellationToken ct) =>
 {
     var context = await s.RequireCommunityAsync(c.User, communityId, ct);
-    return Results.Ok(context.Communities.Single(value => value.CommunityId == communityId));
+    var value = context.Communities.Single(value => value.CommunityId == communityId);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
 }).WithName("AdminGetCommunity").WithTags("Admin context").Produces<AdminCommunityResponse>(200);
 
 var communityAdminV1 = adminV1.MapGroup("/communities/{communityId}");
@@ -700,17 +736,34 @@ communityAdminV1.AddEndpointFilter(async (invocation, next) =>
 communityAdminV1.MapGet("/stats", async (string communityId, IAdminService s, CancellationToken ct) =>
     Results.Ok(await s.GetStatsAsync(communityId, ct)))
     .WithName("AdminGetStats").WithTags("Admin stats").Produces<AdminStatsResponse>(200);
+communityAdminV1.MapGet("/members-page", async (string communityId, string? status, string? search, string? cursor, int? limit, IAdminService s, CancellationToken ct) =>
+    Results.Ok(await s.PageMembersAsync(communityId, status, search, cursor, limit, ct)))
+    .WithName("AdminPageMembers").WithTags("Admin members").Produces<AdminPage<AdminMemberResponse>>(200);
 communityAdminV1.MapGet("/members", async (string communityId, string? status, string? search, IAdminService s, CancellationToken ct) =>
     Results.Ok(await s.GetMembersAsync(communityId, status, search, ct)))
     .WithName("AdminListMembers").WithTags("Admin members").Produces<IReadOnlyList<AdminMemberResponse>>(200);
+communityAdminV1.MapGet("/members/{memberId}", async (HttpContext c, string communityId, string memberId, IAdminService s, CancellationToken ct) =>
+{
+    var value = await s.GetMemberAsync(communityId, memberId, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("AdminGetMember").WithTags("Admin members").Produces<AdminMemberResponse>(200);
 communityAdminV1.MapPatch("/members/{memberId}", async (HttpContext c, string communityId, string memberId, AdminMemberStatusRequest body, IAdminService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.SetMemberStatusAsync(communityId, memberId, body, c.Request.Headers[ifMatchHeader].ToString(), ct);
-    await AuditAdminAsync(c, communityId, "MEMBER_STATUS_CHANGED", "MEMBER", memberId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "MEMBER_MANAGE", "member.status", "member:" + memberId, body, 200, async () =>
+    {
+        var reason = body.ProfileStatus == "HIDDEN" ? RequireWorkflowReason(body.Reason) : null;
+        var changed = await s.SetMemberStatusAsync(communityId, memberId, body, c.Request.Headers.IfMatch.ToString(), ct);
+        await AuditAdminAsync(c, communityId, "MEMBER_STATUS_CHANGED", "MEMBER", memberId, contextService, audit, ct, reason);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
     .WithMetadata(new IfMatchMetadata()).WithName("AdminSetMemberStatus").WithTags("Admin members").Produces<AdminMemberResponse>(200);
+communityAdminV1.MapGet("/events-page", async (string communityId, string? status, string? search, string? cursor, int? limit, IAdminEventService s, CancellationToken ct) =>
+    Results.Ok(await s.PageEventsAsync(communityId, status, search, cursor, limit, ct)))
+    .WithName("AdminPageEvents").WithTags("Admin events").Produces<AdminPage<AdminEventResponse>>(200);
 communityAdminV1.MapGet("/events", async (string communityId, string? status, IAdminEventService s, CancellationToken ct) =>
     Results.Ok(await s.GetEventsAsync(communityId, status, ct)))
     .WithName("AdminListEvents").WithTags("Admin events").Produces<IReadOnlyList<AdminEventResponse>>(200);
@@ -723,39 +776,68 @@ communityAdminV1.MapGet("/events/{eventId}", async (HttpContext c, string commun
     .WithName("AdminGetEvent").WithTags("Admin events").Produces<AdminEventResponse>(200);
 communityAdminV1.MapPost("/events", async (HttpContext c, string communityId, AdminEventCreateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.CreateEventAsync(communityId, body, Idempotency(c), ct);
-    await AuditAdminAsync(c, communityId, "EVENT_CREATED", "EVENT", value.EventId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "EVENT_MANAGE", "create", "new:" + communityId, body, 201, async () =>
+    {
+        var changed = await s.CreateEventAsync(communityId, body, Idempotency(c), ct);
+        await AuditAdminAsync(c, communityId, "EVENT_CREATED", "EVENT", changed.EventId, contextService, audit, ct);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Created($"/v1/admin/communities/{Uri.EscapeDataString(communityId)}/events/{value.EventId}", value);
 }).WithName("AdminCreateEvent").WithTags("Admin events").Produces<AdminEventResponse>(201);
 communityAdminV1.MapPut("/events/{eventId}", async (HttpContext c, string communityId, string eventId, AdminEventUpdateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.UpdateEventAsync(communityId, eventId, body, c.Request.Headers[ifMatchHeader].ToString(), ct);
-    await AuditAdminAsync(c, communityId, "EVENT_UPDATED", "EVENT", eventId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "EVENT_MANAGE", "update", eventId, body, 200, async () =>
+    {
+        var changed = await s.UpdateEventAsync(communityId, eventId, body, c.Request.Headers[ifMatchHeader].ToString(), ct);
+        await AuditAdminAsync(c, communityId, "EVENT_UPDATED", "EVENT", eventId, contextService, audit, ct);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
     .WithMetadata(new IfMatchMetadata()).WithName("AdminUpdateEvent").WithTags("Admin events").Produces<AdminEventResponse>(200);
 communityAdminV1.MapPost("/events/{eventId}/publish", async (HttpContext c, string communityId, string eventId, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.PublishEventAsync(communityId, eventId, c.Request.Headers[ifMatchHeader].ToString(), ct);
-    await AuditAdminAsync(c, communityId, "EVENT_PUBLISHED", "EVENT", eventId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "EVENT_MANAGE", "publish", eventId, null, 200, async () =>
+    {
+        var changed = await s.PublishEventAsync(communityId, eventId, c.Request.Headers[ifMatchHeader].ToString(), ct);
+        await AuditAdminAsync(c, communityId, "EVENT_PUBLISHED", "EVENT", eventId, contextService, audit, ct);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
     .WithMetadata(new IfMatchMetadata()).WithName("AdminPublishEvent").WithTags("Admin events").Produces<AdminEventResponse>(200);
-communityAdminV1.MapPost("/events/{eventId}/cancel", async (HttpContext c, string communityId, string eventId, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
+communityAdminV1.MapPost("/events/{eventId}/cancel", async (HttpContext c, string communityId, string eventId, AdminEventCancelRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.CancelEventAsync(communityId, eventId, c.Request.Headers[ifMatchHeader].ToString(), ct);
-    await AuditAdminAsync(c, communityId, "EVENT_CANCELLED", "EVENT", eventId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "EVENT_MANAGE", "cancel", eventId, body, 200, async () =>
+    {
+        var changed = await s.CancelEventWithReasonAsync(communityId, eventId, body.Reason, c.Request.Headers[ifMatchHeader].ToString(), ct);
+        await AuditAdminAsync(c, communityId, "EVENT_CANCELLED", "EVENT", eventId, contextService, audit, ct);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
     .WithMetadata(new IfMatchMetadata()).WithName("AdminCancelEvent").WithTags("Admin events").Produces<AdminEventResponse>(200);
+communityAdminV1.MapPost("/events/{eventId}/reopen", async (HttpContext c, string communityId, string eventId, AdminEventReopenRequest body,
+    IAdminEventService s, IAdminContextService contexts, CancellationToken ct) =>
+{
+    var actor = await contexts.RequireCommunityAsync(c.User, communityId, ct);
+    var value = await AdminEventWrite(c, communityId, contexts, "EVENT_MANAGE", "reopen", eventId, body, 200,
+        () => s.ReopenEmptyEventAsync(communityId, eventId, body, c.Request.Headers.IfMatch.ToString(), actor.ActorId, c.TraceIdentifier, ct), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("AdminReopenEventAsDraft").WithTags("Admin events").Produces<AdminEventResponse>(200);
 communityAdminV1.MapPut("/events/{eventId}/matching-policy", async (HttpContext c, string communityId, string eventId, AdminEventMatchingPolicyUpdateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.UpdateMatchingPolicyAsync(communityId, eventId, body, c.Request.Headers[ifMatchHeader].ToString(), ct);
-    await AuditAdminAsync(c, communityId, "EVENT_MATCHING_POLICY_CHANGED", "EVENT", eventId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "EVENT_MANAGE", "matching-policy", eventId, body, 200, async () =>
+    {
+        var changed = await s.UpdateMatchingPolicyAsync(communityId, eventId, body, c.Request.Headers[ifMatchHeader].ToString(), ct);
+        await AuditAdminAsync(c, communityId, "EVENT_MATCHING_POLICY_CHANGED", "EVENT", eventId, contextService, audit, ct);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
@@ -772,6 +854,19 @@ communityAdminV1.MapPost("/events/{eventId}/attendees/{memberId}/check-in", asyn
 communityAdminV1.MapGet("/events/{eventId}/live-sessions", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
     Results.Ok(await s.GetLiveSessionsAsync(communityId, eventId, ct)))
     .WithName("AdminListCommunityLiveSessions").WithTags("Admin events").Produces<IReadOnlyList<AdminLiveSessionResponse>>(200);
+communityAdminV1.MapGet("/events/{eventId}/report", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
+    Results.Ok(await s.GetReportAsync(communityId, eventId, ct)))
+    .WithName("AdminGetCommunityEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);
+communityAdminV1.MapGet("/events/{eventId}/check-in-qr", async (HttpContext c, string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    var code = await s.GetCommunityCheckInQrAsync(communityId, eventId, ct);
+    var png = QRCoder.PngByteQRCodeHelper.GetQRCode(code.QrPayload, QRCoder.QRCodeGenerator.ECCLevel.Q, 8);
+    return Results.Ok(new AdminEventCheckInCodeResponse(Convert.ToBase64String(png), code.OpensAt, code.ClosesAt));
+}).WithName("AdminGetCommunityCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInCodeResponse>(200);
+communityAdminV1.MapGet("/events/{eventId}/report.csv", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
+    Results.File(Encoding.UTF8.GetBytes(EventCheckIn.ToCsv(await s.GetReportAsync(communityId, eventId, ct))), "text/csv; charset=utf-8", $"olga-event-report-{eventId}.csv"))
+    .WithName("AdminDownloadCommunityEventReportCsv").WithTags("Admin events").Produces<string>(200, "text/csv").Produces<ApiError>(404);
 // These compatibility endpoints read from a fixed community. Apply the same assignment
 // check as community-scoped routes before resolving any event or returning its data.
 var legacyEventAdminV1 = adminV1.MapGroup("/events/{eventId}");
@@ -791,10 +886,14 @@ legacyEventAdminV1.MapGet("/report.csv", async (string eventId, IAdminEventServi
     .WithName("AdminDownloadEventReportCsv").WithTags("Admin events").Produces<string>(200, "text/csv").Produces<ApiError>(404);
 legacyEventAdminV1.MapGet("/live-sessions", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetLiveSessionsAsync(eventId, ct)))
     .WithName("AdminListLiveSessions").WithTags("Admin events").Produces<IReadOnlyList<AdminLiveSessionResponse>>(200);
-communityAdminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async (HttpContext c, string communityId, string eventId, string memberId, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
+communityAdminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async (HttpContext c, string communityId, string eventId, string memberId, string? sessionId, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    await s.EndLiveSessionAsync(communityId, eventId, memberId, ct);
-    await AuditAdminAsync(c, communityId, "LIVE_SESSION_ENDED", "EVENT", eventId, contextService, audit, ct);
+    await AdminEventWrite(c, communityId, contextService, "EVENT_MANAGE", "live-session.end", eventId, new { memberId, sessionId }, 204, async () =>
+    {
+        await s.EndLiveSessionAsync(communityId, eventId, memberId, ct, sessionId);
+        await AuditAdminAsync(c, communityId, "LIVE_SESSION_ENDED", "EVENT", eventId, contextService, audit, ct);
+        return new AdminLiveSessionEndReceipt(true);
+    }, ct);
     return Results.NoContent();
 }).WithName("AdminEndLiveSession").WithTags("Admin events").Produces(204);
 communityAdminV1.MapGet("/venues", async (string communityId, IAdminEventService s, CancellationToken ct) =>
@@ -807,30 +906,127 @@ communityAdminV1.MapPost("/venues", async (HttpContext c, string communityId, Ad
     c.Response.Headers.ETag = value.ETag;
     return Results.Created($"/v1/admin/communities/{Uri.EscapeDataString(communityId)}/venues/{value.VenueId}", value);
 }).WithName("AdminCreateVenue").WithTags("Admin venues").Produces<AdminVenueResponse>(201);
+communityAdminV1.MapPut("/venues/{venueId}", async (HttpContext c, string communityId, string venueId, AdminVenueUpdateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
+{
+    var value = await AdminEventWrite(c, communityId, contextService, "VENUE_MANAGE", "venue.update", venueId, body, 200, async () =>
+    {
+        var changed = await s.UpdateVenueAsync(communityId, venueId, body, c.Request.Headers.IfMatch.ToString(), ct);
+        await AuditAdminAsync(c, communityId, "VENUE_UPDATED", "VENUE", venueId, contextService, audit, ct);
+        return changed;
+    }, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("AdminUpdateVenue").WithTags("Admin venues").Produces<AdminVenueResponse>(200);
+communityAdminV1.MapGet("/venue-packages", async (string communityId, string? venueId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetVenuePackagesAsync(communityId, venueId, ct)))
+    .WithName("AdminListVenuePackages").WithTags("Admin venues").Produces<IReadOnlyList<VenuePackageResponse>>(200);
+communityAdminV1.MapGet("/venue-packages/{venuePackageId}", async (HttpContext c, string communityId, string venuePackageId, IAdminEventService s, CancellationToken ct) =>
+{
+    var value = await s.GetVenuePackageAsync(communityId, venuePackageId, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("AdminGetVenuePackage").WithTags("Admin venues").Produces<VenuePackageResponse>(200);
+communityAdminV1.MapPost("/venue-packages", async (HttpContext c, string communityId, AdminVenuePackageCreateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
+{
+    var value = await AdminEventWrite(c, communityId, contextService, "VENUE_MANAGE", "package.create", "packages:" + communityId, body, 201, async () =>
+    {
+        var changed = await s.CreateVenuePackageAsync(communityId, body, Idempotency(c), ct);
+        await AuditAdminAsync(c, communityId, "VENUE_PACKAGE_CREATED", "VENUE_PACKAGE", changed.VenuePackageId, contextService, audit, ct);
+        return changed;
+    }, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Created($"/v1/admin/communities/{Uri.EscapeDataString(communityId)}/venue-packages/{value.VenuePackageId}", value);
+}).WithName("AdminCreateVenuePackage").WithTags("Admin venues").Produces<VenuePackageResponse>(201);
+communityAdminV1.MapPut("/venue-packages/{venuePackageId}", async (HttpContext c, string communityId, string venuePackageId, AdminVenuePackageUpdateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
+{
+    var value = await AdminEventWrite(c, communityId, contextService, "VENUE_MANAGE", "package.update", venuePackageId, body, 200, async () =>
+    {
+        var changed = await s.UpdateVenuePackageAsync(communityId, venuePackageId, body, c.Request.Headers.IfMatch.FirstOrDefault(), ct);
+        await AuditAdminAsync(c, communityId, "VENUE_PACKAGE_UPDATED", "VENUE_PACKAGE", venuePackageId, contextService, audit, ct);
+        return changed;
+    }, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("AdminUpdateVenuePackage").WithTags("Admin venues").Produces<VenuePackageResponse>(200);
+communityAdminV1.MapGet("/reports-page", async (string communityId, string? queue, string? cursor, int? limit, IAdminService s, CancellationToken ct) =>
+    Results.Ok(await s.PageReportsAsync(communityId, queue, cursor, limit, ct)))
+    .WithName("AdminPageReports").WithTags("Admin moderation").Produces<AdminPage<AdminReportResponse>>(200);
 communityAdminV1.MapGet("/reports", async (string communityId, string? status, IAdminService s, CancellationToken ct) =>
     Results.Ok(await s.GetReportsAsync(communityId, status, ct)))
     .WithName("AdminListReports").WithTags("Admin moderation").Produces<IReadOnlyList<AdminReportResponse>>(200);
+communityAdminV1.MapGet("/reports/{reportId}", async (HttpContext c, string communityId, string reportId, IAdminService s, CancellationToken ct) =>
+{
+    var value = await s.GetReportAsync(communityId, reportId, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("AdminGetModerationReport").WithTags("Admin moderation").Produces<AdminReportResponse>(200);
+communityAdminV1.MapPost("/reports/{reportId}/workflow", async (HttpContext c, string communityId, string reportId,
+    AdminReportWorkflowRequest body, IAdminService s, IAdminContextService contexts, IAdminAuditService audit, CancellationToken ct) =>
+{
+    var actor = await contexts.RequireCommunityAsync(c.User, communityId, ct);
+    var value = await AdminEventWrite(c, communityId, contexts, "MODERATION_MANAGE", "report.workflow", "report:" + reportId, body, 200, async () =>
+    {
+        var reason = body.Action is "ESCALATE" or "TAKE_ESCALATED" ? RequireWorkflowReason(body.Reason) : null;
+        var changed = await s.UpdateReportWorkflowAsync(communityId, reportId, actor.ActorId, body, c.Request.Headers.IfMatch.ToString(), ct);
+        var action = body.Action switch
+        {
+            "ESCALATE" => "MODERATION_CASE_ESCALATED",
+            "RELEASE" => "MODERATION_CASE_UNASSIGNED",
+            _ => "MODERATION_CASE_ASSIGNED"
+        };
+        await AuditAdminAsync(c, communityId, action, "MODERATION_CASE", reportId, contexts, audit, ct, reason);
+        return changed;
+    }, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("AdminUpdateModerationWorkflow").WithTags("Admin moderation").Produces<AdminReportResponse>(200);
 communityAdminV1.MapPatch("/reports/{reportId}", async (HttpContext c, string communityId, string reportId, AdminStatusRequest body, IAdminService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.SetReportStatusAsync(communityId, reportId, body, c.Request.Headers[ifMatchHeader].ToString(), ct);
-    await AuditAdminAsync(c, communityId, "MODERATION_STATUS_CHANGED", "MODERATION_CASE", reportId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "MODERATION_MANAGE", "report.status", "report:" + reportId, body, 200, async () =>
+    {
+        var actor = await contextService.RequireCommunityAsync(c.User, communityId, ct);
+        var current = await s.GetReportAsync(communityId, reportId, ct);
+        if (current.AssignedAdminPrincipalId is not null && current.AssignedAdminPrincipalId != actor.ActorId)
+            throw new DomainException("REPORT_ASSIGNED_TO_ANOTHER_ADMIN", 409);
+        var reason = body.Status is "ACTIONED" or "CLOSED" ? RequireWorkflowReason(body.Reason) : null;
+        var changed = await s.SetReportStatusAsync(communityId, reportId, body, c.Request.Headers.IfMatch.ToString(), ct);
+        await AuditAdminAsync(c, communityId, "MODERATION_STATUS_CHANGED", "MODERATION_CASE", reportId, contextService, audit, ct, reason);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
     .WithMetadata(new IfMatchMetadata()).WithName("AdminSetReportStatus").WithTags("Admin moderation").Produces<AdminReportResponse>(200);
+communityAdminV1.MapGet("/privacy-requests-page", async (string communityId, string? queue, string? cursor, int? limit, IAdminService s, CancellationToken ct) =>
+    Results.Ok(await s.PagePrivacyAsync(communityId, queue, cursor, limit, ct)))
+    .WithName("AdminPagePrivacyRequests").WithTags("Admin privacy").Produces<AdminPage<AdminPrivacyRequestResponse>>(200);
 communityAdminV1.MapGet("/privacy-requests", async (string communityId, string? status, IAdminService s, CancellationToken ct) =>
     Results.Ok(await s.GetPrivacyRequestsAsync(communityId, status, ct)))
     .WithName("AdminListPrivacyRequests").WithTags("Admin privacy").Produces<IReadOnlyList<AdminPrivacyRequestResponse>>(200);
+communityAdminV1.MapGet("/privacy-requests/{privacyRequestId}", async (HttpContext c, string communityId, string privacyRequestId, IAdminService s, CancellationToken ct) =>
+{
+    var value = await s.GetPrivacyRequestAsync(communityId, privacyRequestId, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("AdminGetPrivacyRequest").WithTags("Admin privacy").Produces<AdminPrivacyRequestResponse>(200);
 communityAdminV1.MapPatch("/privacy-requests/{privacyRequestId}", async (HttpContext c, string communityId, string privacyRequestId, AdminStatusRequest body, IAdminService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
-    var value = await s.SetPrivacyRequestStatusAsync(communityId, privacyRequestId, body, c.Request.Headers[ifMatchHeader].ToString(), ct);
-    await AuditAdminAsync(c, communityId, "PRIVACY_STATUS_CHANGED", "PRIVACY_REQUEST", privacyRequestId, contextService, audit, ct);
+    var value = await AdminEventWrite(c, communityId, contextService, "PRIVACY_MANAGE", "privacy.status", "privacy:" + privacyRequestId, body, 200, async () =>
+    {
+        var reason = body.Status is "REJECTED" or "COMPLETED" ? RequireWorkflowReason(body.Reason) : null;
+        var changed = await s.SetPrivacyRequestStatusAsync(communityId, privacyRequestId, body, c.Request.Headers.IfMatch.ToString(), ct);
+        await AuditAdminAsync(c, communityId, "PRIVACY_STATUS_CHANGED", "PRIVACY_REQUEST", privacyRequestId, contextService, audit, ct, reason);
+        return changed;
+    }, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
     .WithMetadata(new IfMatchMetadata()).WithName("AdminSetPrivacyRequestStatus").WithTags("Admin privacy").Produces<AdminPrivacyRequestResponse>(200);
-communityAdminV1.MapGet("/audit-events", async (string communityId, IAdminService s, CancellationToken ct) =>
-    Results.Ok(await s.GetAuditEventsAsync(communityId, ct)))
+communityAdminV1.MapGet("/audit-events-page", async (string communityId, string? actor, string? action, string? resource,
+    DateOnly? from, DateOnly? to, string? cursor, int? limit, IAdminService s, CancellationToken ct) =>
+    Results.Ok(await s.PageAuditAsync(communityId, actor, action, resource, from, to, cursor, limit, ct)))
+    .WithName("AdminPageAuditEvents").WithTags("Admin audit").Produces<AdminPage<AdminAuditEventResponse>>(200);
+communityAdminV1.MapGet("/audit-events", async (string communityId, string? resourceType, string? resourceId, IAdminService s, CancellationToken ct) =>
+    Results.Ok(await s.GetAuditEventsAsync(communityId, ct, resourceType, resourceId)))
     .WithName("AdminListAuditEvents").WithTags("Admin audit").Produces<IReadOnlyList<AdminAuditEventResponse>>(200);
 
 var eventStaffV1 = app.MapGroup("/v1/admin/event-staff/events").RequireAuthorization("EventStaff").WithTags("Event staff");
@@ -846,7 +1042,61 @@ eventStaffV1.MapPost("/{eventId}/attendees/{memberId}/check-in", async (HttpCont
     return Results.NoContent();
 }).WithName("EventStaffCheckInAttendee").Produces(204);
 
+communityAdminV1.MapGet("/venues/{venueId}/image-status", (HttpContext c, string communityId, string venueId, VenueImageService images) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    var value = images.ReadStatus(communityId, venueId);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("AdminGetVenueImageStatus").Produces<VenueImageStatus>(200);
+communityAdminV1.MapGet("/venues/{venueId}/image", async (HttpContext c, string communityId, string venueId, VenueImageService images, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "private, no-store";
+    c.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    return Results.Stream(await images.ReadApprovedAsync(communityId, venueId, ct), "image/webp");
+}).WithName("AdminGetApprovedVenueImage").Produces(200, contentType: "image/webp");
+communityAdminV1.MapPut("/venues/{venueId}/image", async (HttpContext c, string communityId, string venueId, VenueImageService images,
+    IAdminContextService contexts, CancellationToken ct) =>
+{
+    var actor = await contexts.RequireCommunityAsync(c.User, communityId, ct);
+    if (!actor.Permissions.Contains("VENUE_MANAGE")) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
+    if (!c.Request.HasFormContentType) throw new DomainException("VENUE_IMAGE_MULTIPART_REQUIRED", 415);
+    var form = await c.Request.ReadFormAsync(ct);
+    var file = form.Files.Count == 1 ? form.Files.GetFile("file") : null;
+    if (file is null) throw new DomainException("VENUE_IMAGE_REQUIRED");
+    if (file.Length is <= 0 or > VenueImageService.MaximumBytes) throw new DomainException("VENUE_IMAGE_SIZE_INVALID", 413);
+    var bytes = new byte[(int)file.Length];
+    await using var content = file.OpenReadStream();
+    await content.ReadExactlyAsync(bytes, ct);
+    var value = await images.UploadAsync(communityId, venueId, bytes, file.ContentType, Idempotency(c),
+        c.Request.Headers.IfMatch.ToString(), actor.ActorId, c.TraceIdentifier, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Accepted(value: value);
+}).WithMetadata(new IfMatchMetadata(), new RequestSizeLimitAttribute(5_500_000)).DisableAntiforgery()
+    .Accepts<IFormFile>("multipart/form-data").WithName("AdminUploadVenueImage").Produces<VenueImageStatus>(202);
+communityAdminV1.MapDelete("/venues/{venueId}/image", async (HttpContext c, string communityId, string venueId, VenueImageService images,
+    IAdminContextService contexts, CancellationToken ct) =>
+{
+    var actor = await contexts.RequireCommunityAsync(c.User, communityId, ct);
+    var value = await AdminEventWrite(c, communityId, contexts, "VENUE_MANAGE", "venue.image.remove", venueId, null, 200,
+        () => images.RemoveAsync(communityId, venueId, c.Request.Headers.IfMatch.ToString(), actor.ActorId, c.TraceIdentifier, ct), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("AdminRemoveVenueImage").Produces<VenueImageStatus>(200);
+
 var platformAdminV1 = app.MapGroup("/v1/platform-admin").RequireAuthorization("PlatformAdmin");
+platformAdminV1.MapPut("/communities/{communityId}", async (HttpContext c, string communityId, AdminCommunityUpdateRequest body,
+    CommunityAdminService service, IAdminContextService contexts, IAdminAuditService audit, CancellationToken ct) =>
+{
+    var value = await AdminEventWrite(c, communityId, contexts, "COMMUNITY_READ", "community.update", "community:" + communityId, body, 200, async () =>
+    {
+        var row = await service.UpdateAsync(c.User, communityId, body, c.Request.Headers.IfMatch.ToString(), ct);
+        await AuditAdminAsync(c, communityId, "COMMUNITY_UPDATED", "COMMUNITY", communityId, contexts, audit, ct);
+        return new AdminCommunityResponse(row.CommunityId, row.Name, row.Status, row.DefaultLocale, FormattableString.Invariant($"\"{row.RowVersion}\""));
+    }, ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("PlatformAdminUpdateCommunity").WithTags("Admin communities").Produces<AdminCommunityResponse>(200);
 platformAdminV1.MapPost("/communities", async (HttpContext c, AdminCommunityCreateRequest body,
     CommunityAdminService service, CancellationToken ct) =>
 {
@@ -900,11 +1150,17 @@ static bool HasScope(System.Security.Claims.ClaimsPrincipal user, string require
         .SelectMany(claim => claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
         .Contains(requiredScope, StringComparer.Ordinal);
 
+static string RequireWorkflowReason(string? reason)
+{
+    var value = reason?.Trim();
+    return value is { Length: > 0 and <= 500 } ? value : throw new DomainException("ADMIN_REASON_REQUIRED");
+}
+
 static async Task AuditAdminAsync(HttpContext httpContext, string communityId, string action, string resourceType, string resourceId,
-    IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct)
+    IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct, string? reason = null)
 {
     var context = await contextService.ResolveAsync(httpContext.User, ct);
-    await audit.AppendAsync(context.ActorId, communityId, action, resourceType, resourceId, httpContext.TraceIdentifier, ct);
+    await audit.AppendAsync(context.ActorId, communityId, action, resourceType, resourceId, httpContext.TraceIdentifier, ct, reason: reason);
 }
 
 // For public routes that personalise the response only when the caller identifies itself.
@@ -937,6 +1193,25 @@ static bool IsInvitationOpen(PathString path) =>
     path.StartsWithSegments("/v1/invitations", out var rest) && rest.Value?.Split('/', StringSplitOptions.RemoveEmptyEntries) is [_, "open"];
 
 string Idempotency(HttpContext context) => context.Request.Headers[idempotencyKeyHeader].ToString();
+
+Task<T> MemberEventWrite<T>(HttpContext context, string operation, string resource, object? body,
+    short status, Func<string, Task<T>> execute, CancellationToken ct) where T : class
+{
+    var member = Member(context);
+    return context.RequestServices.GetRequiredService<EventCommandReplay>().ExecuteAsync(
+        "event.command.member." + operation, member, Idempotency(context), resource,
+        new { body, version = context.Request.Headers.IfMatch.ToString() }, status, () => execute(member), ct);
+}
+
+async Task<T> AdminEventWrite<T>(HttpContext http, string communityId, IAdminContextService contexts,
+    string permission, string operation, string resource, object? body, short status, Func<Task<T>> execute, CancellationToken ct) where T : class
+{
+    var admin = await contexts.RequireCommunityAsync(http.User, communityId, ct);
+    if (!admin.Permissions.Contains(permission)) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
+    return await http.RequestServices.GetRequiredService<EventCommandReplay>().ExecuteAsync(
+        "event.command.admin." + operation, admin.ActorId, Idempotency(http), resource,
+        new { communityId, body, version = http.Request.Headers.IfMatch.ToString() }, status, execute, ct);
+}
 
 static Guid ProvisioningId(IConfiguration configuration, string key) =>
     Guid.TryParse(configuration[$"AdminProvisioning:{key}"], out var value) && value != Guid.Empty

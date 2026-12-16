@@ -132,7 +132,9 @@ public sealed record InAppNotificationResponse(
     DateTimeOffset ScheduledAt,
     DateTimeOffset ExpiresAt,
     DateTimeOffset CreatedAt,
-    string ETag);
+    string ETag,
+    string? EventName = null,
+    string? CancellationReason = null);
 public sealed record InAppNotificationPage(IReadOnlyList<InAppNotificationResponse> Items,string? NextCursor);
 
 public sealed record RelationshipOutcomeCreateRequest(

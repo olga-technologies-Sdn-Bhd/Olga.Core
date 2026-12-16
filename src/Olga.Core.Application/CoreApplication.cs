@@ -28,6 +28,8 @@ public interface ICoreStore
     IQueryable<ConsentPolicy> ConsentPolicies { get; }
     IQueryable<MemberConsent> Consents { get; }
     IQueryable<EventRecord> Events { get; }
+    IQueryable<VenuePackage> VenuePackages { get; }
+    IQueryable<VenueImage> VenueImages { get; }
     IQueryable<Venue> Venues { get; }
     IQueryable<EventMatchingPolicy> MatchingPolicies { get; }
     IQueryable<EventRegistration> Registrations { get; }
@@ -47,6 +49,7 @@ public interface ICoreStore
     IQueryable<MemberDevice> Devices { get; }
     IQueryable<PushToken> PushTokens { get; }
     IQueryable<PrivacyRequest> PrivacyRequests { get; }
+    IQueryable<PrivacyRequestTask> PrivacyTasks { get; }
     IQueryable<SyncChange> SyncChanges { get; }
     IQueryable<ModerationCase> ModerationCases { get; }
     IQueryable<MemberReport> MemberReports { get; }
@@ -54,6 +57,7 @@ public interface ICoreStore
     Task<IdempotencyClaim> ClaimIdempotencyAsync(string scope, string actorId, string idempotencyKey, string requestHash, DateTimeOffset now, DateTimeOffset leaseExpiresAt, CancellationToken ct);
     Task CompleteIdempotencyAsync(string scope, string actorId, string idempotencyKey, string requestHash, short statusCode, string? responseRef, DateTimeOffset expiresAt, CancellationToken ct);
     Task ReleaseIdempotencyAsync(string scope, string actorId, string idempotencyKey, string requestHash, CancellationToken ct);
+    Task<T> RunEventWriteAsync<T>(string resourceLock, string? replayLock, Func<Task<T>> action, CancellationToken ct);
     Task CreateMemberAsync(NewMemberRegistration member, CancellationToken ct);
     Task EnsureMemberAsync(string memberId, CancellationToken ct);
     // Stamps verified_at on an identity (and its member) the caller has just proven, leaving an existing stamp as is.
@@ -935,7 +939,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .ToDictionary(g => g.Key, g => g.Count());
 
         var attendeeCounts = store.Registrations
-            .Where(x => eventIds.Contains(x.EventId) && x.Status != "CANCELLED")
+            .Where(x => eventIds.Contains(x.EventId) && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
             .Select(x => x.EventId)
             .ToList()
             .GroupBy(id => id)
@@ -943,6 +947,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
         var venueIds = events.Where(x => x.VenueId != null).Select(x => x.VenueId!).Distinct().ToArray();
         var venueNames = store.Venues.Where(x => venueIds.Contains(x.VenueId)).ToDictionary(x => x.VenueId, x => x.Name);
+        var packageIds = events.Select(x => x.VenuePackageId).OfType<string>().Distinct().ToArray();
+        var packageNames = store.VenuePackages.Where(x => packageIds.Contains(x.VenuePackageId)).ToDictionary(x => x.VenuePackageId, x => x.Name);
 
         var matchingPolicies = store.MatchingPolicies
             .Where(x => eventIds.Contains(x.EventId) && x.Status == "ACTIVE")
@@ -951,19 +957,25 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .GroupBy(x => x.EventId)
             .ToDictionary(x => x.Key, x => x.First());
 
-        Dictionary<string, string>? registrationStatuses = memberId is null ? null : store.Registrations
-            .Where(x => eventIds.Contains(x.EventId) && x.MemberId == memberId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
-            .ToDictionary(x => x.EventId, x => x.Status);
+        Dictionary<string, (string Status, long Version)>? registrationStatuses = memberId is null ? null : store.Registrations
+            .Where(x => eventIds.Contains(x.EventId) && x.MemberId == memberId)
+            .ToDictionary(x => x.EventId, x => (x.Status, x.RowVersion));
 
         IReadOnlyList<EventResponse> result = events
-            .Select(x => Map(
-                x,
-                matchingPolicies.GetValueOrDefault(x.EventId)?.CheckInRequired ?? false,
-                x.VenueId is not null ? venueNames.GetValueOrDefault(x.VenueId) : null,
-                attendeeCounts.GetValueOrDefault(x.EventId, 0),
-                liveCounts.GetValueOrDefault(x.EventId, 0),
-                memberId is null ? null : registrationStatuses!.ContainsKey(x.EventId),
-                registrationStatuses?.GetValueOrDefault(x.EventId)))
+            .Select(x =>
+            {
+                var registration = registrationStatuses is null ? default : registrationStatuses.GetValueOrDefault(x.EventId);
+                return Map(
+                    x,
+                    matchingPolicies.GetValueOrDefault(x.EventId)?.CheckInRequired ?? false,
+                    x.VenueId is not null ? venueNames.GetValueOrDefault(x.VenueId) : null,
+                    attendeeCounts.GetValueOrDefault(x.EventId, 0),
+                    liveCounts.GetValueOrDefault(x.EventId, 0),
+                    memberId is null ? null : registration.Status is "REGISTERED" or "CHECKED_IN",
+                    registration.Status,
+                    registration.Status is null ? null : $"\"{registration.Version}\"",
+                    x.VenuePackageId is null ? null : packageNames.GetValueOrDefault(x.VenuePackageId));
+            })
             .ToArray();
         return Task.FromResult(result);
     }
@@ -1000,11 +1012,20 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
     public async Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct)
     {
-        _ = FindEventFor(memberId, eventId);
+        var evt = FindEventFor(memberId, eventId);
         EnsureNotDeletionPending(memberId);
+        if (evt.Origin == "MEMBER" && MemberCommunity(memberId) != evt.CommunityId) throw new DomainException("EVENT_NOT_FOUND", 404);
+        if (evt.Origin == "MEMBER" && evt.EndsAt <= DateTimeOffset.UtcNow) throw new DomainException("EVENT_NOT_AVAILABLE", 409);
         var row = store.Registrations.SingleOrDefault(x => x.EventId == eventId && x.MemberId == memberId);
+        if (row?.Status is "REGISTERED" or "CHECKED_IN")
+        {
+            return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
+        }
+        var confirmed = store.Registrations.Count(x => x.EventId == eventId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"));
+        if (evt.Capacity is { } capacity && confirmed >= capacity) throw new DomainException("EVENT_CAPACITY_EXCEEDED", 409);
         if (row is null) { row = new EventRegistration { EventId = eventId, MemberId = memberId }; store.Add(row); }
-        AddChange(memberId, "EVENT_REGISTRATION", eventId, "UPSERT", new { event_id = eventId, status = row.Status });
+        else { row.Status = "REGISTERED"; row.RegisteredAt = DateTimeOffset.UtcNow; row.UpdatedAt = DateTimeOffset.UtcNow; }
+        store.Add(new SyncChange { CommunityId = evt.CommunityId, MemberScopeId = memberId, ResourceType = "EVENT_REGISTRATION", ResourceId = eventId, PayloadJson = JsonSerializer.Serialize(new { event_id = eventId, status = row.Status }, JsonOptions) });
         AddOutbox("EVENT_REGISTRATION", AggregateKey(eventId, memberId), "EventRegistrationChanged.v1", new { event_id = eventId, member_id = memberId, status = row.Status });
         await store.SaveAsync(ct);
         return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
@@ -1849,15 +1870,33 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
         // The export itself is recorded as a completed EXPORT request, so it is part of this file too. The database
         // completes a request only once each domain task is completed with evidence, so the tasks are saved first.
-        var record = new PrivacyRequest { MemberId = memberId, CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), RequestType = "EXPORT", Status = "PROCESSING", VerifiedAt = now, DueAt = now };
-        store.Add(record);
-        foreach (var domain in ExportDomains)
-            store.Add(new PrivacyRequestTask { PrivacyRequestId = record.PrivacyRequestId, DomainCode = domain, ActionType = "EXPORT", Status = "COMPLETED", AttemptCount = 1, EvidenceCode = "CORE_SELF_SERVICE_EXPORT", StartedAt = now, CompletedAt = now });
-        AddOutbox("PRIVACY_REQUEST", record.PrivacyRequestId, "PrivacyRequestCreated.v1", new { privacy_request_id = record.PrivacyRequestId, member_id = memberId, record.RequestType });
-        await store.SaveAsync(ct);
-        record.Status = "COMPLETED"; record.CompletedAt = now; record.UpdatedAt = now;
-        AddChange(memberId, "PRIVACY_REQUEST", record.PrivacyRequestId, "UPSERT", new { record.PrivacyRequestId, record.RequestType, record.Status, record.CreatedAt, record.DueAt });
-        await store.SaveAsync(ct);
+        var communityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
+        await store.RunEventWriteAsync("privacy-export:" + memberId, null, async () =>
+        {
+            // Fulfil the oldest open export with no separately managed evidence. Do not
+            // close deletion, access or manually processed cases through this endpoint.
+            var record = store.PrivacyRequests.Where(x => x.MemberId == memberId && x.CommunityId == communityId &&
+                    x.RequestType == "EXPORT" && OpenPrivacyStatuses.Contains(x.Status) &&
+                    !store.PrivacyTasks.Any(task => task.PrivacyRequestId == x.PrivacyRequestId))
+                .OrderBy(x => x.CreatedAt).ThenBy(x => x.PrivacyRequestId).FirstOrDefault();
+            if (record is null)
+            {
+                record = new PrivacyRequest { MemberId = memberId, CommunityId = communityId, RequestType = "EXPORT", Status = "PROCESSING", DueAt = now };
+                store.Add(record);
+                AddOutbox("PRIVACY_REQUEST", record.PrivacyRequestId, "PrivacyRequestCreated.v1",
+                    new { privacy_request_id = record.PrivacyRequestId, member_id = memberId, record.RequestType });
+            }
+            record.VerifiedAt ??= now;
+            foreach (var domain in ExportDomains)
+                store.Add(new PrivacyRequestTask { PrivacyRequestId = record.PrivacyRequestId, DomainCode = domain, ActionType = "EXPORT",
+                    Status = "COMPLETED", AttemptCount = 1, EvidenceCode = "CORE_SELF_SERVICE_EXPORT", StartedAt = now, CompletedAt = now });
+            await store.SaveAsync(ct);
+            record.Status = "COMPLETED"; record.CompletedAt = now; record.UpdatedAt = now;
+            AddChange(memberId, "PRIVACY_REQUEST", record.PrivacyRequestId, "UPSERT",
+                new { record.PrivacyRequestId, record.RequestType, record.Status, record.CreatedAt, record.DueAt });
+            await store.SaveAsync(ct);
+            return true;
+        }, ct);
         var privacy = store.PrivacyRequests.Where(x => x.MemberId == memberId).OrderByDescending(x => x.CreatedAt).AsEnumerable().Select(Map).ToArray();
 
         return new DataExportResponse(now, memberId, profile, intents,
@@ -1888,7 +1927,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         ct.ThrowIfCancellationRequested();
         var bounded = Math.Clamp(limit, 1, 200);
-        var query = store.SyncChanges.Where(x => x.SyncSequence > after && (x.MemberScopeId == null || x.MemberScopeId == memberId)).OrderBy(x => x.SyncSequence);
+        var communityId = MemberCommunity(memberId);
+        var query = store.SyncChanges.Where(x => x.SyncSequence > after && (x.MemberScopeId == memberId ||
+            (x.MemberScopeId == null && (x.ResourceType != "EVENT" || x.CommunityId == communityId)))).OrderBy(x => x.SyncSequence);
         var rows = query.Take(bounded + 1).ToArray();
         var hasMore = rows.Length > bounded;
         var page = rows.Take(bounded).Select(x => new SyncItem(x.SyncSequence, x.ResourceType, x.ResourceId, x.ChangeType, x.ResourceVersion, x.PayloadJson is null ? null : JsonSerializer.Deserialize<object>(x.PayloadJson, JsonOptions), x.OccurredAt)).ToArray();
@@ -2175,9 +2216,10 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     }
     public static string OriginalImagePath(string memberId, string imageId) => $"members/{Uri.EscapeDataString(memberId)}/{Uri.EscapeDataString(imageId)}/original";
     public static string DerivativeImagePath(string memberId, string imageId, int pixels) => $"members/{Uri.EscapeDataString(memberId)}/{Uri.EscapeDataString(imageId)}/avatar-{pixels}.webp";
-    private static EventResponse Map(EventRecord x, bool checkInRequired, string? venue, int attendeeCount, int liveCount, bool? isRegistered, string? registrationStatus) => new(
-        x.EventId, x.Name, x.StartsAt, x.EndsAt, x.Status, x.LiveModeEnabled, checkInRequired, venue,
-        attendeeCount, liveCount, isRegistered, registrationStatus);
+    private static EventResponse Map(EventRecord x, bool checkInRequired, string? venue, int attendeeCount, int liveCount, bool? isRegistered, string? registrationStatus, string? registrationETag, string? venuePackage) => new(
+        x.EventId, x.Name, x.StartsAt, x.EndsAt, x.Status, x.LiveModeEnabled, checkInRequired, venue ?? x.CustomVenueText,
+        attendeeCount, liveCount, isRegistered, registrationStatus, registrationETag, x.HostMemberId, x.Capacity, x.Theme,
+        venuePackage, x.Capacity is { } capacity ? Math.Max(0, capacity - attendeeCount) : null);
     private static LiveModeResponse Map(LiveModeSession x) => new(x.SessionId, x.EventId, x.Status, x.ActiveUntil);
     private static ConnectionRequestResponse Map(ConnectionRequest x) => new(x.RequestId, x.SenderMemberId, x.RecipientMemberId, x.Status, x.ExpiresAt);
     // The sender sees a declined Commit as PENDING.

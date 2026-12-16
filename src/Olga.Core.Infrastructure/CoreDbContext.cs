@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using NpgsqlTypes;
@@ -32,6 +33,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
     public DbSet<ConsentPolicy> ConsentPolicies => Set<ConsentPolicy>();
     public DbSet<MemberConsent> MemberConsents => Set<MemberConsent>();
     public DbSet<EventRecord> EventRecords => Set<EventRecord>();
+    public DbSet<VenuePackage> VenuePackages => Set<VenuePackage>();
     public DbSet<Venue> Venues => Set<Venue>();
     public DbSet<EventMatchingPolicy> EventMatchingPolicies => Set<EventMatchingPolicy>();
     public DbSet<EventRegistration> EventRegistrations => Set<EventRegistration>();
@@ -77,6 +79,8 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
     IQueryable<ConsentPolicy> ICoreStore.ConsentPolicies => ConsentPolicies;
     IQueryable<MemberConsent> ICoreStore.Consents => MemberConsents;
     IQueryable<EventRecord> ICoreStore.Events => EventRecords;
+    IQueryable<VenuePackage> ICoreStore.VenuePackages => VenuePackages;
+    IQueryable<VenueImage> ICoreStore.VenueImages => Set<VenueImage>();
     IQueryable<Venue> ICoreStore.Venues => Venues;
     IQueryable<EventMatchingPolicy> ICoreStore.MatchingPolicies => EventMatchingPolicies;
     IQueryable<EventRegistration> ICoreStore.Registrations => EventRegistrations;
@@ -96,6 +100,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
     IQueryable<MemberDevice> ICoreStore.Devices => MemberDevices;
     IQueryable<PushToken> ICoreStore.PushTokens => PushTokens;
     IQueryable<PrivacyRequest> ICoreStore.PrivacyRequests => MemberPrivacyRequests;
+    IQueryable<PrivacyRequestTask> ICoreStore.PrivacyTasks => PrivacyRequestTasks;
     IQueryable<SyncChange> ICoreStore.SyncChanges => Changes;
     IQueryable<ModerationCase> ICoreStore.ModerationCases => ModerationCases;
     IQueryable<MemberReport> ICoreStore.MemberReports => MemberReports;
@@ -107,6 +112,29 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
     {
         if (Database.IsRelational()) ApplyDatabaseSyncResourceTypes();
         return SaveChangesAsync(ct);
+    }
+
+    async Task<T> ICoreStore.RunEventWriteAsync<T>(string resourceLock, string? replayLock, Func<Task<T>> action, CancellationToken ct)
+    {
+        if (!Database.IsRelational()) return await action();
+        var retry = false;
+        return await Database.CreateExecutionStrategy().ExecuteAsync(async _ =>
+        {
+            if (retry) ChangeTracker.Clear();
+            retry = true;
+            await using var transaction = await Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            async Task LockAsync(string key)
+            {
+                await using var command = CreateCommand("SELECT pg_advisory_xact_lock(hashtextextended(@key, 0))", (NpgsqlTransaction)transaction.GetDbTransaction());
+                command.Parameters.AddWithValue("key", NpgsqlDbType.Text, key);
+                await command.ExecuteScalarAsync(ct);
+            }
+            if (replayLock is not null) await LockAsync(replayLock);
+            await LockAsync(resourceLock);
+            var result = await action();
+            await transaction.CommitAsync(ct);
+            return result;
+        }, ct);
     }
 
     // ops.sync_change's ck_sync_change_values only accepts the resource types in SyncResourceTypes.Database.
@@ -677,9 +705,10 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         model.Entity<ConsentPolicy>(e => { e.ToTable("consent_policy", "consent"); e.HasKey(x => x.PolicyId); e.Property(x => x.PolicyId).HasMaxLength(64); e.Property(x => x.PurposeCode).HasMaxLength(64); e.Property(x => x.Version).HasMaxLength(32); e.Property(x => x.ContentHash).HasColumnType("character(64)").IsFixedLength(); ConfigureVersion(e.Property(x => x.RowVersion)); });
         model.Entity<MemberConsent>(e => { e.ToTable("member_consent", "consent"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("member_consent_id").UseIdentityByDefaultColumn(); e.Property(x => x.MemberId).HasMaxLength(64); e.Property(x => x.PolicyId).HasMaxLength(64); e.Property(x => x.EvidenceJson).HasColumnType("jsonb"); e.HasIndex(x => new { x.MemberId, x.PolicyId, x.CapturedAt }); });
         model.Entity<EventMatchingPolicy>(e => { e.ToTable("event_matching_policy", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("event_matching_policy_id").UseIdentityByDefaultColumn(); e.Property(x => x.EventId).HasMaxLength(64); e.Property(x => x.Status).HasMaxLength(16); e.Property(x => x.CheckInRequired).HasColumnName("check_in_required"); e.HasIndex(x => new { x.EventId, x.Status }); });
-        model.Entity<EventRecord>(e => { e.ToTable("event", "event"); e.HasKey(x => x.EventId); e.Property(x => x.EventId).HasMaxLength(64); e.Property(x => x.CommunityId).HasMaxLength(64); e.Property(x => x.VenueId).HasMaxLength(64); e.Property(x => x.Name).HasMaxLength(250); e.Property(x => x.Status).HasMaxLength(24); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.CommunityId, x.Status, x.StartsAt }); });
+        model.Entity<EventRecord>(e => { e.ToTable("event", "event"); e.HasKey(x => x.EventId); e.Property(x => x.EventId).HasMaxLength(64); e.Property(x => x.CommunityId).HasMaxLength(64); e.Property(x => x.VenueId).HasMaxLength(64); e.Property(x => x.HostMemberId).HasMaxLength(64); e.Property(x => x.Origin).HasMaxLength(16); e.Property(x => x.Name).HasMaxLength(250); e.Property(x => x.Theme).HasMaxLength(120); e.Property(x => x.VenuePackageId).HasMaxLength(64); e.Property(x => x.CustomVenueText).HasMaxLength(300); e.Property(x => x.Status).HasMaxLength(24); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.CommunityId, x.Status, x.StartsAt }); e.HasIndex(x => new { x.HostMemberId, x.StartsAt }); });
         model.Entity<Venue>(e => { e.ToTable("venue", "event"); e.HasKey(x => x.VenueId); e.Property(x => x.VenueId).HasMaxLength(64); e.Property(x => x.CommunityId).HasMaxLength(64); e.Property(x => x.Name).HasMaxLength(200); e.Property(x => x.City).HasMaxLength(120); e.Property(x => x.Region).HasMaxLength(120); e.Property(x => x.CountryCode).HasColumnType("character(2)").IsFixedLength(); e.Property(x => x.TimezoneId).HasMaxLength(64); e.Property(x => x.Status).HasMaxLength(16); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.CommunityId, x.Status, x.Name }); });
-        model.Entity<EventRegistration>(e => { e.ToTable("event_registration", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("event_registration_id").UseIdentityByDefaultColumn(); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.EventId, x.MemberId }).IsUnique(); });
+        model.Entity<VenuePackage>(e => { e.ToTable("venue_package", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("venue_package_pk").UseIdentityAlwaysColumn(); e.Property(x => x.VenuePackageId).HasMaxLength(64); e.Property(x => x.VenueId).HasMaxLength(64); e.Property(x => x.Name).HasMaxLength(120); e.Property(x => x.Description).HasMaxLength(500); e.Property(x => x.Currency).HasColumnType("character(3)").IsFixedLength(); e.Property(x => x.Status).HasMaxLength(16); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => x.VenuePackageId).IsUnique(); e.HasIndex(x => new { x.VenueId, x.Status }); });
+        model.Entity<EventRegistration>(e => { e.ToTable("event_registration", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("event_registration_id").UseIdentityByDefaultColumn(); e.Property(x => x.InvitedByMemberId).HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.EventId, x.MemberId }).IsUnique(); });
         model.Entity<LiveModeSession>(e => { e.ToTable("live_mode_session", "event"); e.HasKey(x => x.SessionId); e.Property(x => x.SessionId).HasColumnName("live_session_id").HasMaxLength(64); e.Property(x => x.StartedAt).HasColumnName("activated_at"); e.Property(x => x.RevokedAt).HasColumnName("disabled_at"); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.EventId, x.MemberId, x.Status }); });
         model.Entity<EventPresence>(e => { e.ToTable("event_presence", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("presence_id").UseIdentityByDefaultColumn(); e.Property(x => x.SessionId).HasColumnName("live_session_id").HasMaxLength(64); e.Property(x => x.CoarseCell).HasMaxLength(32); e.HasIndex(x => new { x.SessionId, x.ExpiresAt }); });
         model.Entity<ConnectionRequest>(e => { e.ToTable("connection_request", "social"); e.HasKey(x => x.RequestId); e.Property(x => x.RequestId).HasColumnName("connection_request_id").HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.RecipientMemberId, x.Status, x.ExpiresAt }); });
@@ -705,6 +734,15 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         model.Entity<IdempotencyRecord>(e => { e.ToTable("idempotency_record", "ops"); e.HasKey(x => new { x.Scope, x.ActorId, x.IdempotencyKey }); e.Property(x => x.RequestHash).HasMaxLength(64).IsFixedLength(); });
         model.Entity<OutboxEvent>(e => { e.ToTable("outbox_event", "ops"); e.HasKey(x => x.OutboxEventId); e.Property(x => x.OutboxEventId).HasMaxLength(64); e.Property(x => x.PayloadJson).HasColumnType("jsonb"); e.HasIndex(x => new { x.PublishedAt, x.OccurredAt }); });
 
+        model.Entity<VenueImage>(e =>
+        {
+            e.ToTable("venue_image", "event");
+            e.HasKey(x => x.VenueImagePk);
+            e.Property(x => x.VenueImagePk).UseIdentityAlwaysColumn();
+            e.HasIndex(x => x.ImageId).IsUnique();
+            ConfigureVersion(e.Property(x => x.RowVersion));
+        });
+
         foreach (var entity in model.Model.GetEntityTypes())
             foreach (var property in entity.GetProperties())
                 if (property.GetColumnName() == property.Name) property.SetColumnName(ToSnakeCase(property.Name));
@@ -712,6 +750,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
 
     private static void ConfigureVersion(Microsoft.EntityFrameworkCore.Metadata.Builders.PropertyBuilder<long> property) =>
         property.HasColumnType("bigint").HasDefaultValue(1L).IsConcurrencyToken().ValueGeneratedOnAddOrUpdate();
+
 
     private static string ToSnakeCase(string value) => string.Concat(value.Select((c, i) => i > 0 && char.IsUpper(c) ? $"_{char.ToLowerInvariant(c)}" : char.ToLowerInvariant(c).ToString()));
 }

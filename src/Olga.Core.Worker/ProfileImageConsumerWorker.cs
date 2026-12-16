@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Azure.Messaging.ServiceBus;
+using Olga.Core.Application;
 
 namespace Olga.Core.Worker;
 
@@ -54,6 +55,17 @@ public sealed class ContentScanConsumerWorker(
                 completed = await handler.ProcessAsync(profileImage!, args.CancellationToken);
                 markTimedOut = token => handler.MarkTimedOutAsync(profileImage!, token);
             }
+            else if (VenueImageUpload.TryParse(envelope) is { } venueImage)
+            {
+                var handler = scope.ServiceProvider.GetRequiredService<VenueImageProcessor>();
+                if (envelope.EventType == VenueImageService.RemovedEvent)
+                    await handler.RemoveAsync(venueImage, args.CancellationToken);
+                else
+                {
+                    completed = await handler.ProcessAsync(venueImage, args.CancellationToken);
+                    markTimedOut = token => handler.MarkFailedAsync(venueImage, token);
+                }
+            }
             else if (ChatFileUploaded.TryParse(envelope, out var chatFile))
             {
                 var handler = scope.ServiceProvider.GetRequiredService<ChatAttachmentProcessor>();
@@ -100,6 +112,8 @@ public sealed class ContentScanConsumerWorker(
                 await using var failureScope = scopes.CreateAsyncScope();
                 if (ProfileImageUploaded.TryParse(envelope, out var failedProfile))
                     await failureScope.ServiceProvider.GetRequiredService<ProfileImageProcessor>().MarkProcessingFailedAsync(failedProfile!, args.CancellationToken);
+                else if (envelope.EventType == VenueImageService.UploadedEvent && VenueImageUpload.TryParse(envelope) is { } failedVenueImage)
+                    await failureScope.ServiceProvider.GetRequiredService<VenueImageProcessor>().MarkFailedAsync(failedVenueImage, args.CancellationToken);
                 else if (ChatFileUploaded.TryParse(envelope, out var failedChatFile))
                     await failureScope.ServiceProvider.GetRequiredService<ChatAttachmentProcessor>().MarkProcessingFailedAsync(failedChatFile!, args.CancellationToken);
                 await args.DeadLetterMessageAsync(args.Message, "CONTENT_SCAN_FAILED", ex.GetType().Name);

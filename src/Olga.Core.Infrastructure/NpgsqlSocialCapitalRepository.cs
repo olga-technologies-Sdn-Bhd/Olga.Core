@@ -973,13 +973,16 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
     {
         var (afterCreatedAt,afterId)=DecodeNotificationCursor(cursor);
         await using var command=dataSource.CreateCommand("""
-            SELECT notification_id,purpose_code,resource_type,resource_id,template_code,status,
-                   scheduled_at,expires_at,created_at,row_version
-            FROM notification.notification
-            WHERE member_id=@member_id AND channel='IN_APP' AND status<>'SUPPRESSED'
-              AND expires_at>CURRENT_TIMESTAMP
-              AND (@after_created_at IS NULL OR (created_at,notification_id)<(@after_created_at,@after_id))
-            ORDER BY created_at DESC,notification_id DESC LIMIT @take
+            SELECT n.notification_id,n.purpose_code,n.resource_type,n.resource_id,n.template_code,n.status,
+                   n.scheduled_at,n.expires_at,n.created_at,n.row_version,evt.name,
+                   CASE WHEN n.purpose_code='EVENT_CANCELLED' THEN evt.cancellation_reason END
+            FROM notification.notification n
+            LEFT JOIN event.event evt ON n.resource_type='EVENT' AND evt.event_id=n.resource_id
+                AND n.purpose_code IN ('EVENT_CANCELLED','EVENT_DETAILS_CHANGED')
+            WHERE n.member_id=@member_id AND n.channel='IN_APP' AND n.status<>'SUPPRESSED'
+              AND n.expires_at>CURRENT_TIMESTAMP
+              AND (@after_created_at IS NULL OR (n.created_at,n.notification_id)<(@after_created_at,@after_id))
+            ORDER BY n.created_at DESC,n.notification_id DESC LIMIT @take
             """);
         Add(command,"member_id",memberId);
         command.Parameters.Add("after_created_at",NpgsqlDbType.TimestampTz).Value=afterCreatedAt is null?DBNull.Value:afterCreatedAt.Value;
@@ -989,7 +992,7 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         await using var reader=await command.ExecuteReaderAsync(ct);
         while(await reader.ReadAsync(ct)) rows.Add(new(reader.GetString(0),reader.GetString(1),NullableString(reader,2),NullableString(reader,3),
             reader.GetString(4),reader.GetString(5),reader.GetFieldValue<DateTimeOffset>(6),reader.GetFieldValue<DateTimeOffset>(7),
-            reader.GetFieldValue<DateTimeOffset>(8),$"\"{reader.GetInt64(9):x}\""));
+            reader.GetFieldValue<DateTimeOffset>(8),$"\"{reader.GetInt64(9):x}\"",NullableString(reader,10),NullableString(reader,11)));
         var page=rows.Take(limit).ToArray();
         return new(page,rows.Count>limit?EncodeNotificationCursor(page[^1].CreatedAt,page[^1].NotificationId):null);
     }

@@ -51,7 +51,7 @@ public sealed record MemberIndustryQuestionnaireResponse(IndustryQuestionnaireRe
 public sealed record ConsentRequest(string PurposeCode, string PolicyVersion, string Decision, string CaptureChannel = "MOBILE", object? Evidence = null);
 public sealed record ConsentResponse(long MemberConsentId, string PolicyId, string PurposeCode, string PolicyVersion, string Decision, DateTimeOffset CapturedAt, DateTimeOffset? WithdrawnAt);
 // check_in_required gates matching eligibility only; it does not gate registration or Live Mode.
-public sealed record EventResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? Venue, int AttendeeCount, int LiveCount, bool? IsRegistered = null, string? RegistrationStatus = null);
+public sealed record EventResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? Venue, int AttendeeCount, int LiveCount, bool? IsRegistered = null, string? RegistrationStatus = null, string? RegistrationETag = null, string? HostMemberId = null, short? Capacity = null, string? Theme = null, string? VenuePackage = null, int? RemainingSeats = null);
 // Blinded attendee card: no name, email or phone until members connect.
 public sealed record EventAttendeeResponse(string MemberId, string? Headline, string? RoleCategory);
 public sealed record EventAttendeesResponse(IReadOnlyList<EventAttendeeResponse> Attendees, int Total);
@@ -60,6 +60,7 @@ public sealed record RegistrationResponse(string EventId, string MemberId, strin
 public sealed record EventCheckInRequest(string Token);
 // qr_payload is what the venue QR code encodes; the app reads event_id and token from it.
 public sealed record AdminEventCheckInQrResponse(string EventId, string Token, string QrPayload, DateTimeOffset OpensAt, DateTimeOffset ClosesAt);
+public sealed record AdminEventCheckInCodeResponse(string PngBase64, DateTimeOffset OpensAt, DateTimeOffset ClosesAt);
 // attendance is REGISTERED, CHECKED_IN or NO_SHOW (registered but not checked in once the event has ended).
 // matches is null when NLP match data cannot be read.
 public sealed record AdminEventReportAttendee(string MemberId, string? DisplayName, string? Headline, string Attendance, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt,
@@ -162,22 +163,44 @@ public sealed record ExportIndustryQuestionnaire(string ResponseId, string Secto
 public sealed record ExportQuestionAnswer(string QuestionId, string QuestionCode, System.Text.Json.JsonElement Value, DateTimeOffset UpdatedAt);
 public sealed record SyncItem(long Sequence, string ResourceType, string ResourceId, string ChangeType, long? ResourceVersion, object? Payload, DateTimeOffset OccurredAt);
 public sealed record SyncResponse(IReadOnlyList<SyncItem> Items, string? NextCursor, bool HasMore);
-public sealed record AdminEventCreateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, bool LiveModeEnabled = true, bool Publish = false);
-public sealed record AdminEventUpdateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, bool LiveModeEnabled = true);
-public sealed record AdminEventResponse(string EventId, string CommunityId, string Name, string? Description, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? VenueId, string? Venue, int AttendeeCount, int LiveCount, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string ETag = "");
+public sealed record AdminEventCreateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, bool LiveModeEnabled = true, bool Publish = false, string? HostMemberId = null, short? Capacity = null, short? MinAttendees = null, string? Theme = null, string? VenuePackageId = null, string? CustomVenueText = null);
+public sealed record AdminEventUpdateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, bool LiveModeEnabled = true, short? Capacity = null, short? MinAttendees = null, string? Theme = null, string? VenuePackageId = null, string? CustomVenueText = null);
+public sealed record AdminEventResponse(string EventId, string CommunityId, string Name, string? Description, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? VenueId, string? Venue, int AttendeeCount, int LiveCount, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string ETag = "", string? HostMemberId = null, string Origin = "ADMIN", short? Capacity = null, short? MinAttendees = null, string? Theme = null, string? VenuePackageId = null, string? VenuePackage = null, string? CustomVenueText = null, string? CancellationReason = null);
+public sealed record AdminEventCancelRequest(string? Reason);
+public sealed record AdminEventReopenRequest(DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Reason);
+public sealed record AdminLiveSessionEndReceipt(bool Ended);
 public sealed record AdminEventMatchingPolicyUpdateRequest(bool CheckInRequired);
 public sealed record AdminVenueCreateRequest(string Name, string CountryCode, string TimezoneId, string? City = null, string? Region = null);
+public sealed record AdminVenueUpdateRequest(string Name, string CountryCode, string TimezoneId, string? City, string? Region, string Status);
 public sealed record AdminVenueResponse(string VenueId, string Name, string CountryCode, string? Region, string? City, string TimezoneId, string Status, DateTimeOffset CreatedAt, string ETag = "");
+public sealed record AdminVenuePackageCreateRequest(string VenueId, string Name, string? Description, int PriceMinor, string Currency, short MinGuests, short MaxGuests);
+public sealed record AdminVenuePackageUpdateRequest(string Name, string? Description, int PriceMinor, string Currency, short MinGuests, short MaxGuests, string Status);
+public sealed record VenuePackageResponse(string VenuePackageId, string VenueId, string Name, string? Description, int PriceMinor, string Currency, short MinGuests, short MaxGuests, string Status, string ETag);
+public sealed record HostedVenueOption(string VenueId, string Name, string? City, string TimezoneId, IReadOnlyList<VenuePackageResponse> Packages);
+
+public sealed record HostedEventCreateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, short? Capacity = null, short? MinAttendees = null, string? Theme = null, string? VenuePackageId = null, string? CustomVenueText = null);
+public sealed record HostedEventUpdateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, short? Capacity = null, short? MinAttendees = null, string? Theme = null, string? VenuePackageId = null, string? CustomVenueText = null);
+public sealed record HostedEventInvitationRequest(IReadOnlyList<string> MemberIds);
+public sealed record HostedEventResponse(string EventId, string CommunityId, string Name, string? Description,
+    DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired,
+    string? VenueId, string? Venue, int AttendeeCount, int LiveCount, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt,
+    string ETag, string? HostMemberId, string Origin, short? Capacity, short? MinAttendees, string? Theme,
+    string? VenuePackageId, string? VenuePackage, string? CustomVenueText);
+public sealed record HostedEventInvitationResponse(string EventId, string MemberId, string Status, string ETag);
+public sealed record HostedEventDashboardResponse(string EventId, int Invited, int Confirmed, int Declined, int Cancelled, short? Capacity, short? MinAttendees, bool MinimumReached, IReadOnlyList<HostedEventInvitationResponse> Invitations);
 public sealed record AdminStatsResponse(int TotalMembers, int ActiveMembers, int UpcomingEvents, int OpenReports, int PendingPrivacyRequests, int ConnectionsLast7Days);
 public sealed record AdminMemberResponse(string MemberId, string DisplayName, string? Headline, string? RoleCategory, string ProfileStatus, string Visibility, decimal CompletenessScore, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string ETag = "");
-public sealed record AdminMemberStatusRequest(string ProfileStatus);
-public sealed record AdminReportResponse(string ReportId, string SourceType, string? SubjectMemberId, string? SubjectDisplayName, string? ResourceType, string? ResourceId, string Priority, string Status, DateTimeOffset CreatedAt, DateTimeOffset? ClosedAt, string ETag = "");
-public sealed record AdminStatusRequest(string Status);
+public sealed record AdminMemberStatusRequest(string ProfileStatus, string? Reason = null);
+public sealed record AdminReportResponse(string ReportId, string SourceType, string? SubjectMemberId, string? SubjectDisplayName, string? ResourceType, string? ResourceId, string Priority, string Status, DateTimeOffset CreatedAt, DateTimeOffset? ClosedAt, string ETag = "", string? AssignedAdminPrincipalId = null, DateTimeOffset? EscalatedAt = null, string? AssignedAdminName = null);
+public sealed record AdminReportWorkflowRequest(string Action, string? Reason);
+public sealed record AdminStatusRequest(string Status, string? Reason = null);
 public sealed record AdminConsentPolicyCreateRequest(string PurposeCode, string Version, DateTimeOffset? EffectiveFrom = null, string Locale = "en", string? Text = null, string? ContentHash = null);
 public sealed record AdminConsentPolicyResponse(string PolicyId, string PurposeCode, string Version, string Locale, string ContentHash, DateTimeOffset EffectiveFrom, DateTimeOffset? RetiredAt, string Status);
 public sealed record ActiveConsentPolicyResponse(string PolicyId, string PurposeCode, string Version, string Locale, string ContentHash, DateTimeOffset EffectiveFrom, string? CurrentDecision, DateTimeOffset? DecisionCapturedAt);
-public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt, string ETag = "");
-public sealed record AdminCommunityResponse(string CommunityId, string Name, string Status, string DefaultLocale);
+public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt, string ETag = "", bool CanComplete = false, DateTimeOffset? ExportGeneratedAt = null);
+public sealed record AdminCommunityResponse(string CommunityId, string Name, string Status, string DefaultLocale, string ETag = "");
+public sealed record AdminCommunityUpdateRequest(string? Name, string? DefaultLocale);
+public sealed record AdminPage<T>(IReadOnlyList<T> Items, string? NextCursor);
 public sealed record AdminCommunityCreateRequest(string? CommunityId, string? Name, string? DefaultLocale);
 public sealed record AdminContextResponse(
     string ActorId,
@@ -186,7 +209,7 @@ public sealed record AdminContextResponse(
     IReadOnlyList<string> Roles,
     IReadOnlyList<string> Permissions,
     IReadOnlyList<AdminCommunityResponse> Communities);
-public sealed record AdminAuditEventResponse(long AuditEventId, string Action, string? ActorId, string? ResourceType, string? ResourceId, DateTimeOffset OccurredAt);
+public sealed record AdminAuditEventResponse(long AuditEventId, string Action, string? ActorId, string? ResourceType, string? ResourceId, DateTimeOffset OccurredAt, string? CorrelationId = null);
 // Live-ops: a member live in the event now. activated_at is when the session started.
 public sealed record AdminLiveSessionResponse(string MemberId, string? DisplayName, string SessionId, DateTimeOffset ActivatedAt, DateTimeOffset ActiveUntil);
 public sealed record EventStaffSummaryResponse(string EventId, string Name, int RegisteredCount, int CheckedInCount, int LiveCount);

@@ -6,6 +6,15 @@ namespace Olga.Core.Application;
 
 public interface IAdminService
 {
+    Task<AdminPage<AdminMemberResponse>> PageMembersAsync(string communityId, string? status, string? search, string? cursor, int? limit, CancellationToken ct);
+    Task<AdminPage<AdminReportResponse>> PageReportsAsync(string communityId, string? queue, string? cursor, int? limit, CancellationToken ct);
+    Task<AdminPage<AdminPrivacyRequestResponse>> PagePrivacyAsync(string communityId, string? queue, string? cursor, int? limit, CancellationToken ct);
+    Task<AdminPage<AdminAuditEventResponse>> PageAuditAsync(string communityId, string? actor, string? action, string? resource,
+        DateOnly? from, DateOnly? to, string? cursor, int? limit, CancellationToken ct);
+    Task<AdminMemberResponse> GetMemberAsync(string communityId, string memberId, CancellationToken ct);
+    Task<AdminReportResponse> GetReportAsync(string communityId, string reportId, CancellationToken ct);
+    Task<AdminReportResponse> UpdateReportWorkflowAsync(string communityId, string reportId, string actorId, AdminReportWorkflowRequest request, string? ifMatch, CancellationToken ct);
+    Task<AdminPrivacyRequestResponse> GetPrivacyRequestAsync(string communityId, string requestId, CancellationToken ct);
     Task<AdminStatsResponse> GetStatsAsync(string communityId, CancellationToken ct);
     Task<IReadOnlyList<AdminMemberResponse>> GetMembersAsync(string communityId, string? status, string? search, CancellationToken ct);
     Task<AdminMemberResponse> SetMemberStatusAsync(string communityId, string memberId, AdminMemberStatusRequest request, string? ifMatch, CancellationToken ct);
@@ -13,7 +22,7 @@ public interface IAdminService
     Task<AdminReportResponse> SetReportStatusAsync(string communityId, string reportId, AdminStatusRequest request, string? ifMatch, CancellationToken ct);
     Task<IReadOnlyList<AdminPrivacyRequestResponse>> GetPrivacyRequestsAsync(string communityId, string? status, CancellationToken ct);
     Task<AdminPrivacyRequestResponse> SetPrivacyRequestStatusAsync(string communityId, string privacyRequestId, AdminStatusRequest request, string? ifMatch, CancellationToken ct);
-    Task<IReadOnlyList<AdminAuditEventResponse>> GetAuditEventsAsync(string communityId, CancellationToken ct);
+    Task<IReadOnlyList<AdminAuditEventResponse>> GetAuditEventsAsync(string communityId, CancellationToken ct, string? resourceType = null, string? resourceId = null);
     Task<IReadOnlyList<AdminConsentPolicyResponse>> GetConsentPoliciesAsync(CancellationToken ct);
     Task<AdminConsentPolicyResponse> CreateConsentPolicyAsync(AdminConsentPolicyCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<AdminConsentPolicyResponse> RetireConsentPolicyAsync(string policyId, CancellationToken ct);
@@ -21,6 +30,201 @@ public interface IAdminService
 
 public sealed class AdminService(ICoreStore store) : IAdminService
 {
+    public Task<AdminPage<AdminMemberResponse>> PageMembersAsync(string communityId, string? status, string? search, string? cursor, int? limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        status = string.IsNullOrEmpty(status) ? null : status;
+        var term = search?.Trim().ToLowerInvariant() ?? "";
+        if (status is not null && !ProfileStatuses.Contains(status)) throw new DomainException("PROFILE_STATUS_INVALID");
+        if (term.Length > 200) throw new DomainException("SEARCH_INVALID");
+        var scope = PageScope("members", communityId, status, term);
+        var after = ParseCursor(cursor, scope);
+        var size = PageSize(limit);
+        var query = store.Profiles.Where(x =>
+            store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId) &&
+            (status == null || x.Status == status));
+        if (term.Length != 0) query = query.Where(x => x.DisplayName.ToLower().Contains(term) ||
+            x.MemberId.ToLower().Contains(term) || (x.Headline != null && x.Headline.ToLower().Contains(term)));
+        if (after is not null) query = query.Where(x => x.CreatedAt < after.Time ||
+            (x.CreatedAt == after.Time && string.Compare(x.MemberId, after.Id) < 0));
+        var rows = query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.MemberId).Take(size + 1).ToArray();
+        return Task.FromResult(BuildPage(rows, size, scope, x => x.CreatedAt, x => x.MemberId, Map));
+    }
+
+    public Task<AdminPage<AdminReportResponse>> PageReportsAsync(string communityId, string? queue, string? cursor, int? limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (queue is not (null or "all" or "active" or "history" or "unassigned" or "escalated")) throw new DomainException("ADMIN_QUEUE_INVALID");
+        var scope = PageScope("reports", communityId, queue);
+        var after = ParseCursor(cursor, scope);
+        var size = PageSize(limit);
+        var query = store.ModerationCases.Where(x => x.CommunityId == communityId);
+        if (queue is "active" or "unassigned" or "escalated") query = query.Where(x => x.Status == "OPEN" || x.Status == "TRIAGED");
+        if (queue == "unassigned") query = query.Where(x => x.AssignedAdminPrincipalId == null);
+        if (queue == "escalated") query = query.Where(x => x.EscalatedAt != null);
+        if (queue == "history") query = query.Where(x => x.Status == "ACTIONED" || x.Status == "CLOSED");
+        if (after is not null) query = query.Where(x => x.CreatedAt < after.Time ||
+            (x.CreatedAt == after.Time && string.Compare(x.ModerationCaseId, after.Id) < 0));
+        var rows = query.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.ModerationCaseId).Take(size + 1).ToArray();
+        var ids = rows.Select(x => x.SubjectMemberId).OfType<string>().Distinct().ToArray();
+        var names = store.Profiles.Where(x => ids.Contains(x.MemberId)).ToDictionary(x => x.MemberId, x => x.DisplayName);
+        return Task.FromResult(BuildPage(rows, size, scope, x => x.CreatedAt, x => x.ModerationCaseId,
+            x => Map(x, x.SubjectMemberId is null ? null : names.GetValueOrDefault(x.SubjectMemberId))));
+    }
+
+    public Task<AdminPage<AdminPrivacyRequestResponse>> PagePrivacyAsync(string communityId, string? queue, string? cursor, int? limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (queue is not (null or "active" or "history")) throw new DomainException("ADMIN_QUEUE_INVALID");
+        var scope = PageScope("privacy", communityId, queue);
+        var after = ParseCursor(cursor, scope);
+        var size = PageSize(limit);
+        var query = store.PrivacyRequests.Where(x => x.CommunityId == communityId);
+        if (queue == "active") query = query.Where(x => x.Status != "COMPLETED" && x.Status != "REJECTED");
+        if (queue == "history") query = query.Where(x => x.Status == "COMPLETED" || x.Status == "REJECTED");
+        // Active work is ordered by earliest deadline, then by stable ID.
+        if (queue == "active")
+        {
+            var last = DateTimeOffset.MaxValue;
+            if (after is not null) query = query.Where(x => (x.DueAt ?? last) > after.Time ||
+                ((x.DueAt ?? last) == after.Time && string.Compare(x.PrivacyRequestId, after.Id) > 0));
+            var rows = query.OrderBy(x => x.DueAt ?? last).ThenBy(x => x.PrivacyRequestId).Take(size + 1).ToArray();
+            return Task.FromResult(BuildPage(rows, size, scope, x => x.DueAt ?? last, x => x.PrivacyRequestId, WithPrivacyEvidence(rows)));
+        }
+        if (after is not null) query = query.Where(x => (x.CompletedAt ?? x.CreatedAt) < after.Time ||
+            ((x.CompletedAt ?? x.CreatedAt) == after.Time && string.Compare(x.PrivacyRequestId, after.Id) < 0));
+        var history = query.OrderByDescending(x => x.CompletedAt ?? x.CreatedAt).ThenByDescending(x => x.PrivacyRequestId).Take(size + 1).ToArray();
+        return Task.FromResult(BuildPage(history, size, scope, x => x.CompletedAt ?? x.CreatedAt, x => x.PrivacyRequestId, WithPrivacyEvidence(history)));
+    }
+
+    public Task<AdminPage<AdminAuditEventResponse>> PageAuditAsync(string communityId, string? actor, string? action, string? resource,
+        DateOnly? from, DateOnly? to, string? cursor, int? limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        actor = actor?.Trim().ToLowerInvariant();
+        action = action?.Trim();
+        resource = resource?.Trim().ToLowerInvariant();
+        if (actor?.Length > 64 || action?.Length > 128 || resource?.Length > 64 || from > to)
+            throw new DomainException("AUDIT_FILTER_INVALID");
+        var scope = PageScope("audit", communityId, actor, action, resource,
+            from?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+            to?.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+        var after = ParseCursor(cursor, scope);
+        var size = PageSize(limit);
+        var query = store.AuditEvents.Where(x => x.CommunityId == communityId);
+        if (!string.IsNullOrEmpty(actor)) query = query.Where(x => x.ActorId != null && x.ActorId.ToLower().Contains(actor));
+        if (!string.IsNullOrEmpty(action)) query = query.Where(x => x.Action == action);
+        if (!string.IsNullOrEmpty(resource)) query = query.Where(x =>
+            (x.ResourceId != null && x.ResourceId.ToLower().Contains(resource)) ||
+            (x.ResourceType != null && x.ResourceType.ToLower().Contains(resource)));
+        if (from is { } first)
+        {
+            var begin = new DateTimeOffset(first.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc));
+            query = query.Where(x => x.OccurredAt >= begin);
+        }
+        if (to is { } last && last != DateOnly.MaxValue)
+        {
+            var end = new DateTimeOffset(last.AddDays(1).ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc));
+            query = query.Where(x => x.OccurredAt < end);
+        }
+        if (after is not null)
+        {
+            if (!long.TryParse(after.Id, System.Globalization.CultureInfo.InvariantCulture, out var id) || id < 1)
+                throw new DomainException("CURSOR_INVALID");
+            query = query.Where(x => x.OccurredAt < after.Time || (x.OccurredAt == after.Time && x.AuditEventId < id));
+        }
+        var rows = query.OrderByDescending(x => x.OccurredAt).ThenByDescending(x => x.AuditEventId).Take(size + 1).ToArray();
+        return Task.FromResult(BuildPage(rows, size, scope, x => x.OccurredAt,
+            x => x.AuditEventId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            x => new AdminAuditEventResponse(x.AuditEventId, x.Action, x.ActorId, x.ResourceType, x.ResourceId, x.OccurredAt, x.CorrelationId)));
+    }
+
+    internal sealed record PageCursor(string Scope, DateTimeOffset Time, string Id);
+    internal static int PageSize(int? limit) => Math.Clamp(limit ?? 30, 1, 100);
+    internal static string PageScope(params string?[] parts) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(parts)));
+
+    internal static PageCursor? ParseCursor(string? value, string scope)
+    {
+        if (value is null) return null;
+        if (value.Length > 512) throw new DomainException("CURSOR_INVALID");
+        try
+        {
+            var cursor = JsonSerializer.Deserialize<PageCursor>(Convert.FromBase64String(value));
+            if (cursor?.Scope == scope && cursor.Id is { Length: > 0 and <= 64 }) return cursor;
+        }
+        catch (Exception ex) when (ex is FormatException or JsonException) { }
+        throw new DomainException("CURSOR_INVALID");
+    }
+
+    internal static AdminPage<TResult> BuildPage<T, TResult>(T[] rows, int size, string scope,
+        Func<T, DateTimeOffset> time, Func<T, string> id, Func<T, TResult> map)
+    {
+        var items = rows.Take(size).Select(map).ToArray();
+        var cursor = rows.Length > size
+            ? Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new PageCursor(scope, time(rows[size - 1]), id(rows[size - 1]))))
+            : null;
+        return new(items, cursor);
+    }
+
+    public Task<AdminMemberResponse> GetMemberAsync(string communityId, string memberId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId &&
+            store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId))
+            ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+        return Task.FromResult(Map(profile));
+    }
+
+    public Task<AdminReportResponse> GetReportAsync(string communityId, string reportId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var report = store.ModerationCases.SingleOrDefault(x => x.CommunityId == communityId && x.ModerationCaseId == reportId)
+            ?? throw new DomainException("REPORT_NOT_FOUND", 404);
+        var name = report.SubjectMemberId is null ? null : store.Profiles
+            .Where(x => x.MemberId == report.SubjectMemberId)
+            .Select(x => x.DisplayName).SingleOrDefault();
+        var ownerName = report.AssignedAdminPrincipalId is null ? null : store.AdminPrincipals
+            .Where(x => x.AdminPrincipalId == report.AssignedAdminPrincipalId).Select(x => x.DisplayName).SingleOrDefault();
+        return Task.FromResult(Map(report, name) with { AssignedAdminName = ownerName });
+    }
+
+    public async Task<AdminReportResponse> UpdateReportWorkflowAsync(string communityId, string reportId, string actorId,
+        AdminReportWorkflowRequest request, string? ifMatch, CancellationToken ct)
+    {
+        var row = store.ModerationCases.SingleOrDefault(x => x.CommunityId == communityId && x.ModerationCaseId == reportId)
+            ?? throw new DomainException("REPORT_NOT_FOUND", 404);
+        RequireVersion(ifMatch, row.RowVersion);
+        if (row.Status is not ("OPEN" or "TRIAGED")) throw new DomainException("REPORT_STATE_CONFLICT", 409);
+        var now = DateTimeOffset.UtcNow;
+        switch (request.Action)
+        {
+            case "CLAIM" when row.AssignedAdminPrincipalId is null || row.AssignedAdminPrincipalId == actorId:
+            case "TAKE_ESCALATED" when row.EscalatedAt is not null:
+                row.AssignedAdminPrincipalId = actorId;
+                break;
+            case "RELEASE" when row.AssignedAdminPrincipalId == actorId:
+                row.AssignedAdminPrincipalId = null;
+                break;
+            case "ESCALATE" when row.EscalatedAt is null:
+                row.EscalatedAt = now;
+                break;
+            default:
+                throw new DomainException("REPORT_WORKFLOW_CONFLICT", 409);
+        }
+        row.UpdatedAt = now;
+        await store.SaveAsync(ct);
+        return await GetReportAsync(communityId, reportId, ct);
+    }
+
+    public Task<AdminPrivacyRequestResponse> GetPrivacyRequestAsync(string communityId, string requestId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var request = store.PrivacyRequests.SingleOrDefault(x => x.CommunityId == communityId && x.PrivacyRequestId == requestId)
+            ?? throw new DomainException("PRIVACY_REQUEST_NOT_FOUND", 404);
+        return Task.FromResult(WithPrivacyEvidence([request])(request));
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
     // Allowed values mirror the DB check constraints.
     private static readonly string[] ProfileStatuses = ["DRAFT", "PENDING_REVIEW", "ACTIVE", "HIDDEN"];
@@ -40,6 +244,9 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     {
         var row = store.Profiles.SingleOrDefault(x => x.MemberId == memberId && store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId)) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
         RequireVersion(ifMatch, row.Version);
+        if (row.Status != request.ProfileStatus && (row.Status, request.ProfileStatus) is not
+            (("PENDING_REVIEW" or "HIDDEN", "ACTIVE") or ("ACTIVE" or "PENDING_REVIEW" or "DRAFT", "HIDDEN")))
+            throw new DomainException("PROFILE_STATE_CONFLICT", 409);
         return SetMemberStatusAsync(communityId, memberId, request, ct);
     }
 
@@ -47,6 +254,9 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     {
         var row = store.ModerationCases.SingleOrDefault(x => x.ModerationCaseId == reportId && x.CommunityId == communityId) ?? throw new DomainException("REPORT_NOT_FOUND", 404);
         RequireVersion(ifMatch, row.RowVersion);
+        if (row.Status != request.Status && (row.Status, request.Status) is not
+            (("OPEN", "TRIAGED") or ("OPEN" or "TRIAGED", "ACTIONED" or "CLOSED")))
+            throw new DomainException("REPORT_STATE_CONFLICT", 409);
         return SetReportStatusAsync(communityId, reportId, request, ct);
     }
 
@@ -54,6 +264,12 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     {
         var row = store.PrivacyRequests.SingleOrDefault(x => x.PrivacyRequestId == privacyRequestId && x.CommunityId == communityId) ?? throw new DomainException("PRIVACY_REQUEST_NOT_FOUND", 404);
         RequireVersion(ifMatch, row.RowVersion);
+        if (row.Status != request.Status && (row.Status, request.Status) is not
+            (("OPEN", "VERIFIED") or ("VERIFIED", "PROCESSING") or ("PROCESSING", "COMPLETED") or
+             ("OPEN" or "VERIFIED" or "PROCESSING", "REJECTED")))
+            throw new DomainException("PRIVACY_REQUEST_STATE_CONFLICT", 409);
+        if (row.Status != "COMPLETED" && request.Status == "COMPLETED" && !WithPrivacyEvidence([row])(row).CanComplete)
+            throw new DomainException("PRIVACY_COMPLETION_EVIDENCE_REQUIRED", 409);
         return SetPrivacyRequestStatusAsync(communityId, privacyRequestId, request, ct);
     }
 
@@ -138,14 +354,17 @@ public sealed class AdminService(ICoreStore store) : IAdminService
         return Task.FromResult(result);
     }
 
-    public Task<IReadOnlyList<AdminAuditEventResponse>> GetAuditEventsAsync(string communityId, CancellationToken ct)
+    public Task<IReadOnlyList<AdminAuditEventResponse>> GetAuditEventsAsync(string communityId, CancellationToken ct, string? resourceType = null, string? resourceId = null)
     {
         ct.ThrowIfCancellationRequested();
         IReadOnlyList<AdminAuditEventResponse> result = store.AuditEvents
-            .Where(value => value.CommunityId == communityId)
+            .Where(value => value.CommunityId == communityId
+                && (resourceType == null || value.ResourceType == resourceType)
+                && (resourceId == null || value.ResourceId == resourceId))
             .OrderByDescending(value => value.OccurredAt)
+            .ThenByDescending(value => value.AuditEventId)
             .Take(200)
-            .Select(value => new AdminAuditEventResponse(value.AuditEventId, value.Action, value.ActorId, value.ResourceType, value.ResourceId, value.OccurredAt))
+            .Select(value => new AdminAuditEventResponse(value.AuditEventId, value.Action, value.ActorId, value.ResourceType, value.ResourceId, value.OccurredAt, value.CorrelationId))
             .ToArray();
         return Task.FromResult(result);
     }
@@ -236,6 +455,25 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     private void AddChange(string communityId, string memberId, string type, string id, object payload) => store.Add(new SyncChange { CommunityId = communityId, MemberScopeId = memberId, ResourceType = type, ResourceId = id, ChangeType = "UPSERT", PayloadJson = JsonSerializer.Serialize(payload, JsonOptions) });
 
     private static AdminMemberResponse Map(MemberProfile x) => new(x.MemberId, x.DisplayName, x.Headline, x.Sector, x.Status, x.Visibility, x.CompletenessScore, x.CreatedAt, x.UpdatedAt, $"\"{x.Version}\"");
-    private static AdminReportResponse Map(ModerationCase x, string? subjectName) => new(x.ModerationCaseId, x.SourceType, x.SubjectMemberId, subjectName, x.ResourceType, x.ResourceId, x.Priority, x.Status, x.CreatedAt, x.ClosedAt, $"\"{x.RowVersion}\"");
+    private static AdminReportResponse Map(ModerationCase x, string? subjectName) => new(x.ModerationCaseId, x.SourceType, x.SubjectMemberId, subjectName, x.ResourceType, x.ResourceId, x.Priority, x.Status, x.CreatedAt, x.ClosedAt, $"\"{x.RowVersion}\"", x.AssignedAdminPrincipalId, x.EscalatedAt);
     private static AdminPrivacyRequestResponse Map(PrivacyRequest x) => new(x.PrivacyRequestId, x.MemberId, x.RequestType, x.Status, x.CreatedAt, x.DueAt, x.VerifiedAt, x.CompletedAt, $"\"{x.RowVersion}\"");
+
+    private Func<PrivacyRequest, AdminPrivacyRequestResponse> WithPrivacyEvidence(IEnumerable<PrivacyRequest> rows)
+    {
+        var ids = rows.Select(x => x.PrivacyRequestId).ToArray();
+        if (ids.Length == 0) return Map;
+        var tasks = store.PrivacyTasks.Where(x => ids.Contains(x.PrivacyRequestId)).ToArray().ToLookup(x => x.PrivacyRequestId);
+        return row =>
+        {
+            var evidence = tasks[row.PrivacyRequestId].ToArray();
+            var complete = evidence.Length > 0 && evidence.All(x => x.Status is ("COMPLETED" or "EXEMPTED") &&
+                x.CompletedAt != null && !string.IsNullOrWhiteSpace(x.EvidenceCode));
+            return Map(row) with
+            {
+                CanComplete = complete && row.Status == "PROCESSING" && row.RequestType != "EXPORT",
+                ExportGeneratedAt = row.RequestType == "EXPORT" && row.Status == "COMPLETED" && complete &&
+                    evidence.All(x => x.EvidenceCode == "CORE_SELF_SERVICE_EXPORT") ? row.CompletedAt : null
+            };
+        };
+    }
 }

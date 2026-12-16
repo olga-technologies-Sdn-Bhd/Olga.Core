@@ -19,7 +19,8 @@ public sealed class ProductNotificationOutboxEventPublisher(
     }
 
     private static bool Handles(string eventType) => eventType is
-        "ConnectionRequestCreated.v1" or "ConnectionAccepted.v1" or "RelationshipIntroductionRequested.v1";
+        "ConnectionRequestCreated.v1" or "ConnectionAccepted.v1" or "RelationshipIntroductionRequested.v1" or
+        "HostedEventInvited.v1" or "EventCancelled.v1" or "EventDetailsChanged.v1";
 
     private async Task ProjectAsync(ClaimedOutboxEvent value, CancellationToken ct)
     {
@@ -29,12 +30,16 @@ public sealed class ProductNotificationOutboxEventPublisher(
         {
             "ConnectionRequestCreated.v1" => "CONNECTION_REQUEST",
             "ConnectionAccepted.v1" => "CONNECTION_ACCEPTED",
+            "HostedEventInvited.v1" => "HOSTED_EVENT_INVITATION",
+            "EventCancelled.v1" => "EVENT_CANCELLED",
+            "EventDetailsChanged.v1" => "EVENT_DETAILS_CHANGED",
             _ => "INTRODUCTION_REQUEST"
         };
         var memberId=value.EventType switch
         {
             "ConnectionRequestCreated.v1" => Text(root,"recipient_member_id"),
             "RelationshipIntroductionRequested.v1" => Text(root,"recipient_member_id"),
+            "HostedEventInvited.v1" or "EventCancelled.v1" or "EventDetailsChanged.v1" => Text(root,"member_id"),
             _ => null
         };
         await using var connection=await dataSource.OpenConnectionAsync(ct);
@@ -50,12 +55,23 @@ public sealed class ProductNotificationOutboxEventPublisher(
         }
         if (string.IsNullOrWhiteSpace(memberId)) return;
         await using var command=new NpgsqlCommand("""
-            SELECT * FROM notification.try_enqueue(
-              @notification_id,@member_id,@purpose,'PUSH',@resource_type,@resource_id,@template_code,@dedupe_key,'GENERAL',NULL)
+            SELECT CASE WHEN NOT EXISTS (
+                SELECT 1 FROM notification.notification WHERE notification_id=@notification_id
+            ) AND (NOT @attendee_change OR EXISTS (
+                SELECT 1 FROM iam.member
+                WHERE member_id=@member_id AND status='ACTIVE' AND deleted_at IS NULL
+            )) THEN (
+                SELECT count(*) FROM notification.try_enqueue(
+                  @notification_id,@member_id,@purpose,@channel,@resource_type,@resource_id,@template_code,@dedupe_key,'GENERAL',NULL)
+            ) END
             """,connection);
         Add(command,"notification_id",StableId("not",value.OutboxEventId)); Add(command,"member_id",memberId);
         Add(command,"purpose",purpose); Add(command,"resource_type",value.AggregateType); Add(command,"resource_id",value.AggregateId);
-        Add(command,"template_code",purpose); Add(command,"dedupe_key",$"{purpose.ToLowerInvariant()}:{value.AggregateId}");
+        var attendeeChange = value.EventType is "EventCancelled.v1" or "EventDetailsChanged.v1";
+        command.Parameters.Add("attendee_change",NpgsqlDbType.Boolean).Value=attendeeChange;
+        Add(command,"channel",attendeeChange || value.EventType=="HostedEventInvited.v1" ? "IN_APP" : "PUSH");
+        Add(command,"template_code",purpose);
+        Add(command,"dedupe_key",$"{purpose.ToLowerInvariant()}:{(attendeeChange ? value.OutboxEventId : value.AggregateId)}");
         await command.ExecuteNonQueryAsync(ct);
     }
 

@@ -225,6 +225,14 @@ public sealed class EventRecord
     public string EventId { get; set; } = "";
     public string CommunityId { get; set; } = "olga";
     public string? VenueId { get; set; }
+    public string? HostMemberId { get; set; }
+    public string Origin { get; set; } = "ADMIN";
+    public short? Capacity { get; set; }
+    public short? MinAttendees { get; set; }
+    public string? Theme { get; set; }
+    public string? VenuePackageId { get; set; }
+    public string? CustomVenueText { get; set; }
+    public string? CancellationReason { get; set; }
     public string Name { get; set; } = "";
     public string? Description { get; set; }
     public DateTimeOffset StartsAt { get; set; }
@@ -263,6 +271,37 @@ public sealed class Venue
     public long RowVersion { get; set; } = 1;
 }
 
+public sealed class VenueImage
+{
+    public long VenueImagePk { get; set; }
+    public string ImageId { get; set; } = "";
+    public string VenueId { get; set; } = "";
+    public string Status { get; set; } = "PENDING";
+    public string ContentType { get; set; } = "";
+    public string ContentSha256 { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? ProcessedAt { get; set; }
+    public long RowVersion { get; set; } = 1;
+}
+
+public sealed class VenuePackage
+{
+    public long Id { get; set; }
+    public string VenuePackageId { get; set; } = "";
+    public string VenueId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string? Description { get; set; }
+    public int PriceMinor { get; set; }
+    public string Currency { get; set; } = "MYR";
+    public short MinGuests { get; set; }
+    public short MaxGuests { get; set; }
+    public string Status { get; set; } = "ACTIVE";
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public long RowVersion { get; set; } = 1;
+}
+
 public sealed class MemberIdentity
 {
     public long Id { get; set; }
@@ -281,6 +320,7 @@ public sealed class EventRegistration
     public long Id { get; set; }
     public string EventId { get; set; } = "";
     public string MemberId { get; set; } = "";
+    public string? InvitedByMemberId { get; set; }
     public string Status { get; set; } = "REGISTERED";
     public DateTimeOffset RegisteredAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? CheckedInAt { get; set; }
@@ -518,6 +558,7 @@ public sealed class IdempotencyRecord
     public string RequestHash { get; set; } = "";
     public short? StatusCode { get; set; }
     public string? ResponseRef { get; set; }
+    public string? ResponseBody { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset ExpiresAt { get; set; }
 }
@@ -601,6 +642,8 @@ public sealed class ModerationCase
     public string Priority { get; set; } = "NORMAL";
     public string Status { get; set; } = "OPEN";
     public string? AssignedTo { get; set; }
+    public string? AssignedAdminPrincipalId { get; set; }
+    public DateTimeOffset? EscalatedAt { get; set; }
     public DateTimeOffset? ClosedAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;

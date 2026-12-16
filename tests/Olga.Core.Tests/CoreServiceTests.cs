@@ -1292,6 +1292,7 @@ public sealed class CoreServiceTests
         await db.SaveChangesAsync();
         var received = await service.CreateConnectionRequestAsync("C", Commit("A"), "exp-c2", default);
 
+        var openExport = await service.CreatePrivacyRequestAsync("A", new("EXPORT"), default);
         var export = await service.ExportMyDataAsync("A", default);
 
         Assert.Equal(("A", "A"), (export.MemberId, export.Profile!.DisplayName));
@@ -1306,6 +1307,7 @@ public sealed class CoreServiceTests
         var incoming = export.CommitsReceived.Single(x => x.RequestId == received.RequestId);
         Assert.Equal(((string?)null, (string?)null), (incoming.MemberId, incoming.DisplayName));
         var record = Assert.Single(export.PrivacyRequests);
+        Assert.Equal(openExport.PrivacyRequestId, record.PrivacyRequestId);
         Assert.Equal(("EXPORT", "COMPLETED"), (record.RequestType, record.Status));
         Assert.NotNull(db.MemberPrivacyRequests.Single().CompletedAt);
         Assert.Equal(6, db.PrivacyRequestTasks.Count(x => x.PrivacyRequestId == record.PrivacyRequestId && x.Status == "COMPLETED" && x.EvidenceCode != null && x.CompletedAt != null));
