@@ -38,10 +38,14 @@ var adminScope = builder.Configuration["AdminAuthentication:RequiredScope"] ?? "
 var adminRoles = (builder.Configuration["AdminAuthentication:AllowedRoles"] ?? "Olga.PlatformAdmin,Olga.CommunityAdmin")
     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 var provisioningEnabled = builder.Configuration.GetValue<bool>("AdminProvisioning:Enabled");
+var inviteAndGrantEnabled = provisioningEnabled
+    && (builder.Environment.IsDevelopment() || builder.Environment.IsProduction())
+    && builder.Configuration.GetValue<bool>("AdminProvisioning:InviteAndGrantEnabled");
 var provisioningOptions = provisioningEnabled ? new AdminDirectoryOptions(
     ProvisioningId(builder.Configuration, "ManagedIdentityClientId"),
     ProvisioningId(builder.Configuration, "TenantId"), ProvisioningId(builder.Configuration, "ServicePrincipalId"),
-    ProvisioningId(builder.Configuration, "CommunityAdminRoleId")) : null;
+    ProvisioningId(builder.Configuration, "CommunityAdminRoleId"),
+    inviteAndGrantEnabled ? ProvisioningInviteRedirect(builder.Configuration) : null) : null;
 var adminOrigins = builder.Configuration
     .GetSection("Cors:AdminOrigins")
     .GetChildren()
@@ -708,7 +712,11 @@ adminV1.MapGet("/context", async (HttpContext c, IAdminContextService s, IAuthor
 {
     var context = await s.ResolveAsync(c.User, ct);
     if ((await authorization.AuthorizeAsync(c.User, "AdminProvisioner")).Succeeded)
+    {
         context = context with { Permissions = context.Permissions.Append(AdminProvisioningService.Permission).ToArray() };
+        if (inviteAndGrantEnabled && context.IsPlatformAdmin)
+            context = context with { Permissions = context.Permissions.Append(AdminProvisioningService.InviteAndGrantPermission).ToArray() };
+    }
     return Results.Ok(context);
 })
     .WithName("AdminGetContext").WithTags("Admin context").Produces<AdminContextResponse>(200);
@@ -745,6 +753,13 @@ if (provisioningOptions is not null)
         await s.GrantAsync(c.User, body, c.TraceIdentifier, ct);
         return Results.NoContent();
     });
+    if (inviteAndGrantEnabled)
+    {
+        provision.MapPost("/invite-and-grant", async (HttpContext c, AdminInviteAndGrantRequest body,
+            AdminProvisioningService s, CancellationToken ct) =>
+            Results.Ok(await s.InviteAndGrantAsync(c.User, body, Idempotency(c), c.TraceIdentifier, ct)))
+            .RequireAuthorization("PlatformAdmin").WithName("AdminInviteAndGrantCommunityAccess");
+    }
 }
 adminV1.MapGet("/communities", async (HttpContext c, IAdminContextService s, CancellationToken ct) =>
     Results.Ok((await s.ResolveAsync(c.User, ct)).Communities))
@@ -1250,6 +1265,12 @@ static Guid ProvisioningId(IConfiguration configuration, string key) =>
     Guid.TryParse(configuration[$"AdminProvisioning:{key}"], out var value) && value != Guid.Empty
         ? value
         : throw new InvalidOperationException($"AdminProvisioning:{key} must contain a valid ID.");
+
+static Uri ProvisioningInviteRedirect(IConfiguration configuration) =>
+    Uri.TryCreate(configuration["AdminProvisioning:InviteRedirectUrl"], UriKind.Absolute, out var uri)
+        && uri.Scheme == Uri.UriSchemeHttps && string.IsNullOrEmpty(uri.UserInfo)
+        ? uri
+        : throw new InvalidOperationException("AdminProvisioning:InviteRedirectUrl must contain an HTTPS portal URL.");
 
 static SciAdminActor AdminActor(AdminContextResponse context) =>
     new(context.ActorId, context.Roles.ToHashSet(StringComparer.Ordinal));

@@ -89,12 +89,12 @@ public sealed class AdminService(ICoreStore store) : IAdminService
             if (after is not null) query = query.Where(x => (x.DueAt ?? last) > after.Time ||
                 ((x.DueAt ?? last) == after.Time && string.Compare(x.PrivacyRequestId, after.Id) > 0));
             var rows = query.OrderBy(x => x.DueAt ?? last).ThenBy(x => x.PrivacyRequestId).Take(size + 1).ToArray();
-            return Task.FromResult(BuildPage(rows, size, scope, x => x.DueAt ?? last, x => x.PrivacyRequestId, WithPrivacyEvidence(rows)));
+            return Task.FromResult(BuildPage(rows, size, scope, x => x.DueAt ?? last, x => x.PrivacyRequestId, PrivacyReadMapper(communityId, rows)));
         }
         if (after is not null) query = query.Where(x => (x.CompletedAt ?? x.CreatedAt) < after.Time ||
             ((x.CompletedAt ?? x.CreatedAt) == after.Time && string.Compare(x.PrivacyRequestId, after.Id) < 0));
         var history = query.OrderByDescending(x => x.CompletedAt ?? x.CreatedAt).ThenByDescending(x => x.PrivacyRequestId).Take(size + 1).ToArray();
-        return Task.FromResult(BuildPage(history, size, scope, x => x.CompletedAt ?? x.CreatedAt, x => x.PrivacyRequestId, WithPrivacyEvidence(history)));
+        return Task.FromResult(BuildPage(history, size, scope, x => x.CompletedAt ?? x.CreatedAt, x => x.PrivacyRequestId, PrivacyReadMapper(communityId, history)));
     }
 
     public Task<AdminPage<AdminAuditEventResponse>> PageAuditAsync(string communityId, string? actor, string? action, string? resource,
@@ -222,7 +222,7 @@ public sealed class AdminService(ICoreStore store) : IAdminService
         ct.ThrowIfCancellationRequested();
         var request = store.PrivacyRequests.SingleOrDefault(x => x.CommunityId == communityId && x.PrivacyRequestId == requestId)
             ?? throw new DomainException("PRIVACY_REQUEST_NOT_FOUND", 404);
-        return Task.FromResult(WithPrivacyEvidence([request])(request));
+        return Task.FromResult(PrivacyReadMapper(communityId, [request])(request));
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
@@ -457,6 +457,22 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     private static AdminMemberResponse Map(MemberProfile x) => new(x.MemberId, x.DisplayName, x.Headline, x.Sector, x.Status, x.Visibility, x.CompletenessScore, x.CreatedAt, x.UpdatedAt, $"\"{x.Version}\"");
     private static AdminReportResponse Map(ModerationCase x, string? subjectName) => new(x.ModerationCaseId, x.SourceType, x.SubjectMemberId, subjectName, x.ResourceType, x.ResourceId, x.Priority, x.Status, x.CreatedAt, x.ClosedAt, $"\"{x.RowVersion}\"", x.AssignedAdminPrincipalId, x.EscalatedAt);
     private static AdminPrivacyRequestResponse Map(PrivacyRequest x) => new(x.PrivacyRequestId, x.MemberId, x.RequestType, x.Status, x.CreatedAt, x.DueAt, x.VerifiedAt, x.CompletedAt, $"\"{x.RowVersion}\"");
+
+    private Func<PrivacyRequest, AdminPrivacyRequestResponse> PrivacyReadMapper(string communityId, PrivacyRequest[] rows)
+    {
+        var mapEvidence = WithPrivacyEvidence(rows);
+        if (rows.Length == 0) return mapEvidence;
+        var memberIds = rows.Select(x => x.MemberId).Distinct().ToArray();
+        var names = store.Profiles.Where(x => memberIds.Contains(x.MemberId) &&
+                store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId))
+            .Select(x => new { x.MemberId, x.DisplayName })
+            .ToDictionary(x => x.MemberId, x => x.DisplayName);
+        return row =>
+        {
+            var name = names.GetValueOrDefault(row.MemberId)?.Trim();
+            return mapEvidence(row) with { MemberDisplayName = string.IsNullOrEmpty(name) ? null : name };
+        };
+    }
 
     private Func<PrivacyRequest, AdminPrivacyRequestResponse> WithPrivacyEvidence(IEnumerable<PrivacyRequest> rows)
     {

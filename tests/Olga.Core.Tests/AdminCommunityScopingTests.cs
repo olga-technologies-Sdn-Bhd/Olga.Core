@@ -144,6 +144,33 @@ public sealed class AdminCommunityScopingTests
     }
 
     [Fact]
+    public async Task Privacy_page_and_detail_only_resolve_names_in_the_request_community()
+    {
+        await using var db = Database();
+        db.MemberAccounts.AddRange(
+            new MemberAccount { MemberId = "A", CommunityId = "olga" },
+            new MemberAccount { MemberId = "B", CommunityId = "other" });
+        db.MemberProfiles.AddRange(
+            new MemberProfile { MemberId = "A", DisplayName = "Asha Rao" },
+            new MemberProfile { MemberId = "B", DisplayName = "Foreign member" });
+        db.MemberPrivacyRequests.AddRange(
+            new PrivacyRequest { PrivacyRequestId = "own", MemberId = "A", CommunityId = "olga" },
+            new PrivacyRequest { PrivacyRequestId = "foreign-member", MemberId = "B", CommunityId = "olga" });
+        await db.SaveChangesAsync();
+        var service = new AdminService(db);
+
+        var page = await service.PagePrivacyAsync("olga", "active", null, null, default);
+        var own = Assert.Single(page.Items, x => x.PrivacyRequestId == "own");
+        var foreign = Assert.Single(page.Items, x => x.PrivacyRequestId == "foreign-member");
+        Assert.Equal("Asha Rao", own.MemberDisplayName);
+        Assert.Equal("A", own.MemberId);
+        Assert.Null(foreign.MemberDisplayName);
+        Assert.Equal("B", foreign.MemberId);
+        Assert.Equal(own, await service.GetPrivacyRequestAsync("olga", own.PrivacyRequestId, default));
+        Assert.Equal(foreign, await service.GetPrivacyRequestAsync("olga", foreign.PrivacyRequestId, default));
+    }
+
+    [Fact]
     public async Task Moderation_handoffs_require_escalation_and_cannot_cross_companies()
     {
         await using var db = Database();
