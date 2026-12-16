@@ -51,7 +51,10 @@ public sealed record MemberIndustryQuestionnaireResponse(IndustryQuestionnaireRe
 public sealed record ConsentRequest(string PurposeCode, string PolicyVersion, string Decision, string CaptureChannel = "MOBILE", object? Evidence = null);
 public sealed record ConsentResponse(long MemberConsentId, string PolicyId, string PurposeCode, string PolicyVersion, string Decision, DateTimeOffset CapturedAt, DateTimeOffset? WithdrawnAt);
 // check_in_required gates matching eligibility only; it does not gate registration or Live Mode.
-public sealed record EventResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? Venue, int AttendeeCount, int LiveCount, bool? IsRegistered = null, string? RegistrationStatus = null);
+public sealed record EventResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? Venue, int AttendeeCount, int LiveCount, bool? IsRegistered = null, string? RegistrationStatus = null, string? Description = null, string? VenueId = null);
+// A venue as members see it: where it is, how many members are live there now, and its events still to come.
+public sealed record VenueResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, int UpcomingEventCount, EventResponse? NextEvent);
+public sealed record VenueDetailResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, IReadOnlyList<EventResponse> Events);
 // Blinded attendee card: no name, email or phone until members connect.
 public sealed record EventAttendeeResponse(string MemberId, string? Headline, string? RoleCategory);
 public sealed record EventAttendeesResponse(IReadOnlyList<EventAttendeeResponse> Attendees, int Total);
