@@ -110,6 +110,7 @@ public interface ICoreService
     Task<IReadOnlyList<EventResponse>> GetEventsAsync(string? memberId, CancellationToken ct);
     Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct);
     Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct);
+    Task<IReadOnlyList<MemberUpdateResponse>> GetUpdatesAsync(string memberId, CancellationToken ct);
     Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct);
     Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct);
     Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct);
@@ -996,6 +997,50 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var now = DateTimeOffset.UtcNow;
         var here = VenueEvents(await GetEventsAsync(memberId, ct), venue.VenueId, now);
         return new VenueDetailResponse(venue.VenueId, venue.Name, venue.City, venue.Region, venue.CountryCode, MembersHereNow(here, now), here);
+    }
+
+    // The Updates feed: Commits waiting for an answer, then connections from the last 30 days (newest
+    // first), then events in the member's community that haven't ended (soonest first). Blocked and
+    // deleted members are left out. Computed on each request; nothing is stored.
+    public async Task<IReadOnlyList<MemberUpdateResponse>> GetUpdatesAsync(string memberId, CancellationToken ct)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var commits = (await GetIncomingCommitsAsync(memberId, null, ct))
+            .Select(x => new MemberUpdateResponse("commit_" + x.RequestId, "COMMIT_RECEIVED", x.CreatedAt, "Someone wants to meet you",
+                Join(x.Sender.Headline, x.Event?.Name), EventId: x.ContextId, RequestId: x.RequestId));
+
+        var since = now.AddDays(-30);
+        var connections = store.Connections
+            .Where(x => x.Status == "ACTIVE" && (x.MemberLowId == memberId || x.MemberHighId == memberId) && x.ConnectedAt >= since)
+            .OrderByDescending(x => x.ConnectedAt).Take(20).ToArray();
+        var others = connections.Select(x => OtherMember(x, memberId)).ToArray();
+        var blocked = BlockedAmong(memberId, others);
+        var profiles = ActiveProfiles(others);
+        var connectionIds = connections.Select(x => x.ConnectionId).ToArray();
+        var conversations = store.Conversations.Where(x => connectionIds.Contains(x.ConnectionId)).ToDictionary(x => x.ConnectionId, x => x.ConversationId);
+        var connected = connections
+            .Where(x => !blocked.Contains(OtherMember(x, memberId)) && profiles.ContainsKey(OtherMember(x, memberId)))
+            .Select(x =>
+            {
+                var other = profiles[OtherMember(x, memberId)];
+                return new MemberUpdateResponse("connected_" + x.ConnectionId, "CONNECTED", x.ConnectedAt, other.DisplayName, other.Headline ?? "In your network",
+                    MemberId: other.MemberId, ConversationId: conversations.GetValueOrDefault(x.ConnectionId));
+            });
+
+        var events = (await GetEventsAsync(memberId, ct))
+            .Where(e => e.EndsAt > now)
+            .OrderBy(e => e.StartsAt)
+            .Select(e => new MemberUpdateResponse("event_" + e.EventId, e.StartsAt <= now ? "EVENT_NOW" : "EVENT_UPCOMING", e.StartsAt, e.Name,
+                Join(e.Venue, e.IsRegistered == true ? "Registered" : "Open for registration", e.AttendeeCount > 0 ? $"{e.AttendeeCount:N0} going" : null),
+                EventId: e.EventId));
+
+        return commits.Concat(connected).Concat(events).ToArray();
+    }
+
+    private static string? Join(params string?[] parts)
+    {
+        var text = string.Join(" · ", parts.Where(x => !string.IsNullOrWhiteSpace(x)));
+        return text.Length == 0 ? null : text;
     }
 
     // A venue's events that haven't ended, soonest first (happening now leads).

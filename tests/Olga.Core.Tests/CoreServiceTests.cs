@@ -1507,6 +1507,50 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Updates_list_commits_then_recent_connections_then_events()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B", "C");
+        db.MemberProfiles.Add(new MemberProfile { MemberId = "C", DisplayName = "Cara Lim", Headline = "Founder, fintech", Status = "ACTIVE" });
+        db.EventRecords.AddRange(
+            new EventRecord { EventId = "F", Name = "Later", StartsAt = DateTimeOffset.UtcNow.AddDays(2), EndsAt = DateTimeOffset.UtcNow.AddDays(2).AddHours(2) },
+            new EventRecord { EventId = "G", Name = "Past", StartsAt = DateTimeOffset.UtcNow.AddDays(-3), EndsAt = DateTimeOffset.UtcNow.AddDays(-3).AddHours(2) });
+        db.SocialConnectionRequests.Add(new ConnectionRequest { RequestId = "R", SenderMemberId = "B", RecipientMemberId = "A", ContextId = "E", ExpiresAt = DateTimeOffset.UtcNow.AddDays(1) });
+        db.SocialConnections.AddRange(
+            new Connection { ConnectionId = "K1", MemberLowId = "A", MemberHighId = "C", AcceptedRequestId = "x", ConnectedAt = DateTimeOffset.UtcNow.AddHours(-2) },
+            new Connection { ConnectionId = "K2", MemberLowId = "A", MemberHighId = "B", AcceptedRequestId = "y", ConnectedAt = DateTimeOffset.UtcNow.AddDays(-40) });
+        db.ChatConversations.Add(new Conversation { ConversationId = "CV1", ConnectionId = "K1" });
+        await db.SaveChangesAsync();
+
+        var updates = await service.GetUpdatesAsync("A", default);
+
+        Assert.Equal(["COMMIT_RECEIVED", "CONNECTED", "EVENT_NOW", "EVENT_UPCOMING"], updates.Select(x => x.Kind));
+        Assert.Equal("R", updates[0].RequestId);
+        Assert.Null(updates[0].MemberId);
+        Assert.Equal(("C", "Cara Lim", "Founder, fintech", "CV1"), (updates[1].MemberId, updates[1].Title, updates[1].Detail, updates[1].ConversationId));
+        Assert.Equal(["E", "F"], updates.Skip(2).Select(x => x.EventId));
+    }
+
+    [Fact]
+    public async Task Updates_leave_out_blocked_members()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B");
+        db.SocialConnectionRequests.Add(new ConnectionRequest { RequestId = "R", SenderMemberId = "B", RecipientMemberId = "A", ContextId = "E", ExpiresAt = DateTimeOffset.UtcNow.AddDays(1) });
+        db.SocialConnections.Add(new Connection { ConnectionId = "K", MemberLowId = "A", MemberHighId = "B", AcceptedRequestId = "x" });
+        db.MemberBlocks.Add(new MemberBlock { BlockerMemberId = "A", BlockedMemberId = "B" });
+        await db.SaveChangesAsync();
+
+        var updates = await service.GetUpdatesAsync("A", default);
+
+        Assert.DoesNotContain(updates, x => x.Kind is "COMMIT_RECEIVED" or "CONNECTED");
+    }
+
+    [Fact]
     public async Task Venue_detail_lists_current_and_upcoming_events_only()
     {
         await using var db = Db();
