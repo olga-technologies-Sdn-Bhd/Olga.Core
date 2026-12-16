@@ -542,6 +542,8 @@ memberV1.MapGet("/consent-policies/{purposeCode}", async (HttpContext c, string 
 v1.MapGet("/events", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetEventsAsync(OptionalMember(c), ct)))
     .WithMetadata(new OptionalMemberContextMetadata())
     .WithName("ListEvents").WithTags("Events").Produces<IReadOnlyList<EventResponse>>(200);
+memberV1.MapGet("/me/updates", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetUpdatesAsync(Member(c), ct)))
+    .WithName("ListMemberUpdates").WithTags("Updates").Produces<IReadOnlyList<MemberUpdateResponse>>(200);
 memberV1.MapGet("/venues", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetVenuesAsync(Member(c), ct)))
     .WithName("ListVenues").WithTags("Venues").Produces<IReadOnlyList<VenueResponse>>(200);
 memberV1.MapGet("/venues/{venueId}", async (HttpContext c, string venueId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetVenueAsync(Member(c), venueId, ct)))
