@@ -227,15 +227,18 @@ public sealed class NpgsqlSciAdminRepository(NpgsqlDataSource dataSource) : ISci
         string approvalId, string actorId, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand("""
+            UPDATE social.sci_member_state SET projection_status='RECALCULATING',
+                   current_projection_version=current_projection_version+1, projection_started_at=CURRENT_TIMESTAMP,
+                   projection_completed_at=NULL, projection_error_code=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE primary_venture_pk IS NOT NULL AND primary_intent_set_pk IS NOT NULL;
             INSERT INTO nlp.sci_scoring_job (
               job_id,owner_member_id,venture_pk,trigger_type,dedupe_key,is_full_rescore,approved_by_cto,approved_at)
             SELECT 'job_'||substr(md5(@approval_id||':'||state.owner_member_id),1,32),
                    state.owner_member_id,state.primary_venture_pk,'ADMIN_FULL_RESCORE',
                    'admin-full-rescore:'||@approval_id||':'||state.owner_member_id,true,@actor,CURRENT_TIMESTAMP
-            FROM social.sci_member_state state WHERE state.primary_venture_pk IS NOT NULL
+            FROM social.sci_member_state state
+            WHERE state.primary_venture_pk IS NOT NULL AND state.primary_intent_set_pk IS NOT NULL
             ON CONFLICT (dedupe_key) DO NOTHING;
-            UPDATE social.sci_member_state SET projection_status='RECALCULATING',projection_started_at=CURRENT_TIMESTAMP,
-                   projection_error_code=NULL,updated_at=CURRENT_TIMESTAMP WHERE primary_venture_pk IS NOT NULL;
             """, connection, transaction);
         Add(command,"approval_id",approvalId); Add(command,"actor",actorId); await command.ExecuteNonQueryAsync(ct);
     }
