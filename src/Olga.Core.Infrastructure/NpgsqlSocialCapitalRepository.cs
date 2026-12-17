@@ -378,7 +378,17 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         string? goalId = null; int sciCount = 0, goalValue = 0, goalSequence = 0; string? goalOwnerType = null;
         DateTimeOffset? goalTargetAt = null;
         SciSummaryResponse summary;
-        await using (var command = new NpgsqlCommand("SELECT * FROM social.vw_sci_summary_v2 WHERE owner_member_id=@owner_member_id", connection))
+        await using (var command = new NpgsqlCommand("""
+            SELECT summary.owner_member_id, summary.sci_count, summary.potential_count, summary.waitlist_count,
+                   summary.repository_count, summary.total_contact_count, summary.core_count, summary.month_change,
+                   summary.intent_update_count, summary.goal_id, summary.goal_value, summary.goal_sequence,
+                   summary.goal_source, summary.goal_owner_type, summary.goal_target_at, summary.primary_context_changed_at,
+                   state.projection_status, state.current_projection_version, summary.scorer_version,
+                   summary.scoring_config_id, summary.as_of, summary.row_version, state.row_version
+            FROM social.vw_sci_summary_v2 summary
+            JOIN social.sci_member_state state ON state.owner_member_id=summary.owner_member_id
+            WHERE summary.owner_member_id=@owner_member_id
+            """, connection))
         {
             Add(command, "owner_member_id", ownerMemberId);
             await using var reader = await command.ExecuteReaderAsync(ct);
@@ -391,7 +401,7 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
             goalTargetAt = reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14);
             summary = new(sciCount, reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6),
                 reader.GetInt32(7), reader.GetInt32(8), reader.GetString(16), reader.GetInt64(17), NullableString(reader, 18),
-                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}\"");
+                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}\"");
         }
         if (goalId is null) return summary;
         var milestones = new List<SciGoalMilestoneResponse>();

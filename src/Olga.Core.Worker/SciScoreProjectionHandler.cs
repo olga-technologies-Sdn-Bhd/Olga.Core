@@ -86,11 +86,23 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
             await using(var seen=new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM ops.sync_change WHERE resource_type='SCI_EVENT' AND resource_id=@event_id)",connection,transaction))
             {Add(seen,"event_id",eventId);if((bool)(await seen.ExecuteScalarAsync(ct)??false)){await transaction.CommitAsync(ct);return;}}
             await using(var ready=new NpgsqlCommand("""
-                UPDATE social.sci_member_state SET projection_status='READY',projection_completed_at=CURRENT_TIMESTAMP,
-                  projection_error_code=NULL,updated_at=CURRENT_TIMESTAMP
-                WHERE owner_member_id=@owner_member_id AND primary_venture_pk=@venture_pk
-                """,connection,transaction))
-            {Add(ready,"owner_member_id",completed.OwnerMemberId);ready.Parameters.AddWithValue("venture_pk",completed.VenturePk);await ready.ExecuteNonQueryAsync(ct);}
+                UPDATE social.sci_member_state state
+                SET projection_status='READY', projection_completed_at=CURRENT_TIMESTAMP,
+                    projection_error_code=NULL, updated_at=CURRENT_TIMESTAMP
+                FROM nlp.sci_scoring_job job
+                WHERE job.job_id=@job_id AND job.status='SUCCEEDED'
+                  AND job.trigger_type IN ('OWNER_INTENT_READY','ADMIN_FULL_RESCORE','PROJECTION_VERSION_REPAIR')
+                  AND state.owner_member_id=@owner_member_id AND state.primary_venture_pk=@venture_pk
+                  AND state.owner_member_id=job.owner_member_id AND state.primary_venture_pk=job.venture_pk
+                  AND state.current_projection_version=job.projection_version
+                  AND state.projection_status='RECALCULATING'
+                """, connection, transaction))
+            {
+                Add(ready, "job_id", completed.JobId);
+                Add(ready, "owner_member_id", completed.OwnerMemberId);
+                ready.Parameters.AddWithValue("venture_pk", completed.VenturePk);
+                if (await ready.ExecuteNonQueryAsync(ct) == 0) return;
+            }
             await ProjectSummaryAsync(connection,transaction,completed.OwnerMemberId,completed.ScorerVersion,completed.ScoringConfigId,ct);
             await ProjectReachOutAsync(connection,transaction,completed.OwnerMemberId,ct);
             await EnsureGoalAndMilestonesAsync(connection,transaction,completed.OwnerMemberId,ct);
@@ -122,6 +134,23 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
                 if ((bool)(await seen.ExecuteScalarAsync(ct) ?? false)) { await transaction.CommitAsync(ct); return; }
             }
 
+            // Hold the projection row lock through summary and contact writes. A new intent
+            // can advance the version only after this event commits or is discarded.
+            await using (var current = new NpgsqlCommand("""
+                SELECT 1
+                FROM social.sci_member_state state
+                JOIN nlp.sci_scoring_job job ON job.owner_member_id=state.owner_member_id
+                  AND job.venture_pk=state.primary_venture_pk AND job.projection_version=state.current_projection_version
+                WHERE job.job_id=@job_id AND state.owner_member_id=@owner_member_id AND state.primary_venture_pk=@venture_pk
+                FOR UPDATE OF state
+                """, connection, transaction))
+            {
+                Add(current, "job_id", change.CauseEventId);
+                Add(current, "owner_member_id", change.OwnerMemberId);
+                current.Parameters.AddWithValue("venture_pk", change.VenturePk);
+                if (await current.ExecuteScalarAsync(ct) is null) return;
+            }
+
             await ProjectContactAsync(connection, transaction, eventId, change, ct);
             await ProjectSummaryAsync(connection, transaction, change.OwnerMemberId,change.ScorerVersion,change.ScoringConfigId, ct);
             await ProjectReachOutAsync(connection, transaction, change.OwnerMemberId, ct);
@@ -146,11 +175,8 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
     {
         await using var command = new NpgsqlCommand("""
             WITH state AS (
-                UPDATE social.sci_member_state
-                SET projection_status='READY', current_projection_version=GREATEST(current_projection_version,1),
-                    projection_completed_at=CURRENT_TIMESTAMP, projection_error_code=NULL, updated_at=CURRENT_TIMESTAMP
+                SELECT current_projection_version FROM social.sci_member_state
                 WHERE owner_member_id=@owner_member_id AND primary_venture_pk=@venture_pk
-                RETURNING current_projection_version
             ), source AS (
                 SELECT l.contact_link_pk, l.lifecycle_state, l.history_frozen_at,
                        COALESCE(r.rolling_points,0) AS rolling_points, COALESCE(r.tie_strength,0) AS tie_strength,
