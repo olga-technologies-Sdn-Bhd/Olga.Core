@@ -54,30 +54,116 @@ public sealed class ProductNotificationOutboxEventPublisher(
             Add(find,"resource_id",value.AggregateId); memberId=(string?)await find.ExecuteScalarAsync(ct);
         }
         if (string.IsNullOrWhiteSpace(memberId)) return;
+        var attendeeChange = value.EventType is "EventCancelled.v1" or "EventDetailsChanged.v1";
+        var dedupeKey = $"{purpose.ToLowerInvariant()}:{(attendeeChange ? value.OutboxEventId : value.AggregateId)}";
+        var eventChange = ProductPush.EventChangePurposes.Contains(purpose);
+        await NotificationQueue.EnqueueAsync(connection,StableId("not",value.OutboxEventId),memberId,purpose,eventChange ? "IN_APP" : "PUSH",
+            value.AggregateType,value.AggregateId,dedupeKey,attendeeChange,requirePolicy:false,ct);
+        // Event changes also go out as a push, once the database has a PUSH policy for them.
+        if (eventChange)
+            await NotificationQueue.EnqueueAsync(connection,StableId("not",value.OutboxEventId+":push"),memberId,purpose,"PUSH",
+                value.AggregateType,value.AggregateId,dedupeKey+":push",requireActiveMember:true,requirePolicy:true,ct);
+    }
+
+    private static string? Text(JsonElement root,string name) => root.TryGetProperty(name,out var value)&&value.ValueKind==JsonValueKind.String?value.GetString():null;
+    private static string StableId(string prefix,string value) => NotificationQueue.StableId(prefix,value);
+    private static void Add(NpgsqlCommand command,string name,string value) => command.Parameters.Add(name,NpgsqlDbType.Varchar).Value=value;
+}
+
+// Queues one notification through notification.try_enqueue, once per notification ID.
+internal static class NotificationQueue
+{
+    public static string StableId(string prefix,string value) => $"{prefix}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..32]}";
+
+    // requirePolicy: skip quietly when the purpose has no ACTIVE policy on that channel
+    // (try_enqueue would raise), so new push types switch on when the database adds them.
+    public static async Task EnqueueAsync(NpgsqlConnection connection,string notificationId,string memberId,string purpose,string channel,
+        string resourceType,string resourceId,string dedupeKey,bool requireActiveMember,bool requirePolicy,CancellationToken ct)
+    {
         await using var command=new NpgsqlCommand("""
             SELECT CASE WHEN NOT EXISTS (
                 SELECT 1 FROM notification.notification WHERE notification_id=@notification_id
             ) AND (NOT @attendee_change OR EXISTS (
                 SELECT 1 FROM iam.member
                 WHERE member_id=@member_id AND status='ACTIVE' AND deleted_at IS NULL
+            )) AND (NOT @require_policy OR EXISTS (
+                SELECT 1 FROM notification.notification_policy
+                WHERE purpose_code=@purpose AND channel=@channel AND status='ACTIVE'
             )) THEN (
                 SELECT count(*) FROM notification.try_enqueue(
                   @notification_id,@member_id,@purpose,@channel,@resource_type,@resource_id,@template_code,@dedupe_key,'GENERAL',NULL)
             ) END
             """,connection);
-        Add(command,"notification_id",StableId("not",value.OutboxEventId)); Add(command,"member_id",memberId);
-        Add(command,"purpose",purpose); Add(command,"resource_type",value.AggregateType); Add(command,"resource_id",value.AggregateId);
-        var attendeeChange = value.EventType is "EventCancelled.v1" or "EventDetailsChanged.v1";
-        command.Parameters.Add("attendee_change",NpgsqlDbType.Boolean).Value=attendeeChange;
-        Add(command,"channel",attendeeChange || value.EventType=="HostedEventInvited.v1" ? "IN_APP" : "PUSH");
-        Add(command,"template_code",purpose);
-        Add(command,"dedupe_key",$"{purpose.ToLowerInvariant()}:{(attendeeChange ? value.OutboxEventId : value.AggregateId)}");
+        Add(command,"notification_id",notificationId); Add(command,"member_id",memberId);
+        Add(command,"purpose",purpose); Add(command,"resource_type",resourceType); Add(command,"resource_id",resourceId);
+        command.Parameters.Add("attendee_change",NpgsqlDbType.Boolean).Value=requireActiveMember;
+        command.Parameters.Add("require_policy",NpgsqlDbType.Boolean).Value=requirePolicy;
+        Add(command,"channel",channel); Add(command,"template_code",purpose); Add(command,"dedupe_key",dedupeKey);
         await command.ExecuteNonQueryAsync(ct);
     }
 
-    private static string? Text(JsonElement root,string name) => root.TryGetProperty(name,out var value)&&value.ValueKind==JsonValueKind.String?value.GetString():null;
-    private static string StableId(string prefix,string value) => $"{prefix}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..32]}";
     private static void Add(NpgsqlCommand command,string name,string value) => command.Parameters.Add(name,NpgsqlDbType.Varchar).Value=value;
+}
+
+// Every minute: "starts in 30 min" and "happening now" pushes for members registered for an event.
+// Each member gets each one once per event; nothing is queued until the database has the PUSH policies.
+public sealed class EventReminderWorker(NpgsqlDataSource dataSource,TimeProvider timeProvider,ILogger<EventReminderWorker> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await QueueDueAsync(stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception exception) { logger.LogError(exception,"Event reminder pass failed; the next pass retries."); }
+            await Task.Delay(TimeSpan.FromMinutes(1),timeProvider,stoppingToken);
+        }
+    }
+
+    private async Task QueueDueAsync(CancellationToken ct)
+    {
+        await using var connection=await dataSource.OpenConnectionAsync(ct);
+        var due=new List<(string EventId,string MemberId,string Purpose)>();
+        await using (var command=new NpgsqlCommand("""
+            SELECT e.event_id, r.member_id,
+                   CASE WHEN e.starts_at > CURRENT_TIMESTAMP THEN @reminder ELSE @started END AS purpose
+            FROM event.event e
+            JOIN event.event_registration r ON r.event_id=e.event_id AND r.status IN ('REGISTERED','CHECKED_IN')
+            JOIN iam.member m ON m.member_id=r.member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL
+            WHERE e.status IN ('PUBLISHED','ACTIVE')
+              AND ((e.starts_at > CURRENT_TIMESTAMP + @cutoff AND e.starts_at <= CURRENT_TIMESTAMP + @lead)
+                OR (e.starts_at <= CURRENT_TIMESTAMP AND e.starts_at > CURRENT_TIMESTAMP - @started_window AND e.ends_at > CURRENT_TIMESTAMP))
+              AND EXISTS (SELECT 1 FROM notification.notification_policy p
+                          WHERE p.purpose_code = CASE WHEN e.starts_at > CURRENT_TIMESTAMP THEN @reminder ELSE @started END
+                            AND p.channel='PUSH' AND p.status='ACTIVE')
+              AND NOT EXISTS (SELECT 1 FROM notification.notification n
+                              WHERE n.member_id=r.member_id AND n.resource_id=e.event_id
+                                AND n.purpose_code = CASE WHEN e.starts_at > CURRENT_TIMESTAMP THEN @reminder ELSE @started END)
+            LIMIT 500
+            """,connection))
+        {
+            command.Parameters.Add("reminder",NpgsqlDbType.Varchar).Value=ProductPush.EventReminder;
+            command.Parameters.Add("started",NpgsqlDbType.Varchar).Value=ProductPush.EventStarted;
+            command.Parameters.Add("cutoff",NpgsqlDbType.Interval).Value=ProductPush.ReminderCutoff;
+            command.Parameters.Add("lead",NpgsqlDbType.Interval).Value=ProductPush.ReminderLead;
+            command.Parameters.Add("started_window",NpgsqlDbType.Interval).Value=ProductPush.StartedWindow;
+            await using var reader=await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) due.Add((reader.GetString(0),reader.GetString(1),reader.GetString(2)));
+        }
+        foreach (var (eventId,memberId,purpose) in due)
+        {
+            var key=$"{purpose.ToLowerInvariant()}:{eventId}:{memberId}";
+            try
+            {
+                await NotificationQueue.EnqueueAsync(connection,NotificationQueue.StableId("not",key),memberId,purpose,"PUSH","EVENT",eventId,key,
+                    requireActiveMember:true,requirePolicy:true,ct);
+            }
+            catch (PostgresException exception)
+            {
+                logger.LogWarning("Event reminder for one member was not queued ({SqlState}).",exception.SqlState);
+            }
+        }
+    }
 }
 
 public sealed class ProductNotificationDeliveryWorker(
@@ -169,13 +255,14 @@ public sealed class ProductNotificationDeliveryWorker(
     private async Task DeliverAsync(NotificationWork work,CancellationToken ct)
     {
         var delivered=false;
+        PushContent? content=null;
         foreach(var target in work.Targets)
         {
             PushResult result;
             try
             {
                 var token=identityProtector.Unprotect(target.DeviceId,target.Provider,target.TokenCiphertext);
-                result=await sender.SendAsync(target.Provider,token,Content(work),ct);
+                result=await sender.SendAsync(target.Provider,token,content??=await ContentAsync(work,ct),ct);
             }
             catch(CryptographicException){result=PushResult.TokenInvalid;}
             delivered|=result==PushResult.Delivered;
@@ -209,18 +296,66 @@ public sealed class ProductNotificationDeliveryWorker(
         command.Parameters.AddWithValue("attempt_id",attemptId);await command.ExecuteNonQueryAsync(ct);
     }
 
-    private static PushContent Content(NotificationWork work)
+    private async Task<PushContent> ContentAsync(NotificationWork work,CancellationToken ct)
     {
-        var body=work.Purpose switch
+        ProductPushFacts facts;
+        try { facts=await FactsAsync(work,ct); }
+        catch (Exception exception) when (exception is NpgsqlException or InvalidCastException)
         {
-            "CONNECTION_REQUEST"=>"New connection request",
-            "CONNECTION_ACCEPTED"=>"Your connection request was accepted",
-            "INTRODUCTION_REQUEST"=>"New introduction to confirm",
-            "SCI_GOAL_MILESTONE"=>"You reached a Social Capital Index milestone",
-            "SCI_HIGH_MATCH"=>"A relevant contact is ready",
-            _=>"You have an OLGA update"
+            // The push still goes out, with the general wording.
+            logger.LogWarning("Push details lookup failed for {Purpose}; sending the general wording.",work.Purpose);
+            facts=new();
+        }
+        return ProductPush.Content(work.Purpose,work.ResourceType,work.ResourceId,facts,timeProvider.GetUtcNow());
+    }
+
+    // Names and the event behind one notification; empty when the resource is gone.
+    private async Task<ProductPushFacts> FactsAsync(NotificationWork work,CancellationToken ct)
+    {
+        var sql=work.Purpose switch
+        {
+            "CONNECTION_REQUEST" => """
+                SELECT r.sender_member_id, p.display_name, e.event_id, e.name, NULL::text, NULL::timestamptz, r.connection_request_id, NULL::text
+                FROM social.connection_request r
+                LEFT JOIN core.member_profile p ON p.member_id=r.sender_member_id
+                LEFT JOIN event.event e ON e.event_id=r.context_id
+                WHERE r.connection_request_id=@id
+                """,
+            "CONNECTION_ACCEPTED" => """
+                SELECT r.recipient_member_id, p.display_name, e.event_id, e.name, NULL::text, NULL::timestamptz, r.connection_request_id, cv.conversation_id
+                FROM social.connection c
+                JOIN social.connection_request r ON r.connection_request_id=c.accepted_request_id
+                LEFT JOIN core.member_profile p ON p.member_id=r.recipient_member_id
+                LEFT JOIN event.event e ON e.event_id=r.context_id
+                LEFT JOIN chat.conversation cv ON cv.connection_id=c.connection_id
+                WHERE c.connection_id=@id
+                LIMIT 1
+                """,
+            "HOSTED_EVENT_INVITATION" or "EVENT_CANCELLED" or "EVENT_DETAILS_CHANGED" or ProductPush.EventReminder or ProductPush.EventStarted => """
+                SELECT e.host_member_id, p.display_name, e.event_id, e.name, COALESCE(v.name, e.custom_venue_text), e.starts_at, NULL::text, NULL::text
+                FROM event.event e
+                LEFT JOIN event.venue v ON v.venue_id=e.venue_id
+                LEFT JOIN core.member_profile p ON p.member_id=e.host_member_id
+                WHERE e.event_id=@id
+                """,
+            _ => null
         };
-        return new("OLGA",body,new Dictionary<string,string>{{"type",work.Purpose.ToLowerInvariant()},{"resource_type",work.ResourceType},{"resource_id",work.ResourceId}});
+        if (sql is null) return new();
+        await using var command=dataSource.CreateCommand(sql);
+        Add(command,"id",work.ResourceId);
+        await using var reader=await command.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return new();
+        string? Get(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
+        var eventFacts=work.Purpose is not ("CONNECTION_REQUEST" or "CONNECTION_ACCEPTED");
+        return new(
+            MemberId: eventFacts && work.Purpose!="HOSTED_EVENT_INVITATION" ? null : Get(0),
+            MemberName: eventFacts && work.Purpose!="HOSTED_EVENT_INVITATION" ? null : Get(1),
+            EventId: Get(2),
+            EventName: Get(3),
+            VenueName: Get(4),
+            StartsAt: reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
+            RequestId: Get(6),
+            ConversationId: Get(7));
     }
 
     private static void Add(NpgsqlCommand command,string name,string value)=>command.Parameters.Add(name,NpgsqlDbType.Varchar).Value=value;
