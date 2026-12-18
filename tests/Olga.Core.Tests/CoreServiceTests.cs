@@ -1589,6 +1589,33 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Member_venue_responses_expose_public_details_only()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A");
+        db.Venues.Add(new Venue
+        {
+            VenueId = "V", Name = "Example", CountryCode = "MY", VenueType = "Restaurant",
+            Cuisines = ["Italian"], Locality = "Bukit Damansara", Address = "Example Mall",
+            Latitude = 3.14, Longitude = 101.69, Description = "Dining",
+            VenueGroup = "Private group", ContactPhone = "+60 12 345 6789"
+        });
+        await db.SaveChangesAsync();
+
+        var list = Assert.Single(await service.GetVenuesAsync("A", default));
+        var detail = await service.GetVenueAsync("A", "V", default);
+        Assert.Equal("Restaurant", list.Details?.VenueType);
+        Assert.Equal("Example Mall", detail.Details?.Address);
+        var json = System.Text.Json.JsonSerializer.Serialize(new { list, detail });
+        Assert.DoesNotContain("Private group", json);
+        Assert.DoesNotContain("+60 12 345 6789", json);
+        Assert.DoesNotContain("ContactPhone", json);
+        Assert.DoesNotContain("VenueGroup", json);
+    }
+
+    [Fact]
     public async Task Venue_detail_is_not_found_for_unknown_or_other_community_venue()
     {
         await using var db = Db();

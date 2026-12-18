@@ -946,11 +946,17 @@ communityAdminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async
     }, ct);
     return Results.NoContent();
 }).WithName("AdminEndLiveSession").WithTags("Admin events").Produces(204);
-communityAdminV1.MapGet("/venues", async (string communityId, IAdminEventService s, CancellationToken ct) =>
-    Results.Ok(await s.GetVenuesAsync(communityId, ct)))
+communityAdminV1.MapGet("/venues", async (HttpContext c, string communityId, IAdminEventService s, IAdminContextService contexts, CancellationToken ct) =>
+{
+    var admin = await contexts.RequireCommunityAsync(c.User, communityId, ct);
+    if (!admin.Permissions.Contains("VENUE_READ")) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
+    return Results.Ok(await s.GetVenuesAsync(communityId, ct));
+})
     .WithName("AdminListVenues").WithTags("Admin venues").Produces<IReadOnlyList<AdminVenueResponse>>(200);
 communityAdminV1.MapPost("/venues", async (HttpContext c, string communityId, AdminVenueCreateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
+    var admin = await contextService.RequireCommunityAsync(c.User, communityId, ct);
+    if (!admin.Permissions.Contains("VENUE_MANAGE")) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
     var value = await s.CreateVenueAsync(communityId, body, Idempotency(c), ct);
     await AuditAdminAsync(c, communityId, "VENUE_CREATED", "VENUE", value.VenueId, contextService, audit, ct);
     c.Response.Headers.ETag = value.ETag;

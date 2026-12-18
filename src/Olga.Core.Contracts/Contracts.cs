@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Olga.Core.Contracts;
 
 public sealed record ApiError(
@@ -53,12 +55,12 @@ public sealed record ConsentResponse(long MemberConsentId, string PolicyId, stri
 // check_in_required gates matching eligibility only; it does not gate registration or Live Mode.
 public sealed record EventResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string Status, bool LiveModeEnabled, bool CheckInRequired, string? Venue, int AttendeeCount, int LiveCount, bool? IsRegistered = null, string? RegistrationStatus = null, string? RegistrationETag = null, string? HostMemberId = null, short? Capacity = null, string? Theme = null, string? VenuePackage = null, int? RemainingSeats = null, string? Description = null, string? VenueId = null);
 // A venue as members see it: where it is, how many members are live there now, and its events still to come.
-public sealed record VenueResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, int UpcomingEventCount, EventResponse? NextEvent);
+public sealed record VenueResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, int UpcomingEventCount, EventResponse? NextEvent, VenueDetails? Details = null);
 // One item of the member's Updates feed (GET /v1/me/updates). Kind is COMMIT_RECEIVED (someone
 // wants to meet; the sender stays unnamed until accepted), CONNECTED (a new connection), EVENT_NOW
 // or EVENT_UPCOMING. Built on each request from existing data.
 public sealed record MemberUpdateResponse(string UpdateId, string Kind, DateTimeOffset OccurredAt, string Title, string? Detail, string? MemberId = null, string? EventId = null, string? RequestId = null, string? ConversationId = null);
-public sealed record VenueDetailResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, IReadOnlyList<EventResponse> Events);
+public sealed record VenueDetailResponse(string VenueId, string Name, string? City, string? Region, string CountryCode, int MembersHereNow, IReadOnlyList<EventResponse> Events, VenueDetails? Details = null);
 // Blinded attendee card: no name, email or phone until members connect.
 public sealed record EventAttendeeResponse(string MemberId, string? Headline, string? RoleCategory);
 public sealed record EventAttendeesResponse(IReadOnlyList<EventAttendeeResponse> Attendees, int Total);
@@ -177,13 +179,16 @@ public sealed record AdminEventCancelRequest(string? Reason);
 public sealed record AdminEventReopenRequest(DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Reason);
 public sealed record AdminLiveSessionEndReceipt(bool Ended);
 public sealed record AdminEventMatchingPolicyUpdateRequest(bool CheckInRequired);
-public sealed record AdminVenueCreateRequest(string Name, string CountryCode, string TimezoneId, string? City = null, string? Region = null);
-public sealed record AdminVenueUpdateRequest(string Name, string CountryCode, string TimezoneId, string? City, string? Region, string Status);
-public sealed record AdminVenueResponse(string VenueId, string Name, string CountryCode, string? Region, string? City, string TimezoneId, string Status, DateTimeOffset CreatedAt, string ETag = "");
+public sealed record VenueDetails(string? VenueType, string[] Cuisines, string? Description, string? Locality, string? Address, double? Latitude, double? Longitude);
+public sealed record AdminVenueDetails(string? VenueType, string[]? Cuisines, string? Description, string? VenueGroup, string? Locality, string? Address, double? Latitude, double? Longitude, string? ContactPhone);
+public sealed record AdminVenueCreateRequest(string Name, string CountryCode, string TimezoneId, string? City = null, string? Region = null, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AdminVenueDetails? Details = null);
+// Details is a complete profile replacement when supplied; omission preserves existing venue metadata.
+public sealed record AdminVenueUpdateRequest(string Name, string CountryCode, string TimezoneId, string? City, string? Region, string Status, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AdminVenueDetails? Details = null);
+public sealed record AdminVenueResponse(string VenueId, string Name, string CountryCode, string? Region, string? City, string TimezoneId, string Status, DateTimeOffset CreatedAt, string ETag = "", AdminVenueDetails? Details = null);
 public sealed record AdminVenuePackageCreateRequest(string VenueId, string Name, string? Description, int PriceMinor, string Currency, short MinGuests, short MaxGuests);
 public sealed record AdminVenuePackageUpdateRequest(string Name, string? Description, int PriceMinor, string Currency, short MinGuests, short MaxGuests, string Status);
 public sealed record VenuePackageResponse(string VenuePackageId, string VenueId, string Name, string? Description, int PriceMinor, string Currency, short MinGuests, short MaxGuests, string Status, string ETag);
-public sealed record HostedVenueOption(string VenueId, string Name, string? City, string TimezoneId, IReadOnlyList<VenuePackageResponse> Packages);
+public sealed record HostedVenueOption(string VenueId, string Name, string? City, string TimezoneId, IReadOnlyList<VenuePackageResponse> Packages, VenueDetails? Details = null);
 
 public sealed record HostedEventCreateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, short? Capacity = null, short? MinAttendees = null, string? Theme = null, string? VenuePackageId = null, string? CustomVenueText = null);
 public sealed record HostedEventUpdateRequest(string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, string? Description = null, string? VenueId = null, short? Capacity = null, short? MinAttendees = null, string? Theme = null, string? VenuePackageId = null, string? CustomVenueText = null);

@@ -997,7 +997,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             {
                 var here = VenueEvents(events, v.VenueId, now);
                 var next = here.FirstOrDefault(e => e.StartsAt > now);
-                return new VenueResponse(v.VenueId, v.Name, v.City, v.Region, v.CountryCode, MembersHereNow(here, now), here.Count(e => e.StartsAt > now), next);
+                return new VenueResponse(v.VenueId, v.Name, v.City, v.Region, v.CountryCode, MembersHereNow(here, now), here.Count(e => e.StartsAt > now), next, AdminEventService.MapPublicVenueDetails(v));
             })
             .ToArray();
     }
@@ -1009,7 +1009,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             ?? throw new DomainException("VENUE_NOT_FOUND", 404);
         var now = DateTimeOffset.UtcNow;
         var here = VenueEvents(await GetEventsAsync(memberId, ct), venue.VenueId, now);
-        return new VenueDetailResponse(venue.VenueId, venue.Name, venue.City, venue.Region, venue.CountryCode, MembersHereNow(here, now), here);
+        return new VenueDetailResponse(venue.VenueId, venue.Name, venue.City, venue.Region, venue.CountryCode, MembersHereNow(here, now), here, AdminEventService.MapPublicVenueDetails(venue));
     }
 
     // The Updates feed: Commits waiting for an answer, then connections from the last 30 days (newest
