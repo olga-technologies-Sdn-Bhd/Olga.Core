@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Azure.NotificationHubs;
 using Microsoft.Azure.NotificationHubs.Messaging;
+using Microsoft.Extensions.Logging;
 using Olga.Core.Application;
 
 namespace Olga.Core.Worker;
@@ -100,7 +101,7 @@ public sealed class ChatPushDispatcher(IChatPushStore store, IPushSender sender,
 
 // Direct sends to one device token through Azure Notification Hubs (FCM v1 and APNs).
 // The hub rejects a malformed token at once; tokens the provider later reports expired are not seen here.
-public sealed class NotificationHubPushSender(INotificationHubClient hub) : IPushSender
+public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogger<NotificationHubPushSender> logger) : IPushSender
 {
     public async Task<PushResult> SendAsync(string provider, string token, PushContent content, CancellationToken ct)
     {
@@ -131,14 +132,30 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub) : IPus
             _ => null
         };
         if (notification is null) return PushResult.Failed;
+        // Every outcome is logged with the hub's own words (never the token): without them a wrong hub
+        // setting looks exactly like a push that was sent.
         try
         {
-            await hub.SendDirectNotificationAsync(notification, token, ct);
+            var outcome = await hub.SendDirectNotificationAsync(notification, token, ct);
+            logger.LogInformation("{Provider} push {Type} handed to the hub: {State}, tracking {TrackingId}",
+                provider, Type(content), outcome?.State, outcome?.TrackingId);
             return PushResult.Delivered;
         }
-        catch (BadRequestException) { return PushResult.TokenInvalid; }
-        catch (MessagingException) { return PushResult.Failed; }
+        catch (BadRequestException exception)
+        {
+            // 400 is also what a wrong hub credential (e.g. a legacy key where FCM v1 is needed) or a payload
+            // the hub refuses looks like, so the device is not given up on: the next send tries again.
+            logger.LogWarning("{Provider} push {Type} refused by the hub (400): {Reason}", provider, Type(content), exception.Message);
+            return PushResult.Failed;
+        }
+        catch (MessagingException exception)
+        {
+            logger.LogWarning("{Provider} push {Type} failed at the hub: {Reason}", provider, Type(content), exception.Message);
+            return PushResult.Failed;
+        }
     }
+
+    private static string Type(PushContent content) => content.Data.TryGetValue("type", out var type) ? type : "unknown";
 
     // The Android channel (created by the app: messages, commits, events, golive, general) and the
     // group a notification belongs to.

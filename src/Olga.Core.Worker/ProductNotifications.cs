@@ -348,6 +348,7 @@ public sealed class ProductNotificationDeliveryWorker(
         }
         if(targets.Count==0)
         {
+            logger.LogInformation("Push {NotificationId} not sent: the member has no device with push turned on",notificationId);
             await using var failed=new NpgsqlCommand("UPDATE notification.notification SET status='FAILED',failure_code='NO_ACTIVE_DEVICE',updated_at=CURRENT_TIMESTAMP WHERE notification_id=@notification_id",connection,transaction);
             Add(failed,"notification_id",notificationId);await failed.ExecuteNonQueryAsync(ct);await transaction.CommitAsync(ct);return null;
         }
@@ -381,7 +382,13 @@ public sealed class ProductNotificationDeliveryWorker(
                 var token=identityProtector.Unprotect(target.DeviceId,target.Provider,target.TokenCiphertext);
                 result=await sender.SendAsync(target.Provider,token,content??=await ContentAsync(work,ct),ct);
             }
-            catch(CryptographicException){result=PushResult.TokenInvalid;}
+            catch(CryptographicException)
+            {
+                // Usually this Worker's IdentityProtection key differs from the API's, which would make every
+                // device look broken: logged, and the device kept.
+                logger.LogWarning("{Purpose} push token {PushTokenId} could not be decrypted; check IdentityProtection:MasterKeyBase64 matches the API",work.Purpose,target.PushTokenId);
+                result=PushResult.Failed;
+            }
             delivered|=result==PushResult.Delivered;
             if(result==PushResult.Delivered) await chatPushStore.RecordResultAsync(target.PushTokenId,true,ct);
             else if(result==PushResult.TokenInvalid) await chatPushStore.RecordResultAsync(target.PushTokenId,false,ct);
