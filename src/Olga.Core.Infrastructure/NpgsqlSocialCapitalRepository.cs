@@ -308,19 +308,27 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         return new(invitationId,requestId,"REQUEST_PENDING",linkId);
     }
 
+    // A contact made by accepting a Commit or request is stored with this placeholder label
+    // (CoreService.AcceptAsync): names are revealed on accept, so show the member's own name.
+    private const string ConnectedPlaceholderLabel = "Member";
+
+    private static string ConnectedLabel(string label, string? displayName) =>
+        label == ConnectedPlaceholderLabel && !string.IsNullOrWhiteSpace(displayName) ? displayName.Trim() : label;
+
     public async Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
     {
         var (afterScore, afterProjectionId) = DecodeSciCursor(cursor);
         await using var command = dataSource.CreateCommand("""
-            SELECT projection_id, link_id, contact_member_id, contact_record_id, label_ciphertext,
-                   lifecycle_state, match_score, band, is_estimated, counts_in_sci, counts_in_potential,
-                   projection_state, frozen_at, freeze_reason, layer_code, layer_ordinal, outcome_points,
-                   tie_strength, reason_code, scorer_version, scoring_config_id, score_calculated_at,
-                   last_activity_at, projection_version, as_of, row_version
-            FROM social.vw_sci_contact_v2
-            WHERE owner_member_id=@owner_member_id
-              AND (@after_score IS NULL OR (COALESCE(match_score,-1), projection_id) < (@after_score, @after_projection_id))
-            ORDER BY COALESCE(match_score,-1) DESC, projection_id DESC
+            SELECT v.projection_id, v.link_id, v.contact_member_id, v.contact_record_id, v.label_ciphertext,
+                   v.lifecycle_state, v.match_score, v.band, v.is_estimated, v.counts_in_sci, v.counts_in_potential,
+                   v.projection_state, v.frozen_at, v.freeze_reason, v.layer_code, v.layer_ordinal, v.outcome_points,
+                   v.tie_strength, v.reason_code, v.scorer_version, v.scoring_config_id, v.score_calculated_at,
+                   v.last_activity_at, v.projection_version, v.as_of, v.row_version, p.display_name
+            FROM social.vw_sci_contact_v2 v
+            LEFT JOIN core.member_profile p ON p.member_id=v.contact_member_id
+            WHERE v.owner_member_id=@owner_member_id
+              AND (@after_score IS NULL OR (COALESCE(v.match_score,-1), v.projection_id) < (@after_score, @after_projection_id))
+            ORDER BY COALESCE(v.match_score,-1) DESC, v.projection_id DESC
             LIMIT @take
             """);
         Add(command, "owner_member_id", ownerMemberId);
@@ -335,7 +343,7 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
             var score = reader.IsDBNull(6) ? (int?)null : reader.GetInt16(6);
             rows.Add((reader.GetString(0), score ?? -1, new(
                 reader.GetString(1), NullableString(reader, 2),
-                identityProtector.UnprotectContactLabel(ownerMemberId, recordId, reader.GetFieldValue<byte[]>(4)),
+                ConnectedLabel(identityProtector.UnprotectContactLabel(ownerMemberId, recordId, reader.GetFieldValue<byte[]>(4)), NullableString(reader, 26)),
                 reader.GetString(5), score, reader.GetString(7), reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10),
                 reader.GetString(11), reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12), NullableString(reader, 13),
                 NullableString(reader, 14), reader.IsDBNull(15) ? null : reader.GetInt16(15), reader.GetDecimal(16), reader.GetDecimal(17),
