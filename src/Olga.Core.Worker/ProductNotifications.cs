@@ -330,7 +330,13 @@ public sealed class ProductNotificationDeliveryWorker(
             FOR UPDATE OF notification SKIP LOCKED LIMIT 1
             """,connection,transaction))
         {
-            await using var reader=await command.ExecuteReaderAsync(ct); if(!await reader.ReadAsync(ct)){await transaction.CommitAsync(ct);return null;}
+            await using var reader=await command.ExecuteReaderAsync(ct);
+            if(!await reader.ReadAsync(ct))
+            {
+                await reader.CloseAsync();
+                await transaction.CommitAsync(ct);
+                return null;
+            }
             notificationId=reader.GetString(0);purpose=reader.GetString(1);resourceType=reader.GetString(2);resourceId=reader.GetString(3);
             attemptCount=reader.GetInt16(4);maxAttempts=reader.GetInt16(5);memberId=reader.GetString(6);
         }
