@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Azure.NotificationHubs;
 using Microsoft.Azure.NotificationHubs.Messaging;
+using Microsoft.Extensions.Logging;
 using Olga.Core.Application;
 
 namespace Olga.Core.Worker;
@@ -100,30 +101,79 @@ public sealed class ChatPushDispatcher(IChatPushStore store, IPushSender sender,
 
 // Direct sends to one device token through Azure Notification Hubs (FCM v1 and APNs).
 // The hub rejects a malformed token at once; tokens the provider later reports expired are not seen here.
-public sealed class NotificationHubPushSender(INotificationHubClient hub) : IPushSender
+public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogger<NotificationHubPushSender> logger) : IPushSender
 {
     public async Task<PushResult> SendAsync(string provider, string token, PushContent content, CancellationToken ct)
     {
+        var (channel, group) = Grouping(content.Data);
         Notification? notification = provider switch
         {
             "FCM" => new FcmV1Notification(JsonSerializer.Serialize(new
             {
-                message = new { notification = new { title = content.Title, body = content.Body }, data = content.Data, android = new { priority = "high" } }
+                message = new
+                {
+                    notification = new { title = content.Title, body = content.Body },
+                    data = content.Data,
+                    // channel_id: the app's Android notification category; tag: one entry per chat or event, the newest replacing older ones.
+                    android = new { priority = "high", notification = new { channel_id = channel, tag = group } }
+                }
             })),
             "APNS" => new AppleNotification(JsonSerializer.Serialize(
                 new Dictionary<string, object>(content.Data.Select(x => KeyValuePair.Create(x.Key, (object)x.Value)))
                 {
-                    ["aps"] = new { alert = new { title = content.Title, body = content.Body }, sound = "default" }
+                    // thread-id: iOS stacks a chat's or an event's notifications together.
+                    ["aps"] = new Dictionary<string, object>
+                    {
+                        ["alert"] = new { title = content.Title, body = content.Body },
+                        ["sound"] = "default",
+                        ["thread-id"] = group
+                    }
                 }), new Dictionary<string, string> { ["apns-push-type"] = "alert", ["apns-priority"] = "10" }),
             _ => null
         };
         if (notification is null) return PushResult.Failed;
+        // Every outcome is logged with the hub's own words (never the token): without them a wrong hub
+        // setting looks exactly like a push that was sent.
         try
         {
-            await hub.SendDirectNotificationAsync(notification, token, ct);
+            var outcome = await hub.SendDirectNotificationAsync(notification, token, ct);
+            logger.LogInformation("{Provider} push {Type} handed to the hub: {State}, tracking {TrackingId}",
+                provider, Type(content), outcome?.State, outcome?.TrackingId);
             return PushResult.Delivered;
         }
-        catch (BadRequestException) { return PushResult.TokenInvalid; }
-        catch (MessagingException) { return PushResult.Failed; }
+        catch (BadRequestException exception)
+        {
+            // 400 is also what a wrong hub credential (e.g. a legacy key where FCM v1 is needed) or a payload
+            // the hub refuses looks like, so the device is not given up on: the next send tries again.
+            logger.LogWarning("{Provider} push {Type} refused by the hub (400): {Reason}", provider, Type(content), exception.Message);
+            return PushResult.Failed;
+        }
+        catch (MessagingException exception)
+        {
+            logger.LogWarning("{Provider} push {Type} failed at the hub: {Reason}", provider, Type(content), exception.Message);
+            return PushResult.Failed;
+        }
+    }
+
+    private static string Type(PushContent content) => content.Data.TryGetValue("type", out var type) ? type : "unknown";
+
+    // The Android channel (created by the app: messages, commits, events, golive, general) and the
+    // group a notification belongs to.
+    public static (string Channel, string Group) Grouping(IReadOnlyDictionary<string, string> data)
+    {
+        var type = data.TryGetValue("type", out var t) ? t : "";
+        string? Id(string key) => data.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v : null;
+        return type switch
+        {
+            "chat_message" => ("messages", $"chat:{Id("conversation_id") ?? "all"}"),
+            "match" => ("golive", $"live:{Id("event_id") ?? "anywhere"}"),
+            "meeting_time" => ("commits", $"chat:{Id("conversation_id") ?? Id("resource_id") ?? "all"}"),
+            "meeting_confirm" => ("commits", "meeting_confirm"),
+            "connection_request" or "connection_accepted" or "introduction_request" => ("commits", $"{type}:{Id("request_id") ?? Id("resource_id") ?? "all"}"),
+            "hosted_event_invitation" => ("events", $"event:{Id("event_id") ?? Id("resource_id") ?? "all"}"),
+            _ when type.StartsWith("event_", StringComparison.Ordinal) => ("events", $"event:{Id("event_id") ?? Id("resource_id") ?? "all"}"),
+            _ when type.StartsWith("live_", StringComparison.Ordinal) => ("golive", $"live:{Id("event_id") ?? "all"}"),
+            _ => ("general", type.Length > 0 ? type : "olga")
+        };
     }
 }

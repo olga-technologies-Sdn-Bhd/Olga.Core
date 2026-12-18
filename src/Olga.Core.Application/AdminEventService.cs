@@ -558,35 +558,42 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
     public async Task<AdminVenueResponse> CreateVenueAsync(string communityId, AdminVenueCreateRequest request, string idempotencyKey, CancellationToken ct)
     {
         ValidateVenue(request);
-
-        const string scope = "admin.venue.create";
-        var requestHash = Hash(scope, communityId, JsonSerializer.Serialize(request, JsonOptions));
-        var replay = store.IdempotencyRecords.SingleOrDefault(x => x.Scope == scope && x.ActorId == communityId && x.IdempotencyKey == idempotencyKey);
-        if (replay is not null)
-        {
-            if (!string.Equals(replay.RequestHash, requestHash, StringComparison.Ordinal)) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
-            return Map(store.Venues.SingleOrDefault(x => x.VenueId == replay.ResponseRef && x.CommunityId == communityId)
-                ?? throw new DomainException("IDEMPOTENCY_RESULT_NOT_FOUND", 409));
-        }
+        if (request.Details is { } details &&
+            (string.IsNullOrWhiteSpace(details.VenueType) || string.IsNullOrWhiteSpace(details.Address)))
+            throw new DomainException("VENUE_DETAILS_REQUIRED");
 
         var venueId = $"ven_{Hash("venue.create", communityId, idempotencyKey)[..32]}";
-        var existing = store.Venues.SingleOrDefault(x => x.VenueId == venueId);
-        if (existing is not null) return Map(existing);
-
-        var row = new Venue
+        return await store.RunEventWriteAsync("event-write:" + venueId, null, async () =>
         {
-            VenueId = venueId,
-            CommunityId = communityId,
-            Name = request.Name.Trim(),
-            CountryCode = request.CountryCode.ToUpperInvariant(),
-            Region = request.Region?.Trim(),
-            City = request.City?.Trim(),
-            TimezoneId = request.TimezoneId
-        };
-        store.Add(row);
-        store.Add(new IdempotencyRecord { Scope = scope, ActorId = communityId, IdempotencyKey = idempotencyKey, RequestHash = requestHash, StatusCode = 201, ResponseRef = venueId, ExpiresAt = DateTimeOffset.UtcNow.AddHours(24) });
-        await store.SaveAsync(ct);
-        return Map(row);
+            const string scope = "admin.venue.create";
+            var requestHash = Hash(scope, communityId, JsonSerializer.Serialize(request, JsonOptions));
+            var replay = store.IdempotencyRecords.SingleOrDefault(x => x.Scope == scope && x.ActorId == communityId && x.IdempotencyKey == idempotencyKey);
+            if (replay is not null)
+            {
+                if (!string.Equals(replay.RequestHash, requestHash, StringComparison.Ordinal)) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+                return Map(store.Venues.SingleOrDefault(x => x.VenueId == replay.ResponseRef && x.CommunityId == communityId)
+                    ?? throw new DomainException("IDEMPOTENCY_RESULT_NOT_FOUND", 409));
+            }
+
+            var existing = store.Venues.SingleOrDefault(x => x.VenueId == venueId);
+            if (existing is not null) return Map(existing);
+
+            var row = new Venue
+            {
+                VenueId = venueId,
+                CommunityId = communityId,
+                Name = request.Name.Trim(),
+                CountryCode = request.CountryCode.ToUpperInvariant(),
+                Region = request.Region?.Trim(),
+                City = request.City?.Trim(),
+                TimezoneId = request.TimezoneId
+            };
+            if (request.Details is not null) ApplyVenueDetails(row, request.Details);
+            store.Add(row);
+            store.Add(new IdempotencyRecord { Scope = scope, ActorId = communityId, IdempotencyKey = idempotencyKey, RequestHash = requestHash, StatusCode = 201, ResponseRef = venueId, ExpiresAt = DateTimeOffset.UtcNow.AddHours(24) });
+            await store.SaveAsync(ct);
+            return Map(row);
+        }, ct);
     }
 
     public async Task<AdminVenueResponse> UpdateVenueAsync(string communityId, string venueId, AdminVenueUpdateRequest request, string? ifMatch, CancellationToken ct)
@@ -594,7 +601,11 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         var venue = store.Venues.SingleOrDefault(x => x.CommunityId == communityId && x.VenueId == venueId)
             ?? throw new DomainException("VENUE_NOT_FOUND", 404);
         RequireVersion(ifMatch, venue.RowVersion);
-        ValidateVenue(new(request.Name, request.CountryCode, request.TimezoneId, request.City, request.Region));
+        ValidateVenue(new(request.Name, request.CountryCode, request.TimezoneId, request.City, request.Region, request.Details));
+        if (request.Details is { } details &&
+            ((!string.IsNullOrWhiteSpace(venue.VenueType) && string.IsNullOrWhiteSpace(details.VenueType)) ||
+             (!string.IsNullOrWhiteSpace(venue.Address) && string.IsNullOrWhiteSpace(details.Address))))
+            throw new DomainException("VENUE_DETAILS_REQUIRED");
         if (request.Status is not ("ACTIVE" or "RETIRED")) throw new DomainException("VENUE_STATUS_INVALID");
         var now = DateTimeOffset.UtcNow;
         if (venue.TimezoneId != request.TimezoneId && store.Events.Any(x => x.CommunityId == communityId &&
@@ -609,6 +620,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         venue.Region = request.Region?.Trim();
         venue.TimezoneId = request.TimezoneId;
         venue.Status = request.Status;
+        if (request.Details is not null) ApplyVenueDetails(venue, request.Details);
         venue.UpdatedAt = now;
         await store.SaveAsync(ct);
         return Map(venue);
@@ -620,7 +632,34 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         if (request.CountryCode is not { Length: 2 } || !request.CountryCode.All(char.IsAsciiLetter)) throw new DomainException("VENUE_COUNTRY_INVALID");
         if (request.City?.Length > 120 || request.Region?.Length > 120) throw new DomainException("VENUE_INVALID");
         if (string.IsNullOrWhiteSpace(request.TimezoneId) || !TimeZoneInfo.TryFindSystemTimeZoneById(request.TimezoneId, out _)) throw new DomainException("VENUE_TIMEZONE_INVALID");
+        if (request.Details is not { } details) return;
+        if (details.VenueType?.Length > 80 || details.Description?.Length > 500 ||
+            details.VenueGroup?.Length > 120 || details.Locality?.Length > 120 ||
+            details.Address?.Length > 300 || details.ContactPhone?.Length > 32 ||
+            details.Cuisines is { Length: > 8 } || details.Cuisines?.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 80) == true)
+            throw new DomainException("VENUE_DETAILS_INVALID");
+        if (details.Latitude.HasValue != details.Longitude.HasValue ||
+            (details.Latitude is double latitude && (!double.IsFinite(latitude) || Math.Abs(latitude) > 90)) ||
+            (details.Longitude is double longitude && (!double.IsFinite(longitude) || Math.Abs(longitude) > 180)))
+            throw new DomainException("VENUE_COORDINATES_INVALID");
     }
+
+    private static void ApplyVenueDetails(Venue venue, AdminVenueDetails details)
+    {
+        static string? Clean(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        venue.VenueType = Clean(details.VenueType);
+        venue.Cuisines = (details.Cuisines ?? []).Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        venue.Description = Clean(details.Description);
+        venue.VenueGroup = Clean(details.VenueGroup);
+        venue.Locality = Clean(details.Locality);
+        venue.Address = Clean(details.Address);
+        venue.Latitude = details.Latitude;
+        venue.Longitude = details.Longitude;
+        venue.ContactPhone = Clean(details.ContactPhone);
+    }
+
+    internal static VenueDetails MapPublicVenueDetails(Venue venue) =>
+        new(venue.VenueType, venue.Cuisines, venue.Description, venue.Locality, venue.Address, venue.Latitude, venue.Longitude);
 
     public Task<IReadOnlyList<VenuePackageResponse>> GetVenuePackagesAsync(string communityId, string? venueId, CancellationToken ct)
     {
@@ -765,7 +804,8 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         .OrderByDescending(x => x.PolicyVersion)
         .FirstOrDefault();
 
-    private static AdminVenueResponse Map(Venue x) => new(x.VenueId, x.Name, x.CountryCode, x.Region, x.City, x.TimezoneId, x.Status, x.CreatedAt, $"\"{x.RowVersion}\"");
+    private static AdminVenueResponse Map(Venue x) => new(x.VenueId, x.Name, x.CountryCode, x.Region, x.City, x.TimezoneId, x.Status, x.CreatedAt, $"\"{x.RowVersion}\"",
+        new(x.VenueType, x.Cuisines, x.Description, x.VenueGroup, x.Locality, x.Address, x.Latitude, x.Longitude, x.ContactPhone));
     internal static VenuePackageResponse MapVenuePackage(VenuePackage x) => new(x.VenuePackageId, x.VenueId, x.Name, x.Description, x.PriceMinor, x.Currency, x.MinGuests, x.MaxGuests, x.Status, $"\"{x.RowVersion}\"");
     private static string AggregateKey(string eventId, string memberId)
     {

@@ -159,6 +159,7 @@ public interface ICoreService
     Task<IReadOnlyList<MessageResponse>> GetMessagesAsync(string memberId, string conversationId, long after, int limit, CancellationToken ct);
     Task<MessageHistoryResponse> GetMessageHistoryAsync(string memberId, string conversationId, string? cursor, int limit, CancellationToken ct);
     Task<NotificationPreferenceResponse> SetNotificationPreferenceAsync(string memberId, NotificationPreferenceRequest request, CancellationToken ct);
+    Task<IReadOnlyList<NotificationPreferenceResponse>> GetNotificationPreferencesAsync(string memberId, CancellationToken ct);
     // Registers or refreshes this installation for the member; with a push token, replaces the device's previous token.
     Task<DeviceResponse> RegisterDeviceAsync(string memberId, string deviceId, DeviceRegistrationRequest request, CancellationToken ct);
     // Sign-out: the device stops receiving pushes. 404 DEVICE_NOT_FOUND unless the device is the member's.
@@ -996,7 +997,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             {
                 var here = VenueEvents(events, v.VenueId, now);
                 var next = here.FirstOrDefault(e => e.StartsAt > now);
-                return new VenueResponse(v.VenueId, v.Name, v.City, v.Region, v.CountryCode, MembersHereNow(here, now), here.Count(e => e.StartsAt > now), next);
+                return new VenueResponse(v.VenueId, v.Name, v.City, v.Region, v.CountryCode, MembersHereNow(here, now), here.Count(e => e.StartsAt > now), next, AdminEventService.MapPublicVenueDetails(v));
             })
             .ToArray();
     }
@@ -1008,7 +1009,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             ?? throw new DomainException("VENUE_NOT_FOUND", 404);
         var now = DateTimeOffset.UtcNow;
         var here = VenueEvents(await GetEventsAsync(memberId, ct), venue.VenueId, now);
-        return new VenueDetailResponse(venue.VenueId, venue.Name, venue.City, venue.Region, venue.CountryCode, MembersHereNow(here, now), here);
+        return new VenueDetailResponse(venue.VenueId, venue.Name, venue.City, venue.Region, venue.CountryCode, MembersHereNow(here, now), here, AdminEventService.MapPublicVenueDetails(venue));
     }
 
     // The Updates feed: Commits waiting for an answer, then connections from the last 30 days (newest
@@ -1813,6 +1814,15 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         }
         throw new DomainException("MESSAGE_HISTORY_CURSOR_INVALID");
     }
+
+    // The member's saved choices; a purpose with no row is on (push and email).
+    public Task<IReadOnlyList<NotificationPreferenceResponse>> GetNotificationPreferencesAsync(string memberId, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<NotificationPreferenceResponse>>(store.NotificationPreferences
+            .Where(x => x.MemberId == memberId)
+            .OrderBy(x => x.PurposeCode)
+            .AsEnumerable()
+            .Select(x => new NotificationPreferenceResponse(x.PurposeCode, x.PushEnabled, x.EmailEnabled, x.QuietStartLocal, x.QuietEndLocal, x.TimezoneId, $"\"{x.RowVersion}\"", x.UpdatedAt))
+            .ToList());
 
     public async Task<NotificationPreferenceResponse> SetNotificationPreferenceAsync(string memberId, NotificationPreferenceRequest request, CancellationToken ct)
     {

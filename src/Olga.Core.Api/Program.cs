@@ -686,6 +686,8 @@ memberV1.MapPost("/messages/{messageId}/report", async (HttpContext c, string me
     .WithName("ReportMessage").WithTags("Chat").Produces<MessageReportResponse>(201);
 memberV1.MapPost("/members/{memberId}/report", async (HttpContext c, string memberId, MemberReportRequest body, ICoreService s, CancellationToken ct) => Results.Created($"/v1/members/{memberId}/report", await s.ReportMemberAsync(Member(c), memberId, body, ct)))
     .WithName("ReportMember").WithTags("Social").Produces<MemberReportResponse>(201);
+memberV1.MapGet("/me/notification-preferences", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetNotificationPreferencesAsync(Member(c), ct)))
+    .WithName("ListNotificationPreferences").WithTags("Preferences and privacy").Produces<IReadOnlyList<NotificationPreferenceResponse>>(200);
 memberV1.MapPatch("/me/notification-preferences", async (HttpContext c, NotificationPreferenceRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.SetNotificationPreferenceAsync(Member(c), body, ct)))
     .WithName("SetNotificationPreference").WithTags("Preferences and privacy").Produces<NotificationPreferenceResponse>(200);
 memberV1.MapPut("/me/devices/{deviceId}", async (HttpContext c, string deviceId, DeviceRegistrationRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.RegisterDeviceAsync(Member(c), deviceId, body, ct)))
@@ -944,11 +946,17 @@ communityAdminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async
     }, ct);
     return Results.NoContent();
 }).WithName("AdminEndLiveSession").WithTags("Admin events").Produces(204);
-communityAdminV1.MapGet("/venues", async (string communityId, IAdminEventService s, CancellationToken ct) =>
-    Results.Ok(await s.GetVenuesAsync(communityId, ct)))
+communityAdminV1.MapGet("/venues", async (HttpContext c, string communityId, IAdminEventService s, IAdminContextService contexts, CancellationToken ct) =>
+{
+    var admin = await contexts.RequireCommunityAsync(c.User, communityId, ct);
+    if (!admin.Permissions.Contains("VENUE_READ")) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
+    return Results.Ok(await s.GetVenuesAsync(communityId, ct));
+})
     .WithName("AdminListVenues").WithTags("Admin venues").Produces<IReadOnlyList<AdminVenueResponse>>(200);
 communityAdminV1.MapPost("/venues", async (HttpContext c, string communityId, AdminVenueCreateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
+    var admin = await contextService.RequireCommunityAsync(c.User, communityId, ct);
+    if (!admin.Permissions.Contains("VENUE_MANAGE")) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
     var value = await s.CreateVenueAsync(communityId, body, Idempotency(c), ct);
     await AuditAdminAsync(c, communityId, "VENUE_CREATED", "VENUE", value.VenueId, contextService, audit, ct);
     c.Response.Headers.ETag = value.ETag;

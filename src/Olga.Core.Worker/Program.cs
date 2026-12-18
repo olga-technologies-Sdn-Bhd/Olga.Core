@@ -82,6 +82,7 @@ if (pushEnabled)
     builder.Services.AddScoped<ChatPushDispatcher>();
     builder.Services.AddHostedService<PushNotificationWorker>();
     builder.Services.AddHostedService<ProductNotificationDeliveryWorker>();
+    builder.Services.AddHostedService<ScheduledPushWorker>();
 }
 builder.Services.AddSingleton<IOutboxEventPublisher>(sp =>
 {
@@ -105,6 +106,7 @@ builder.Services.AddScoped<ICoreStore>(services => services.GetRequiredService<C
 builder.Services.AddScoped<AdminEventService>();
 builder.Services.AddHostedService<EventCompletionWorker>();
 var host = builder.Build();
+if (pushEnabled) host.Services.GetRequiredService<ILogger<Program>>().LogInformation("Push notifications are on: hub {HubName}.", push.NotificationHubName);
 if (!pushEnabled) host.Services.GetRequiredService<ILogger<Program>>().LogInformation("Push notifications are off: Push:NotificationHubConnectionString, Push:NotificationHubName and IdentityProtection:MasterKeyBase64 are all needed.");
 await host.RunAsync();
 

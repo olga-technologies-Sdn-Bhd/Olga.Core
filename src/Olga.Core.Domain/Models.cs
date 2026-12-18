@@ -259,6 +259,15 @@ public sealed class EventMatchingPolicy
 public sealed class Venue
 {
     public string VenueId { get; set; } = "";
+    public string? VenueType { get; set; }
+    public string[] Cuisines { get; set; } = [];
+    public string? Description { get; set; }
+    public string? VenueGroup { get; set; }
+    public string? Locality { get; set; }
+    public string? Address { get; set; }
+    public double? Latitude { get; set; }
+    public double? Longitude { get; set; }
+    public string? ContactPhone { get; set; }
     public string CommunityId { get; set; } = "olga";
     public string Name { get; set; } = "";
     public string? City { get; set; }

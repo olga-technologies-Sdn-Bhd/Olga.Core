@@ -37,7 +37,7 @@ public sealed class HostedEventService(ICoreStore store, IEventAuthoringService 
         var packages = store.VenuePackages.Where(x => ids.Contains(x.VenueId) && x.Status == "ACTIVE").OrderBy(x => x.Name)
             .AsEnumerable().ToLookup(x => x.VenueId, AdminEventService.MapVenuePackage);
         return Task.FromResult<IReadOnlyList<HostedVenueOption>>(venues
-            .Select(x => new HostedVenueOption(x.VenueId, x.Name, x.City, x.TimezoneId, packages[x.VenueId].ToArray())).ToArray());
+            .Select(x => new HostedVenueOption(x.VenueId, x.Name, x.City, x.TimezoneId, packages[x.VenueId].ToArray(), AdminEventService.MapPublicVenueDetails(x))).ToArray());
     }
 
     public async Task<HostedEventResponse> GetAsync(string memberId, string eventId, CancellationToken ct)

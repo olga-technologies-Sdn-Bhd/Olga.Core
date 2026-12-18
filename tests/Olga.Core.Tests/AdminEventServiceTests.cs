@@ -127,6 +127,29 @@ public sealed class AdminEventServiceTests
     }
 
     [Fact]
+    public async Task Venue_details_are_saved_and_survive_legacy_updates()
+    {
+        await using var db = Db();
+        var admin = new AdminEventService(db);
+        var details = new AdminVenueDetails("Restaurant", ["Italian", " italian "], "Dining", "Group",
+            "Bukit Damansara", "Level 3, Example Mall", 3.14, 101.69, "+60 12 345 6789");
+        var created = await admin.CreateVenueAsync(new("Hall", "MY", "UTC", Details: details), "venue-details", default);
+        Assert.Equal("Restaurant", created.Details?.VenueType);
+        Assert.Equal(new[] { "Italian" }, Assert.IsType<string[]>(created.Details?.Cuisines));
+        Assert.Equal(details.ContactPhone, created.Details?.ContactPhone);
+
+        var updated = await admin.UpdateVenueAsync("olga", created.VenueId,
+            new("Renamed Hall", "MY", "UTC", "Kuala Lumpur", null, "ACTIVE"), created.ETag, default);
+        Assert.Equal("Renamed Hall", updated.Name);
+        Assert.Equal(details.Address, updated.Details?.Address);
+        Assert.Equal(details.ContactPhone, updated.Details?.ContactPhone);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => admin.UpdateVenueAsync("olga", updated.VenueId,
+            new("Renamed Hall", "MY", "UTC", "Kuala Lumpur", null, "ACTIVE", details with { Longitude = null }), updated.ETag, default));
+        Assert.Equal("VENUE_COORDINATES_INVALID", error.Code);
+    }
+
+    [Fact]
     public async Task Publishing_adds_a_single_default_matching_policy_and_drafts_get_none()
     {
         await using var db = Db();

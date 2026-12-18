@@ -1509,6 +1509,22 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Notification_preferences_list_only_the_members_saved_choices()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        await db.SaveChangesAsync();
+
+        Assert.Empty(await service.GetNotificationPreferencesAsync("A", default));
+        await service.SetNotificationPreferenceAsync("A", new("CHAT", false, true), default);
+        await service.SetNotificationPreferenceAsync("B", new("CHAT", true, true), default);
+
+        var saved = Assert.Single(await service.GetNotificationPreferencesAsync("A", default));
+        Assert.Equal(("CHAT", false), (saved.PurposeCode, saved.PushEnabled));
+    }
+
+    [Fact]
     public async Task Updates_list_commits_then_recent_connections_then_events()
     {
         await using var db = Db();
@@ -1570,6 +1586,33 @@ public sealed class CoreServiceTests
         var venue = await service.GetVenueAsync("A", "V", default);
 
         Assert.Equal(["E", "F"], venue.Events.Select(x => x.EventId));
+    }
+
+    [Fact]
+    public async Task Member_venue_responses_expose_public_details_only()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A");
+        db.Venues.Add(new Venue
+        {
+            VenueId = "V", Name = "Example", CountryCode = "MY", VenueType = "Restaurant",
+            Cuisines = ["Italian"], Locality = "Bukit Damansara", Address = "Example Mall",
+            Latitude = 3.14, Longitude = 101.69, Description = "Dining",
+            VenueGroup = "Private group", ContactPhone = "+60 12 345 6789"
+        });
+        await db.SaveChangesAsync();
+
+        var list = Assert.Single(await service.GetVenuesAsync("A", default));
+        var detail = await service.GetVenueAsync("A", "V", default);
+        Assert.Equal("Restaurant", list.Details?.VenueType);
+        Assert.Equal("Example Mall", detail.Details?.Address);
+        var json = System.Text.Json.JsonSerializer.Serialize(new { list, detail });
+        Assert.DoesNotContain("Private group", json);
+        Assert.DoesNotContain("+60 12 345 6789", json);
+        Assert.DoesNotContain("ContactPhone", json);
+        Assert.DoesNotContain("VenueGroup", json);
     }
 
     [Fact]
