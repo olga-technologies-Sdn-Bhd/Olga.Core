@@ -1,0 +1,64 @@
+using Olga.Core.Application;
+
+namespace Olga.Core.Tests;
+
+public sealed class ProductPushTests
+{
+    private static readonly DateTimeOffset Now = new(2026, 12, 18, 9, 0, 0, TimeSpan.Zero);
+
+    [Fact]
+    public void A_commit_names_the_sender_and_the_event_and_opens_the_request()
+    {
+        var push = ProductPush.Content("CONNECTION_REQUEST", "CONNECTION_REQUEST", "req_1",
+            new(MemberId: "mem_a", MemberName: "Farid", EventId: "evt_1", EventName: "Phase 1 Live Test", RequestId: "req_1"), Now);
+
+        Assert.Equal(("Farid", "Sent you a Commit · Phase 1 Live Test"), (push.Title, push.Body));
+        Assert.Equal("connection_request", push.Data["type"]);
+        Assert.Equal(("mem_a", "evt_1", "req_1"), (push.Data["member_id"], push.Data["event_id"], push.Data["request_id"]));
+    }
+
+    [Fact]
+    public void A_request_without_an_event_or_a_name_still_reads_well()
+    {
+        Assert.Equal(("Farid", "Wants to connect with you"), Text("CONNECTION_REQUEST", new(MemberName: "Farid")));
+        Assert.Equal(("Ol-ga", "New connection request"), Text("CONNECTION_REQUEST", new()));
+        Assert.Equal(("Ol-ga", "You have an Ol-ga update"), Text("SOMETHING_NEW", new()));
+    }
+
+    [Fact]
+    public void An_accepted_commit_opens_the_chat_with_that_member()
+    {
+        var push = ProductPush.Content("CONNECTION_ACCEPTED", "CONNECTION", "con_1",
+            new(MemberId: "mem_b", MemberName: "Aisha", EventId: "evt_1", ConversationId: "conv_1"), Now);
+
+        Assert.Equal(("Aisha", "Accepted your Commit · say hi"), (push.Title, push.Body));
+        Assert.Equal("conv_1", push.Data["conversation_id"]);
+        Assert.Equal(("Aisha", "Accepted your request · say hi"), Text("CONNECTION_ACCEPTED", new(MemberName: "Aisha")));
+    }
+
+    [Fact]
+    public void Event_pushes_name_the_event_and_say_what_happened()
+    {
+        var evt = new ProductPushFacts(MemberName: "Sree", EventId: "evt_1", EventName: "Founders Night", VenueName: "Grand Hyatt", StartsAt: Now.AddMinutes(30));
+
+        Assert.Equal(("Founders Night", "Starts in 30 min · Grand Hyatt"), Text(ProductPush.EventReminder, evt));
+        Assert.Equal(("Founders Night", "Happening now · Grand Hyatt"), Text(ProductPush.EventStarted, evt));
+        Assert.Equal(("Founders Night", "This event was cancelled"), Text("EVENT_CANCELLED", evt));
+        Assert.Equal(("Founders Night", "Time or place changed · tap for details"), Text("EVENT_DETAILS_CHANGED", evt));
+        Assert.Equal(("Founders Night", "Sree invited you"), Text("HOSTED_EVENT_INVITATION", evt));
+        Assert.Equal("evt_1", ProductPush.Content("EVENT_CANCELLED", "EVENT", "evt_1", evt, Now).Data["event_id"]);
+    }
+
+    [Fact]
+    public void A_late_reminder_counts_the_minutes_left()
+    {
+        Assert.Equal("Starts in 12 min", Text(ProductPush.EventReminder, new(StartsAt: Now.AddMinutes(11.5))).Body);
+        Assert.Equal("Starting now", Text(ProductPush.EventReminder, new(StartsAt: Now.AddSeconds(30))).Body);
+    }
+
+    private static (string Title, string Body) Text(string purpose, ProductPushFacts facts)
+    {
+        var push = ProductPush.Content(purpose, "RESOURCE", "res_1", facts, Now);
+        return (push.Title, push.Body);
+    }
+}
