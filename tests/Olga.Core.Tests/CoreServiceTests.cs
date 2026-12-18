@@ -1509,6 +1509,22 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Notification_preferences_list_only_the_members_saved_choices()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        SeedMembersAndEvent(db);
+        await db.SaveChangesAsync();
+
+        Assert.Empty(await service.GetNotificationPreferencesAsync("A", default));
+        await service.SetNotificationPreferenceAsync("A", new("CHAT", false, true), default);
+        await service.SetNotificationPreferenceAsync("B", new("CHAT", true, true), default);
+
+        var saved = Assert.Single(await service.GetNotificationPreferencesAsync("A", default));
+        Assert.Equal(("CHAT", false), (saved.PurposeCode, saved.PushEnabled));
+    }
+
+    [Fact]
     public async Task Updates_list_commits_then_recent_connections_then_events()
     {
         await using var db = Db();

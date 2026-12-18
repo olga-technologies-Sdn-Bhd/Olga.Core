@@ -104,16 +104,29 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub) : IPus
 {
     public async Task<PushResult> SendAsync(string provider, string token, PushContent content, CancellationToken ct)
     {
+        var (channel, group) = Grouping(content.Data);
         Notification? notification = provider switch
         {
             "FCM" => new FcmV1Notification(JsonSerializer.Serialize(new
             {
-                message = new { notification = new { title = content.Title, body = content.Body }, data = content.Data, android = new { priority = "high" } }
+                message = new
+                {
+                    notification = new { title = content.Title, body = content.Body },
+                    data = content.Data,
+                    // channel_id: the app's Android notification category; tag: one entry per chat or event, the newest replacing older ones.
+                    android = new { priority = "high", notification = new { channel_id = channel, tag = group } }
+                }
             })),
             "APNS" => new AppleNotification(JsonSerializer.Serialize(
                 new Dictionary<string, object>(content.Data.Select(x => KeyValuePair.Create(x.Key, (object)x.Value)))
                 {
-                    ["aps"] = new { alert = new { title = content.Title, body = content.Body }, sound = "default" }
+                    // thread-id: iOS stacks a chat's or an event's notifications together.
+                    ["aps"] = new Dictionary<string, object>
+                    {
+                        ["alert"] = new { title = content.Title, body = content.Body },
+                        ["sound"] = "default",
+                        ["thread-id"] = group
+                    }
                 }), new Dictionary<string, string> { ["apns-push-type"] = "alert", ["apns-priority"] = "10" }),
             _ => null
         };
@@ -125,5 +138,22 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub) : IPus
         }
         catch (BadRequestException) { return PushResult.TokenInvalid; }
         catch (MessagingException) { return PushResult.Failed; }
+    }
+
+    // The Android channel (created by the app: messages, commits, events, golive, general) and the
+    // group a notification belongs to.
+    public static (string Channel, string Group) Grouping(IReadOnlyDictionary<string, string> data)
+    {
+        var type = data.TryGetValue("type", out var t) ? t : "";
+        string? Id(string key) => data.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v : null;
+        return type switch
+        {
+            "chat_message" => ("messages", $"chat:{Id("conversation_id") ?? "all"}"),
+            "connection_request" or "connection_accepted" or "introduction_request" => ("commits", $"{type}:{Id("request_id") ?? Id("resource_id") ?? "all"}"),
+            "hosted_event_invitation" => ("events", $"event:{Id("event_id") ?? Id("resource_id") ?? "all"}"),
+            _ when type.StartsWith("event_", StringComparison.Ordinal) => ("events", $"event:{Id("event_id") ?? Id("resource_id") ?? "all"}"),
+            _ when type.StartsWith("live_", StringComparison.Ordinal) => ("golive", $"live:{Id("event_id") ?? "all"}"),
+            _ => ("general", type.Length > 0 ? type : "olga")
+        };
     }
 }
