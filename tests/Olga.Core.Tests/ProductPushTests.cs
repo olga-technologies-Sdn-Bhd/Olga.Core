@@ -64,7 +64,40 @@ public sealed class ProductPushTests
         Assert.Equal(("commits", "connection_request:r1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "connection_request", ["request_id"] = "r1" }));
         Assert.Equal(("events", "event:e1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "event_reminder", ["event_id"] = "e1" }));
         Assert.Equal(("events", "event:e1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "hosted_event_invitation", ["resource_id"] = "e1" }));
+        Assert.Equal(("golive", "live:e1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "match", ["event_id"] = "e1" }));
+        Assert.Equal(("commits", "chat:c1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "meeting_time", ["conversation_id"] = "c1" }));
         Assert.Equal(("general", "sci_goal_milestone"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "sci_goal_milestone" }));
+    }
+
+    [Fact]
+    public void Go_live_counts_only_new_people_and_says_here_at_an_event()
+    {
+        Assert.Equal(("Phase 1 Live Test", "3 new people fit what you’re looking for · here now"),
+            Text(ProductPush.Match, new(EventId: "evt_1", EventName: "Phase 1 Live Test", Count: 3)));
+        Assert.Equal(("Go Live", "Someone new fits what you’re looking for"), Text(ProductPush.Match, new(Count: 1)));
+    }
+
+    [Fact]
+    public void An_accepted_commit_says_when_to_meet()
+    {
+        Assert.Equal("Accepted your Commit · meet in 10 min", Text("CONNECTION_ACCEPTED", new(MemberName: "Priya", EventId: "evt_1", PlanWhen: "IN_10_MIN")).Body);
+        Assert.Equal("Accepted your Commit · meet now", Text("CONNECTION_ACCEPTED", new(MemberName: "Priya", EventId: "evt_1", PlanWhen: "NOW")).Body);
+    }
+
+    [Fact]
+    public void Meeting_pushes_use_the_first_name_and_count_the_others()
+    {
+        Assert.Equal(("Time to meet Priya", "Open your chat to find each other"), Text(ProductPush.MeetingTime, new(MemberName: "Priya Nair")));
+        Assert.Equal("Did you meet Farid yesterday?", Text(ProductPush.MeetingConfirm, new(MemberName: "Farid Ismail", Count: 1)).Title);
+        Assert.Equal("Did you meet Farid and 2 others yesterday?", Text(ProductPush.MeetingConfirm, new(MemberName: "Farid Ismail", Count: 3)).Title);
+    }
+
+    [Fact]
+    public void Yesterday_is_the_malaysian_day_before()
+    {
+        var (from, to) = Olga.Core.Worker.PushSql.Yesterday(new DateTimeOffset(2026, 12, 19, 1, 30, 0, TimeSpan.Zero)); // 09:30 MYT
+        Assert.Equal(new DateTimeOffset(2026, 12, 18, 0, 0, 0, TimeSpan.FromHours(8)), from);
+        Assert.Equal(new DateTimeOffset(2026, 12, 19, 0, 0, 0, TimeSpan.FromHours(8)), to);
     }
 
     private static (string Title, string Body) Text(string purpose, ProductPushFacts facts)

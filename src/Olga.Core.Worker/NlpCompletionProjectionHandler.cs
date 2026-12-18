@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
+using Olga.Core.Application;
 using Olga.Core.Infrastructure;
 
 namespace Olga.Core.Worker;
@@ -51,7 +52,9 @@ public sealed class NlpCompletionProjectionHandler(CoreDbContext db)
             });
             await InsertSyncChangeAsync(connection, transaction, projection.RequesterId, completion.RequestId, payload, ct);
 
-            if (projection.TopMatchResultId is not null && projection.TopScore is not null)
+            // Push only when the search found people the member hasn't been shown here recently.
+            if (projection.TopMatchResultId is not null && projection.TopScore is not null
+                && await NewMatchCountAsync(connection, transaction, completion.RequestId, ct) > 0)
                 await EnqueueNotificationAsync(connection, transaction, eventId, projection, completion.RequestId, ct);
 
             await transaction.CommitAsync(ct);
@@ -146,6 +149,14 @@ public sealed class NlpCompletionProjectionHandler(CoreDbContext db)
         command.Parameters.Add(new NpgsqlParameter("payload", NpgsqlDbType.Jsonb) { Value = payload });
         if (await command.ExecuteNonQueryAsync(ct) != 1)
             throw new InvalidOperationException($"NLP requester {requesterId} is not an active member.");
+    }
+
+    private static async Task<int> NewMatchCountAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string requestId, CancellationToken ct)
+    {
+        await using var command = Command(connection, transaction, $"SELECT ({PushSql.NewMatchCount}) FROM nlp.match_request req WHERE req.request_id=@request_id");
+        AddVarchar(command, "request_id", requestId, 64);
+        command.Parameters.Add("min_score", NpgsqlDbType.Numeric).Value = ProductPush.MatchPushMinScore;
+        return await command.ExecuteScalarAsync(ct) is int count ? count : 0;
     }
 
     private static async Task EnqueueNotificationAsync(

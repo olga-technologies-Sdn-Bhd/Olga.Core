@@ -70,6 +70,53 @@ public sealed class ProductNotificationOutboxEventPublisher(
     private static void Add(NpgsqlCommand command,string name,string value) => command.Parameters.Add(name,NpgsqlDbType.Varchar).Value=value;
 }
 
+// SQL shared by the push timers, the Go Live match push and delivery.
+public static class PushSql
+{
+    // Eligible people at or above the push score in match request "req" whom the same member
+    // wasn't shown in that context in the 12 hours before: only new people are worth a push.
+    public const string NewMatchCount = """
+        SELECT count(DISTINCT m.candidate_id)::int FROM nlp.nlp_match_result m
+        WHERE m.request_id=req.request_id AND m.policy_status='ELIGIBLE' AND m.final_score >= @min_score
+          AND NOT EXISTS (
+              SELECT 1 FROM nlp.match_request prev
+              JOIN nlp.nlp_match_result pm ON pm.request_id=prev.request_id AND pm.candidate_id=m.candidate_id AND pm.policy_status='ELIGIBLE'
+              WHERE prev.requester_id=req.requester_id AND prev.context_id=req.context_id
+                AND prev.created_at < req.created_at AND prev.created_at > req.created_at - interval '12 hours')
+        """;
+
+    // (member_id, connection_id): Commits accepted yesterday (local day) that the member
+    // hasn't confirmed or denied meeting. Both sides of each connection.
+    public const string MeetingsToConfirm = """
+        SELECT side.member_id, c.connection_id, c.connected_at
+        FROM social.connection c
+        JOIN social.connection_request r ON r.connection_request_id=c.accepted_request_id
+        JOIN event.event e ON e.event_id=r.context_id
+        CROSS JOIN LATERAL (VALUES (c.member_low_id, c.member_high_id), (c.member_high_id, c.member_low_id)) AS side(member_id, other_id)
+        WHERE c.status='ACTIVE' AND c.connected_at >= @morning_from AND c.connected_at < @morning_to
+          AND NOT EXISTS (
+              SELECT 1 FROM social.relationship_outcome o
+              JOIN social.relationship_outcome_party a ON a.relationship_outcome_pk=o.relationship_outcome_pk AND a.member_id=side.member_id
+              JOIN social.relationship_outcome_party b ON b.relationship_outcome_pk=o.relationship_outcome_pk AND b.member_id=side.other_id
+              WHERE o.outcome_type='MEETING')
+        """;
+
+    // Yesterday in local time (UTC+8), as UTC bounds for MeetingsToConfirm.
+    public static (DateTimeOffset From, DateTimeOffset To) Yesterday(DateTimeOffset now)
+    {
+        var localToday = now.ToOffset(ProductPush.LocalOffset).Date;
+        var to = new DateTimeOffset(localToday, ProductPush.LocalOffset);
+        return (to.AddDays(-1), to);
+    }
+
+    public static void AddMorningWindow(NpgsqlCommand command, DateTimeOffset now)
+    {
+        var (from, to) = Yesterday(now);
+        command.Parameters.Add("morning_from", NpgsqlDbType.TimestampTz).Value = from.UtcDateTime;
+        command.Parameters.Add("morning_to", NpgsqlDbType.TimestampTz).Value = to.UtcDateTime;
+    }
+}
+
 // Queues one notification through notification.try_enqueue, once per notification ID.
 internal static class NotificationQueue
 {
@@ -105,18 +152,88 @@ internal static class NotificationQueue
     private static void Add(NpgsqlCommand command,string name,string value) => command.Parameters.Add(name,NpgsqlDbType.Varchar).Value=value;
 }
 
-// Every minute: "starts in 30 min" and "happening now" pushes for members registered for an event.
-// Each member gets each one once per event; nothing is queued until the database has the PUSH policies.
-public sealed class EventReminderWorker(NpgsqlDataSource dataSource,TimeProvider timeProvider,ILogger<EventReminderWorker> logger) : BackgroundService
+// Every minute: event reminders ("starts in 30 min", "happening now"), "time to meet" after a Commit
+// agreed for in 10 minutes, and the morning "did you meet…?". Each goes out once; nothing is queued
+// until the database has the PUSH policy for it.
+public sealed class ScheduledPushWorker(NpgsqlDataSource dataSource,TimeProvider timeProvider,ILogger<ScheduledPushWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await QueueDueAsync(stoppingToken); }
+            try
+            {
+                await QueueDueAsync(stoppingToken);
+                await QueueMeetingTimeAsync(stoppingToken);
+                await QueueMorningConfirmAsync(stoppingToken);
+            }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception exception) { logger.LogError(exception,"Event reminder pass failed; the next pass retries."); }
+            catch (Exception exception) { logger.LogError(exception,"Scheduled push pass failed; the next pass retries."); }
             await Task.Delay(TimeSpan.FromMinutes(1),timeProvider,stoppingToken);
+        }
+    }
+
+    // "Time to meet": Commits agreed for "in 10 minutes", to both people, 10 minutes after Accept.
+    private async Task QueueMeetingTimeAsync(CancellationToken ct)
+    {
+        await using var connection=await dataSource.OpenConnectionAsync(ct);
+        var due=new List<(string MemberId,string ConnectionId)>();
+        await using (var command=new NpgsqlCommand("""
+            SELECT side.member_id, c.connection_id
+            FROM social.connection c
+            JOIN social.connection_request r ON r.connection_request_id=c.accepted_request_id
+            CROSS JOIN LATERAL (VALUES (c.member_low_id), (c.member_high_id)) AS side(member_id)
+            WHERE c.status='ACTIVE'
+              AND c.connected_at <= CURRENT_TIMESTAMP - @delay AND c.connected_at > CURRENT_TIMESTAMP - @delay - interval '10 minutes'
+              AND r.note LIKE 'olga-plan:v1|%' AND split_part(split_part(r.note, E'\n', 1), '|', 4)='IN_10_MIN'
+              AND NOT EXISTS (SELECT 1 FROM notification.notification n
+                              WHERE n.member_id=side.member_id AND n.resource_id=c.connection_id AND n.purpose_code=@purpose)
+            LIMIT 500
+            """,connection))
+        {
+            command.Parameters.Add("delay",NpgsqlDbType.Interval).Value=ProductPush.MeetingDelay;
+            command.Parameters.Add("purpose",NpgsqlDbType.Varchar).Value=ProductPush.MeetingTime;
+            await using var reader=await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) due.Add((reader.GetString(0),reader.GetString(1)));
+        }
+        foreach (var (memberId,connectionId) in due)
+            await TryQueueAsync(connection,ProductPush.MeetingTime,memberId,"CONNECTION",connectionId,$"meeting_time:{connectionId}:{memberId}",ct);
+    }
+
+    // "Did you meet…?": from 9am local, one push per member for yesterday's unconfirmed Commits.
+    private async Task QueueMorningConfirmAsync(CancellationToken ct)
+    {
+        var now=timeProvider.GetUtcNow();
+        if (now.ToOffset(ProductPush.LocalOffset).Hour is < ProductPush.MorningHour or >= ProductPush.MorningHour + 3) return;
+        await using var connection=await dataSource.OpenConnectionAsync(ct);
+        var due=new List<(string MemberId,string ConnectionId)>();
+        await using (var command=new NpgsqlCommand($"""
+            SELECT DISTINCT ON (due.member_id) due.member_id, due.connection_id
+            FROM ({PushSql.MeetingsToConfirm}) due
+            JOIN iam.member m ON m.member_id=due.member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL
+            ORDER BY due.member_id, due.connected_at DESC
+            LIMIT 500
+            """,connection))
+        {
+            PushSql.AddMorningWindow(command,now);
+            await using var reader=await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) due.Add((reader.GetString(0),reader.GetString(1)));
+        }
+        var day=PushSql.Yesterday(now).From.ToString("yyyy-MM-dd");
+        foreach (var (memberId,connectionId) in due)
+            await TryQueueAsync(connection,ProductPush.MeetingConfirm,memberId,"CONNECTION",connectionId,$"meeting_confirm:{day}:{memberId}",ct);
+    }
+
+    private async Task TryQueueAsync(NpgsqlConnection connection,string purpose,string memberId,string resourceType,string resourceId,string key,CancellationToken ct)
+    {
+        try
+        {
+            await NotificationQueue.EnqueueAsync(connection,NotificationQueue.StableId("not",key),memberId,purpose,"PUSH",resourceType,resourceId,key,
+                requireActiveMember:true,requirePolicy:true,ct);
+        }
+        catch (PostgresException exception)
+        {
+            logger.LogWarning("{Purpose} push for one member was not queued ({SqlState}).",purpose,exception.SqlState);
         }
     }
 
@@ -197,11 +314,11 @@ public sealed class ProductNotificationDeliveryWorker(
     {
         await using var connection=await dataSource.OpenConnectionAsync(ct);
         await using var transaction=await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted,ct);
-        string notificationId,purpose,resourceType,resourceId; short attemptCount,maxAttempts;
+        string notificationId,purpose,resourceType,resourceId,memberId; short attemptCount,maxAttempts;
         await using (var command=new NpgsqlCommand("""
             SELECT notification.notification_id,notification.purpose_code,
                    COALESCE(notification.resource_type,'RESOURCE'),COALESCE(notification.resource_id,notification.notification_id),
-                   notification.attempt_count,policy.max_attempts
+                   notification.attempt_count,policy.max_attempts,notification.member_id
             FROM notification.notification
             JOIN notification.notification_policy policy ON policy.notification_policy_id=notification.notification_policy_id
             WHERE notification.channel='PUSH' AND notification.status='PENDING'
@@ -215,7 +332,7 @@ public sealed class ProductNotificationDeliveryWorker(
         {
             await using var reader=await command.ExecuteReaderAsync(ct); if(!await reader.ReadAsync(ct)){await transaction.CommitAsync(ct);return null;}
             notificationId=reader.GetString(0);purpose=reader.GetString(1);resourceType=reader.GetString(2);resourceId=reader.GetString(3);
-            attemptCount=reader.GetInt16(4);maxAttempts=reader.GetInt16(5);
+            attemptCount=reader.GetInt16(4);maxAttempts=reader.GetInt16(5);memberId=reader.GetString(6);
         }
         var targets=new List<NotificationTarget>();
         await using (var command=new NpgsqlCommand("""
@@ -249,7 +366,7 @@ public sealed class ProductNotificationDeliveryWorker(
         await using (var update=new NpgsqlCommand("UPDATE notification.notification SET attempt_count=attempt_count+@count,updated_at=CURRENT_TIMESTAMP WHERE notification_id=@notification_id",connection,transaction))
         { update.Parameters.AddWithValue("count",(short)targets.Count);Add(update,"notification_id",notificationId);await update.ExecuteNonQueryAsync(ct); }
         await transaction.CommitAsync(ct);
-        return new(notificationId,purpose,resourceType,resourceId,maxAttempts,targets,attemptIds.ToDictionary(x=>x.TokenId,x=>x.AttemptId));
+        return new(notificationId,purpose,resourceType,resourceId,memberId,maxAttempts,targets,attemptIds.ToDictionary(x=>x.TokenId,x=>x.AttemptId));
     }
 
     private async Task DeliverAsync(NotificationWork work,CancellationToken ct)
@@ -310,19 +427,23 @@ public sealed class ProductNotificationDeliveryWorker(
     }
 
     // Names and the event behind one notification; empty when the resource is gone.
+    // Every query returns: member_id, member name, event_id, event name, venue, starts_at,
+    // request_id, conversation_id, count, Commit plan "when".
     private async Task<ProductPushFacts> FactsAsync(NotificationWork work,CancellationToken ct)
     {
+        const string plan="NULLIF(split_part(split_part(r.note, E'\\n', 1), '|', 4), '')";
         var sql=work.Purpose switch
         {
-            "CONNECTION_REQUEST" => """
-                SELECT r.sender_member_id, p.display_name, e.event_id, e.name, NULL::text, NULL::timestamptz, r.connection_request_id, NULL::text
+            "CONNECTION_REQUEST" => $"""
+                SELECT r.sender_member_id, p.display_name, e.event_id, e.name, NULL::text, NULL::timestamptz, r.connection_request_id, NULL::text, NULL::int, NULL::text
                 FROM social.connection_request r
                 LEFT JOIN core.member_profile p ON p.member_id=r.sender_member_id
                 LEFT JOIN event.event e ON e.event_id=r.context_id
                 WHERE r.connection_request_id=@id
                 """,
-            "CONNECTION_ACCEPTED" => """
-                SELECT r.recipient_member_id, p.display_name, e.event_id, e.name, NULL::text, NULL::timestamptz, r.connection_request_id, cv.conversation_id
+            "CONNECTION_ACCEPTED" => $"""
+                SELECT r.recipient_member_id, p.display_name, e.event_id, e.name, NULL::text, NULL::timestamptz, r.connection_request_id, cv.conversation_id, NULL::int,
+                       CASE WHEN r.note LIKE 'olga-plan:v1|%' THEN {plan} END
                 FROM social.connection c
                 JOIN social.connection_request r ON r.connection_request_id=c.accepted_request_id
                 LEFT JOIN core.member_profile p ON p.member_id=r.recipient_member_id
@@ -331,8 +452,28 @@ public sealed class ProductNotificationDeliveryWorker(
                 WHERE c.connection_id=@id
                 LIMIT 1
                 """,
+            ProductPush.MeetingTime or ProductPush.MeetingConfirm => $"""
+                SELECT other.member_id, p.display_name, e.event_id, e.name, NULL::text, NULL::timestamptz, r.connection_request_id, cv.conversation_id,
+                       {(work.Purpose==ProductPush.MeetingConfirm ? $"(SELECT count(*)::int FROM ({PushSql.MeetingsToConfirm}) due WHERE due.member_id=@member)" : "NULL::int")},
+                       NULL::text
+                FROM social.connection c
+                CROSS JOIN LATERAL (SELECT CASE WHEN c.member_low_id=@member THEN c.member_high_id ELSE c.member_low_id END AS member_id) other
+                JOIN social.connection_request r ON r.connection_request_id=c.accepted_request_id
+                LEFT JOIN core.member_profile p ON p.member_id=other.member_id
+                LEFT JOIN event.event e ON e.event_id=r.context_id
+                LEFT JOIN chat.conversation cv ON cv.connection_id=c.connection_id
+                WHERE c.connection_id=@id
+                LIMIT 1
+                """,
+            ProductPush.Match => $"""
+                SELECT NULL::text, NULL::text, e.event_id, e.name, NULL::text, NULL::timestamptz, NULL::text, NULL::text,
+                       ({PushSql.NewMatchCount}), NULL::text
+                FROM nlp.match_request req
+                LEFT JOIN event.event e ON e.event_id=req.context_id
+                WHERE req.request_id=@id
+                """,
             "HOSTED_EVENT_INVITATION" or "EVENT_CANCELLED" or "EVENT_DETAILS_CHANGED" or ProductPush.EventReminder or ProductPush.EventStarted => """
-                SELECT e.host_member_id, p.display_name, e.event_id, e.name, COALESCE(v.name, e.custom_venue_text), e.starts_at, NULL::text, NULL::text
+                SELECT e.host_member_id, p.display_name, e.event_id, e.name, COALESCE(v.name, e.custom_venue_text), e.starts_at, NULL::text, NULL::text, NULL::int, NULL::text
                 FROM event.event e
                 LEFT JOIN event.venue v ON v.venue_id=e.venue_id
                 LEFT JOIN core.member_profile p ON p.member_id=e.host_member_id
@@ -343,23 +484,30 @@ public sealed class ProductNotificationDeliveryWorker(
         if (sql is null) return new();
         await using var command=dataSource.CreateCommand(sql);
         Add(command,"id",work.ResourceId);
+        Add(command,"member",work.MemberId);
+        PushSql.AddMorningWindow(command,timeProvider.GetUtcNow());
+        command.Parameters.Add("min_score",NpgsqlDbType.Numeric).Value=ProductPush.MatchPushMinScore;
         await using var reader=await command.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return new();
         string? Get(int i) => reader.IsDBNull(i) ? null : reader.GetString(i);
-        var eventFacts=work.Purpose is not ("CONNECTION_REQUEST" or "CONNECTION_ACCEPTED");
+        // For event pushes the person is the host, named only on an invitation.
+        var person=work.Purpose is not ("HOSTED_EVENT_INVITATION" or "EVENT_CANCELLED" or "EVENT_DETAILS_CHANGED" or ProductPush.EventReminder or ProductPush.EventStarted)
+            || work.Purpose=="HOSTED_EVENT_INVITATION";
         return new(
-            MemberId: eventFacts && work.Purpose!="HOSTED_EVENT_INVITATION" ? null : Get(0),
-            MemberName: eventFacts && work.Purpose!="HOSTED_EVENT_INVITATION" ? null : Get(1),
+            MemberId: person ? Get(0) : null,
+            MemberName: person ? Get(1) : null,
             EventId: Get(2),
             EventName: Get(3),
             VenueName: Get(4),
             StartsAt: reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
             RequestId: Get(6),
-            ConversationId: Get(7));
+            ConversationId: Get(7),
+            Count: reader.IsDBNull(8) ? null : reader.GetInt32(8),
+            PlanWhen: Get(9));
     }
 
     private static void Add(NpgsqlCommand command,string name,string value)=>command.Parameters.Add(name,NpgsqlDbType.Varchar).Value=value;
     private sealed record NotificationTarget(long PushTokenId,string DeviceId,string Provider,byte[] TokenCiphertext);
-    private sealed record NotificationWork(string NotificationId,string Purpose,string ResourceType,string ResourceId,short MaxAttempts,
+    private sealed record NotificationWork(string NotificationId,string Purpose,string ResourceType,string ResourceId,string MemberId,short MaxAttempts,
         IReadOnlyList<NotificationTarget> Targets,IReadOnlyDictionary<long,long> AttemptIds);
 }

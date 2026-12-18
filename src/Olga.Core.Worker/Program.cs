@@ -82,7 +82,7 @@ if (pushEnabled)
     builder.Services.AddScoped<ChatPushDispatcher>();
     builder.Services.AddHostedService<PushNotificationWorker>();
     builder.Services.AddHostedService<ProductNotificationDeliveryWorker>();
-    builder.Services.AddHostedService<EventReminderWorker>();
+    builder.Services.AddHostedService<ScheduledPushWorker>();
 }
 builder.Services.AddSingleton<IOutboxEventPublisher>(sp =>
 {
