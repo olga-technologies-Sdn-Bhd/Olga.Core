@@ -61,11 +61,11 @@ public sealed class ProductPushTests
     public void Each_push_goes_to_its_android_channel_and_stacks_by_chat_or_event()
     {
         Assert.Equal(("messages", "chat:c1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "chat_message", ["conversation_id"] = "c1" }));
-        Assert.Equal(("commits", "connection_request:r1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "connection_request", ["request_id"] = "r1" }));
+        Assert.Equal(("commit_alerts", "connection_request:r1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "connection_request", ["request_id"] = "r1" }));
         Assert.Equal(("events", "event:e1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "event_reminder", ["event_id"] = "e1" }));
         Assert.Equal(("events", "event:e1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "hosted_event_invitation", ["resource_id"] = "e1" }));
-        Assert.Equal(("golive", "live:e1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "match", ["event_id"] = "e1" }));
-        Assert.Equal(("commits", "chat:c1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "meeting_time", ["conversation_id"] = "c1" }));
+        Assert.Equal(("golive_alerts", "live:e1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "match", ["event_id"] = "e1" }));
+        Assert.Equal(("commit_alerts", "chat:c1"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "meeting_time", ["conversation_id"] = "c1" }));
         Assert.Equal(("general", "sci_goal_milestone"), NotificationHubPushSender.Grouping(new Dictionary<string, string> { ["type"] = "sci_goal_milestone" }));
     }
 

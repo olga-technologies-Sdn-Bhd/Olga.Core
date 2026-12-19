@@ -125,7 +125,7 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogge
                     ["aps"] = new Dictionary<string, object>
                     {
                         ["alert"] = new { title = content.Title, body = content.Body },
-                        ["sound"] = "default",
+                        ["sound"] = Sound(channel),
                         ["thread-id"] = group
                     }
                 }), new Dictionary<string, string> { ["apns-push-type"] = "alert", ["apns-priority"] = "10" }),
@@ -157,8 +157,15 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogge
 
     private static string Type(PushContent content) => content.Data.TryGetValue("type", out var type) ? type : "unknown";
 
-    // The Android channel (created by the app: messages, commits, events, golive, general) and the
-    // group a notification belongs to.
+    // Commits, meetings and Go Live matches play Ol-ga's own sound. Android takes it from the channel
+    // (the app made these two with it, under new IDs: a channel's sound can't change once made);
+    // iOS from aps.sound, a file in the app bundle.
+    private const string Commits = "commit_alerts";
+    private const string GoLive = "golive_alerts";
+    public static string Sound(string channel) => channel is Commits or GoLive ? "olga_commit.caf" : "default";
+
+    // The Android channel (created by the app: messages, commit_alerts, golive_alerts, events, general)
+    // and the group a notification belongs to.
     public static (string Channel, string Group) Grouping(IReadOnlyDictionary<string, string> data)
     {
         var type = data.TryGetValue("type", out var t) ? t : "";
@@ -166,13 +173,13 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogge
         return type switch
         {
             "chat_message" => ("messages", $"chat:{Id("conversation_id") ?? "all"}"),
-            "match" => ("golive", $"live:{Id("event_id") ?? "anywhere"}"),
-            "meeting_time" => ("commits", $"chat:{Id("conversation_id") ?? Id("resource_id") ?? "all"}"),
-            "meeting_confirm" => ("commits", "meeting_confirm"),
-            "connection_request" or "connection_accepted" or "introduction_request" => ("commits", $"{type}:{Id("request_id") ?? Id("resource_id") ?? "all"}"),
+            "match" => (GoLive, $"live:{Id("event_id") ?? "anywhere"}"),
+            "meeting_time" => (Commits, $"chat:{Id("conversation_id") ?? Id("resource_id") ?? "all"}"),
+            "meeting_confirm" => (Commits, "meeting_confirm"),
+            "connection_request" or "connection_accepted" or "introduction_request" => (Commits, $"{type}:{Id("request_id") ?? Id("resource_id") ?? "all"}"),
             "hosted_event_invitation" => ("events", $"event:{Id("event_id") ?? Id("resource_id") ?? "all"}"),
             _ when type.StartsWith("event_", StringComparison.Ordinal) => ("events", $"event:{Id("event_id") ?? Id("resource_id") ?? "all"}"),
-            _ when type.StartsWith("live_", StringComparison.Ordinal) => ("golive", $"live:{Id("event_id") ?? "all"}"),
+            _ when type.StartsWith("live_", StringComparison.Ordinal) => (GoLive, $"live:{Id("event_id") ?? "all"}"),
             _ => ("general", type.Length > 0 ? type : "olga")
         };
     }
