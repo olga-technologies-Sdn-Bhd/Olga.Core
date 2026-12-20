@@ -10,6 +10,7 @@ public static class EventCheckIn
 {
     // Doors usually open before the start; check-in stays open until the event ends.
     public static readonly TimeSpan OpensBeforeStart = TimeSpan.FromHours(2);
+    public static readonly TimeSpan DeferredTicketLifetime = TimeSpan.FromHours(24);
 
     public static DateTimeOffset OpensAt(EventRecord evt) => evt.StartsAt - OpensBeforeStart;
 

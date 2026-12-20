@@ -201,6 +201,28 @@ public sealed class AdminEventServiceTests
         Assert.Equal(("EVENT_REGISTRATION_REQUIRED", 403), (stranger.Code, stranger.StatusCode));
     }
 
+    [Fact]
+    public async Task Deferred_ticket_checks_in_the_original_event_without_exposing_its_QR_token()
+    {
+        await using var db = Db();
+        var admin = await PilotEventAsync(db, DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddHours(3));
+        var core = new CoreService(db, Protector);
+        var qr = await admin.GetCheckInQrAsync("E", default);
+        var ticket = Assert.IsType<string>(Protector.CreateDeferredCheckInTicket("E", qr.Token));
+        Assert.Null(Protector.CreateDeferredCheckInTicket("F", qr.Token));
+        Assert.Equal("E", Protector.ResolveDeferredCheckInEventId(ticket));
+        Assert.Null(Protector.ResolveDeferredCheckInEventId((ticket[0] == 'A' ? "B" : "A") + ticket[1..]));
+
+        var wrongTicket = Protector.CreateDeferredCheckInTicket("F", Protector.EventCheckInToken("F"));
+        var error = await Assert.ThrowsAsync<DomainException>(() => core.CheckInAsync("A", "E", new("deferred:" + wrongTicket), default));
+        Assert.Equal("CHECK_IN_TOKEN_INVALID", error.Code);
+
+        var first = await core.CheckInAsync("A", "E", new("deferred:" + ticket), default);
+        var replay = await core.CheckInAsync("A", "E", new("deferred:" + ticket), default);
+        Assert.Equal(("CHECKED_IN", first.CheckedInAt), (replay.Status, replay.CheckedInAt));
+        Assert.Single(db.OutboxEvents, x => x.EventType == "EventRegistrationChanged.v1");
+    }
+
     [Theory]
     [InlineData(3, 6, "CHECK_IN_NOT_OPEN")]
     [InlineData(-6, -1, "CHECK_IN_CLOSED")]

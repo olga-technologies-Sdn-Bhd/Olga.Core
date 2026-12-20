@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
+using Olga.Core.Application;
 
 namespace Olga.Core.Api;
 
@@ -26,6 +27,9 @@ public sealed class InviteLinkOptions
     // check-in page when Ol-ga isn't installed. Not set: the older olga://check-in code.
     public string BaseUrl { get; set; } = "";
 }
+
+public sealed record DeferredCheckInRequest(string? EventId, string? Token);
+public sealed record DeferredCheckInTicketRequest(string? Ticket);
 
 public sealed class AndroidAppLink
 {
@@ -64,9 +68,53 @@ public static partial class InviteLinks
             document.getElementById("invalid").hidden = false; open.hidden = true; return;
           }
           var q = "check-in?event_id=" + e + "&token=" + t;
-          open.href = /Android/i.test(navigator.userAgent) && d.package
-            ? "intent://" + q + "#Intent;scheme=" + d.scheme + ";package=" + d.package + (d.play ? ";S.browser_fallback_url=" + encodeURIComponent(d.play) : "") + ";end"
-            : d.scheme + "://" + q;
+          var android = /Android/i.test(navigator.userAgent), play = document.getElementById("play"), apple = document.getElementById("apple");
+          function setOpen(store) {
+            open.href = android && d.package
+              ? "intent://" + q + "#Intent;scheme=" + d.scheme + ";package=" + d.package + (store ? ";S.browser_fallback_url=" + encodeURIComponent(store) : "") + ";end"
+              : d.scheme + "://" + q;
+          }
+          setOpen(d.play);
+          if (!play && !apple) return;
+          var ready = false;
+          if (android && play) {
+            open.setAttribute("aria-disabled", "true");
+            open.textContent = "Preparing check-in…";
+          }
+          var handoff = fetch("/v1/event-check-in-handoffs", {
+            method: "POST", credentials: "same-origin", headers: {
+              "Content-Type": "application/json", "Idempotency-Key": Array.from(crypto.getRandomValues(new Uint8Array(16)), function (n) { return n.toString(16).padStart(2, "0"); }).join("")
+            }, body: JSON.stringify({event_id: e, token: t})
+          }).then(function (r) { if (!r.ok) throw Error(); return r.json(); })
+            .then(function (r) {
+              if (!/^[A-Za-z0-9_-]{40,256}$/.test(r.ticket)) throw Error();
+              if (play) {
+                var store = new URL(d.play);
+                store.searchParams.set("referrer", "olga_check_in=" + r.ticket);
+                play.href = store.href; setOpen(store.href);
+              }
+              ready = true;
+              open.removeAttribute("aria-disabled"); open.textContent = "Open Ol-ga to check in";
+              return true;
+            }).catch(function () {
+              setOpen("");
+              open.removeAttribute("aria-disabled"); open.textContent = "Open Ol-ga to check in";
+              document.getElementById("handoff-error").hidden = false;
+              return false;
+            });
+          if (android && play) open.addEventListener("click", function (event) {
+            if (open.hasAttribute("aria-disabled")) event.preventDefault();
+          });
+          [play, apple].filter(Boolean).forEach(function (link) {
+            link.addEventListener("click", function (event) {
+              if (ready) return;
+              event.preventDefault();
+              handoff.then(function (ok) {
+                if (ok) location.href = link.href;
+                else document.getElementById("handoff-error").hidden = false;
+              });
+            });
+          });
         })();
         """;
 
@@ -80,7 +128,8 @@ public static partial class InviteLinks
         """;
 
     private static readonly string ContentSecurityPolicy = Csp(Script);
-    private static readonly string CheckInContentSecurityPolicy = Csp(CheckInScript);
+    private static readonly string CheckInContentSecurityPolicy = Csp(CheckInScript) + "; connect-src 'self'";
+    private const string HandoffCookie = "__Secure-olga-event-handoff";
 
     private static string Csp(string script) =>
         $"default-src 'none'; script-src '{Sha256(script)}'; style-src '{Sha256(Style)}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -98,6 +147,34 @@ public static partial class InviteLinks
             PageHeaders(context, ContentSecurityPolicy);
             return Results.Text(Page(options.Value), "text/html", Encoding.UTF8);
         }).ExcludeFromDescription();
+        // A first-party browser session retains the encrypted ticket for iOS.
+        app.MapPost("/v1/event-check-in-handoffs", (HttpContext context, DeferredCheckInRequest request, IIdentityProtector identity) =>
+        {
+            PageHeaders(context, CheckInContentSecurityPolicy);
+            var ticket = identity.CreateDeferredCheckInTicket(request.EventId ?? "", request.Token ?? "");
+            if (ticket is null) return Results.BadRequest();
+            context.Response.Cookies.Append(HandoffCookie, ticket, new CookieOptions
+            {
+                HttpOnly = true, Secure = true, SameSite = SameSiteMode.Lax,
+                Path = "/check-in-resume", MaxAge = EventCheckIn.DeferredTicketLifetime
+            });
+            return Results.Ok(new { ticket });
+        }).AllowAnonymous().ExcludeFromDescription();
+        app.MapPost("/v1/event-check-in-handoffs/resolve", (HttpContext context, DeferredCheckInTicketRequest request, IIdentityProtector identity) =>
+        {
+            PageHeaders(context, CheckInContentSecurityPolicy);
+            return identity.ResolveDeferredCheckInEventId(request.Ticket) is { } eventId ? Results.Ok(new { event_id = eventId }) : Results.NotFound();
+        }).AllowAnonymous().ExcludeFromDescription();
+        app.MapGet("/check-in-resume", (HttpContext context, IOptions<InviteLinkOptions> options, IIdentityProtector identity) =>
+        {
+            PageHeaders(context, CheckInContentSecurityPolicy);
+            var scheme = options.Value.Scheme;
+            if (!SchemePattern().IsMatch(scheme)) return Results.NotFound();
+            var ticket = context.Request.Cookies[HandoffCookie];
+            var valid = identity.ResolveDeferredCheckInEventId(ticket) is not null;
+            return Results.Redirect($"{scheme}://deferred-check-in#{(valid ? ticket : "")}");
+        }).AllowAnonymous().ExcludeFromDescription();
+
         // The event id is read by the page's script; the response never depends on it.
         app.MapGet($"{CheckInPath}/{{eventId}}", (HttpContext context, IOptions<InviteLinkOptions> options) =>
         {
@@ -198,8 +275,8 @@ public static partial class InviteLinks
         var package = PackagePattern().IsMatch(options.AndroidPackage) ? options.AndroidPackage : "";
         var play = IsHttps(options.PlayStoreUrl) ? options.PlayStoreUrl : "";
         var stores = new StringBuilder();
-        if (play.Length > 0) stores.Append($"""<a class="btn alt" href="{Html(play)}">Get Ol-ga on Google Play</a>""");
-        if (IsHttps(options.AppStoreUrl)) stores.Append($"""<a class="btn alt" href="{Html(options.AppStoreUrl)}">Get Ol-ga on the App Store</a>""");
+        if (play.Length > 0) stores.Append($"""<a id="play" class="btn alt" href="{Html(play)}">Get Ol-ga on Google Play</a>""");
+        if (IsHttps(options.AppStoreUrl)) stores.Append($"""<a id="apple" class="btn alt" href="{Html(options.AppStoreUrl)}">Get Ol-ga on the App Store</a>""");
         return $"""
             <!doctype html>
             <html lang="en">
@@ -217,7 +294,8 @@ public static partial class InviteLinks
             <p id="invalid" hidden>This check-in code isn't complete. Scan the code at the venue again.</p>
             <a id="open" class="btn" href="#">Open Ol-ga to check in</a>
             {stores}
-            <p>New to Ol-ga? Get the app and sign up. Then scan this code again: you can register and check in in one step.</p>
+            <p id="handoff-error" hidden>Could not save your check-in. Reload this page and try again.</p>
+            <p>New to Ol-ga? Install the app and sign up. Your check-in will resume after sign-in. On iPhone, allow Ol-ga to recover your check-in when prompted. If you decline, return to this page and tap Open Ol-ga.</p>
             </main>
             <script>{CheckInScript}</script>
             </body>

@@ -13,6 +13,16 @@ public sealed class AesIdentityProtector(byte[] masterKey) : IIdentityProtector
     private readonly byte[] encryptionKey = DeriveKey(masterKey, "olga:identity:encryption:v1");
     private readonly byte[] lookupKey = DeriveKey(masterKey, "olga:identity:lookup:v1");
     private readonly byte[] checkInKey = DeriveKey(masterKey, "olga:event-check-in:v1");
+    private readonly DeferredCheckInTickets deferredCheckIn = new(masterKey);
+
+    public string? CreateDeferredCheckInTicket(string eventId, string token)
+    {
+        if (token.Length > 64 || !CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(token), Encoding.UTF8.GetBytes(EventCheckInToken(eventId)))) return null;
+        return deferredCheckIn.Issue(eventId);
+    }
+
+    public string? ResolveDeferredCheckInEventId(string? ticket) => deferredCheckIn.Resolve(ticket);
 
     public ProtectedIdentity ProtectEmail(string memberId, string value, bool isPrimary)
     {

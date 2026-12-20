@@ -208,6 +208,8 @@ public interface IIdentityProtector
     string CreateInvitationToken(string ownerMemberId, string batchId, string linkId, string idempotencyKey);
     // The secret half of an event's venue QR code; only the server can make or check it.
     string EventCheckInToken(string eventId);
+    string? CreateDeferredCheckInTicket(string eventId, string token);
+    string? ResolveDeferredCheckInEventId(string? ticket);
     // SubjectHash is the token's keyed fingerprint; DisplayHint is empty.
     ProtectedIdentity ProtectPushToken(string deviceId, string provider, string token);
     string Unprotect(string memberId, string provider, byte[] ciphertext);
@@ -1121,8 +1123,12 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var evt = FindEventFor(memberId, eventId);
         EnsureNotDeletionPending(memberId);
         var expected = System.Text.Encoding.UTF8.GetBytes(identityProtector.EventCheckInToken(evt.EventId));
-        var given = System.Text.Encoding.UTF8.GetBytes(request.Token?.Trim() ?? "");
-        if (!System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expected, given)) throw new DomainException("CHECK_IN_TOKEN_INVALID");
+        var token = request.Token?.Trim() ?? "";
+        var given = System.Text.Encoding.UTF8.GetBytes(token);
+        var valid = System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expected, given)
+            || (token.StartsWith("deferred:", StringComparison.Ordinal)
+                && identityProtector.ResolveDeferredCheckInEventId(token["deferred:".Length..]) == evt.EventId);
+        if (!valid) throw new DomainException("CHECK_IN_TOKEN_INVALID");
         var row = store.Registrations.SingleOrDefault(x => x.EventId == eventId && x.MemberId == memberId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"))
             ?? throw new DomainException("EVENT_REGISTRATION_REQUIRED", 403);
         if (row.Status == "CHECKED_IN") return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);

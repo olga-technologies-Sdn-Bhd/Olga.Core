@@ -1,4 +1,8 @@
 using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Olga.Core.Application;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -120,6 +124,50 @@ public sealed class InviteLinkTests(WebApplicationFactory<Program> factory) : IC
         var script = Regex.Match(html, "<script>(.*?)</script>", RegexOptions.Singleline).Groups[1].Value;
         var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(script)));
         Assert.Contains($"script-src 'sha256-{hash}'", one.Headers.GetValues("Content-Security-Policy").Single());
+    }
+
+    [Fact]
+    public async Task Install_handoff_recovers_from_secure_browser_cookie_and_only_resolves_the_event_id()
+    {
+        using var host = factory.WithWebHostBuilder(builder =>
+        {
+            builder.UseEnvironment("Testing");
+            builder.ConfigureAppConfiguration((_, config) => config.AddInMemoryCollection(DevSettings));
+        });
+        using var client = host.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false
+        });
+        var identity = host.Services.GetRequiredService<IIdentityProtector>();
+        var venueToken = identity.EventCheckInToken("evt_1");
+        using var issue = new HttpRequestMessage(HttpMethod.Post, "/v1/event-check-in-handoffs")
+        {
+            Content = JsonContent.Create(new { event_id = "evt_1", token = venueToken })
+        };
+        issue.Headers.Add("Idempotency-Key", "issue-test");
+        using var issued = await client.SendAsync(issue);
+        Assert.Equal(HttpStatusCode.OK, issued.StatusCode);
+        var ticket = Assert.IsType<string>((await issued.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetString());
+        var cookie = Assert.Single(issued.Headers.GetValues("Set-Cookie"));
+        Assert.Contains("httponly", cookie, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("secure", cookie, StringComparison.OrdinalIgnoreCase);
+
+        using var recover = new HttpRequestMessage(HttpMethod.Get, "/check-in-resume");
+        recover.Headers.Add("Cookie", "__Secure-olga-event-handoff=" + ticket);
+        using var resumed = await client.SendAsync(recover);
+        Assert.Equal(HttpStatusCode.Redirect, resumed.StatusCode);
+        Assert.Equal("olgaapp-dev://deferred-check-in#" + ticket, resumed.Headers.Location!.OriginalString);
+
+        using var resolve = new HttpRequestMessage(HttpMethod.Post, "/v1/event-check-in-handoffs/resolve")
+        {
+            Content = JsonContent.Create(new { ticket })
+        };
+        resolve.Headers.Add("Idempotency-Key", "resolve-test");
+        using var resolved = await client.SendAsync(resolve);
+        Assert.Equal(HttpStatusCode.OK, resolved.StatusCode);
+        var context = await resolved.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("evt_1", context.GetProperty("event_id").GetString());
+        Assert.False(context.TryGetProperty("token", out _));
     }
 
     [Theory]
