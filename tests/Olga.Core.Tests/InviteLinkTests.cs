@@ -42,7 +42,7 @@ public sealed class InviteLinkTests(WebApplicationFactory<Program> factory) : IC
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
         Assert.Equal(
-            """{"applinks":{"details":[{"appIDs":["Y3X4KPFWM9.com.olga.dev.connect"],"components":[{"/":"/i","#":"*"},{"/":"/i/*"}]}]}}""",
+            """{"applinks":{"details":[{"appIDs":["Y3X4KPFWM9.com.olga.dev.connect"],"components":[{"/":"/i","#":"*"},{"/":"/i/*"},{"/":"/c/*"}]}]}}""",
             await response.Content.ReadAsStringAsync());
     }
 
@@ -100,6 +100,37 @@ public sealed class InviteLinkTests(WebApplicationFactory<Program> factory) : IC
 
         Assert.Contains("data-scheme=\"\"", html);
         Assert.Contains("data-package=\"\"", html);
+    }
+
+    [Fact]
+    public async Task Check_in_page_is_static_html_that_opens_the_app_or_the_store()
+    {
+        using var one = await GetAsync("/c/evt_1", DevSettings);
+        using var other = await GetAsync("/c/evt_2?token=abc", DevSettings, forwardedProto: "https");
+        var html = await one.Content.ReadAsStringAsync();
+
+        Assert.Equal(HttpStatusCode.OK, one.StatusCode);
+        Assert.Equal("text/html", one.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(html, await other.Content.ReadAsStringAsync());
+        Assert.DoesNotContain("evt_1", html);
+        Assert.Contains("data-scheme=\"olgaapp-dev\"", html);
+        Assert.Contains("data-play=\"https://play.google.com/store/apps/details?id=com.olga.connect.dev\"", html);
+        Assert.Contains("S.browser_fallback_url", html);
+        Assert.Equal("no-referrer", one.Headers.GetValues("Referrer-Policy").Single());
+        var script = Regex.Match(html, "<script>(.*?)</script>", RegexOptions.Singleline).Groups[1].Value;
+        var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(script)));
+        Assert.Contains($"script-src 'sha256-{hash}'", one.Headers.GetValues("Content-Security-Policy").Single());
+    }
+
+    [Theory]
+    [InlineData("https://api.example.com", "evt_1", "https://api.example.com/c/evt_1#TOKEN")]
+    [InlineData("https://api.example.com/", "evt_1", "https://api.example.com/c/evt_1#TOKEN")]
+    [InlineData("", "evt_1", "olga://fallback")]
+    [InlineData("http://api.example.com", "evt_1", "olga://fallback")]
+    [InlineData("https://api.example.com", "evt/1", "olga://fallback")]
+    public void Check_in_QR_is_the_https_link_only_when_a_base_url_is_set(string baseUrl, string eventId, string expected)
+    {
+        Assert.Equal(expected, Olga.Core.Api.InviteLinks.CheckInQrPayload(new() { BaseUrl = baseUrl }, eventId, "TOKEN", "olga://fallback"));
     }
 
     private async Task<HttpResponseMessage> GetAsync(string path, Dictionary<string, string?> settings, string? forwardedProto = null)
