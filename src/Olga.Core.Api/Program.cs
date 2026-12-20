@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Azure.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
@@ -907,11 +908,12 @@ communityAdminV1.MapGet("/events/{eventId}/live-sessions", async (string communi
 communityAdminV1.MapGet("/events/{eventId}/report", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
     Results.Ok(await s.GetReportAsync(communityId, eventId, ct)))
     .WithName("AdminGetCommunityEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);
-communityAdminV1.MapGet("/events/{eventId}/check-in-qr", async (HttpContext c, string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
+communityAdminV1.MapGet("/events/{eventId}/check-in-qr", async (HttpContext c, string communityId, string eventId, IAdminEventService s, IOptions<InviteLinkOptions> links, CancellationToken ct) =>
 {
     c.Response.Headers.CacheControl = "no-store";
     var code = await s.GetCommunityCheckInQrAsync(communityId, eventId, ct);
-    var png = QRCoder.PngByteQRCodeHelper.GetQRCode(code.QrPayload, QRCoder.QRCodeGenerator.ECCLevel.Q, 8);
+    var payload = InviteLinks.CheckInQrPayload(links.Value, code.EventId, code.Token, code.QrPayload);
+    var png = QRCoder.PngByteQRCodeHelper.GetQRCode(payload, QRCoder.QRCodeGenerator.ECCLevel.Q, 8);
     return Results.Ok(new AdminEventCheckInCodeResponse(Convert.ToBase64String(png), code.OpensAt, code.ClosesAt));
 }).WithName("AdminGetCommunityCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInCodeResponse>(200);
 communityAdminV1.MapGet("/events/{eventId}/report.csv", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
@@ -927,7 +929,11 @@ legacyEventAdminV1.AddEndpointFilter(async (invocation, next) =>
         .RequireCommunityAsync(http.User, AdminEventService.LegacyEventCommunityId, http.RequestAborted);
     return await next(invocation);
 });
-legacyEventAdminV1.MapGet("/check-in-qr", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetCheckInQrAsync(eventId, ct)))
+legacyEventAdminV1.MapGet("/check-in-qr", async (string eventId, IAdminEventService s, IOptions<InviteLinkOptions> links, CancellationToken ct) =>
+{
+    var code = await s.GetCheckInQrAsync(eventId, ct);
+    return Results.Ok(code with { QrPayload = InviteLinks.CheckInQrPayload(links.Value, code.EventId, code.Token, code.QrPayload) });
+})
     .WithName("AdminGetEventCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInQrResponse>(200).Produces<ApiError>(404);
 legacyEventAdminV1.MapGet("/report", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetReportAsync(eventId, ct)))
     .WithName("AdminGetEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);
