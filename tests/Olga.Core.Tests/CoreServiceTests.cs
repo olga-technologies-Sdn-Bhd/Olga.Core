@@ -1067,6 +1067,48 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Connected_members_can_accept_another_commit_and_continue_the_same_chat()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var first = await service.CreateConnectionRequestAsync("A", Commit("B"), "repeat-create-first", default);
+        var connected = (await service.DecideConnectionRequestAsync("B", first.RequestId, new("ACCEPT"), "repeat-accept-first", default))!;
+        await service.SendMessageAsync("A", connected.ConversationId, new("repeat-message-1", "See you again"), "repeat-send-1", default);
+
+        var next = await service.CreateConnectionRequestAsync("A", Commit("B", "NEXT_BREAK"), "repeat-create-next", default);
+        Assert.NotEqual(first.RequestId, next.RequestId);
+        Assert.True((await service.GetConversationAsync("B", connected.ConversationId, default)).CanSend);
+        await service.SendMessageAsync("B", connected.ConversationId, new("repeat-message-2", "Sounds good"), "repeat-send-2", default);
+        var accepted = await service.DecideConnectionRequestAsync("B", next.RequestId, new("ACCEPT"), "repeat-accept-next", default);
+        await AssertCode("COMMIT_NOT_PENDING", 409, () => service.DecideConnectionRequestAsync("B", next.RequestId, new("ACCEPT"), "repeat-accept-next", default));
+        Assert.Equal(connected.ConnectionId, accepted!.ConnectionId);
+        Assert.Equal(connected.ConversationId, accepted.ConversationId);
+        Assert.Equal(first.RequestId, Assert.Single(db.SocialConnections).AcceptedRequestId);
+        Assert.Single(db.ChatConversations);
+        Assert.Equal(2, db.ConversationParticipants.Count());
+        Assert.Equal(connected.ConnectionId, db.SocialConnectionRequests.Single(x => x.RequestId == next.RequestId).RepeatConnectionId);
+        Assert.All(await service.GetOutgoingCommitsAsync("A", "E", default), x => Assert.Equal(connected.ConversationId, x.ConversationId));
+        Assert.Equal("NEXT_BREAK", (await service.GetConversationAsync("A", connected.ConversationId, default)).Plan?.When);
+        Assert.Single(db.OutboxEvents.Where(x => x.EventType == "ConnectionAccepted.v1"));
+        Assert.Single(db.OutboxEvents.Where(x => x.EventType == "CommitAccepted.v1"));
+
+        var declined = await service.CreateConnectionRequestAsync("A", Commit("B", "AFTER_SESSION"), "repeat-create-decline", default);
+        Assert.Null(await service.DecideConnectionRequestAsync("B", declined.RequestId, new("DECLINE"), "repeat-decline", default));
+        await service.SendMessageAsync("A", connected.ConversationId, new("repeat-message-3", "Another time"), "repeat-send-3", default);
+        Assert.Equal(3, (await service.GetMessagesAsync("B", connected.ConversationId, 0, 20, default)).Count);
+        Assert.Equal("NEXT_BREAK", (await service.GetConversationAsync("B", connected.ConversationId, default)).Plan?.When);
+        Assert.Single(await service.GetConnectionsAsync("A", default));
+        await AssertCode("CONNECTION_EXISTS", 409, () => service.CreateConnectionRequestAsync("A", new("B"), "repeat-general", default));
+
+        db.EventRecords.Single().Status = "COMPLETED";
+        db.LiveModeSessions.Single().ActiveUntil = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
+        Assert.True((await service.GetConversationAsync("B", connected.ConversationId, default)).CanSend);
+        await service.SendMessageAsync("B", connected.ConversationId, new("repeat-message-4", "Let's meet at the next event"), "repeat-send-4", default);
+        Assert.Equal(4, (await service.GetMessagesAsync("A", connected.ConversationId, 0, 20, default)).Count);
+    }
+
+    [Fact]
     public async Task Admin_lists_who_is_live_and_can_end_a_session_like_the_member_would()
     {
         await using var db = Db(); SeedMembersAndEvent(db);

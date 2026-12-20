@@ -370,6 +370,7 @@ public sealed class ConnectionRequest
     public string SenderMemberId { get; set; } = "";
     public string RecipientMemberId { get; set; } = "";
     public string? ContextId { get; set; }
+    public string? RepeatConnectionId { get; set; }
     public long? MatchResultId { get; set; }
     public string? Note { get; set; }
     public string Status { get; set; } = "PENDING";

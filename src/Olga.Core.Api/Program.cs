@@ -363,8 +363,8 @@ memberV1.MapPost("/invite-batches", async (HttpContext c, InviteBatchCreateReque
 memberV1.MapPost("/invitations/{token}/accept", async (HttpContext c, string token, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.AcceptInvitationAsync(Member(c), token, Idempotency(c), ct)))
     .WithName("AcceptInvitation").WithTags("Social capital").Produces<InvitationAcceptResponse>(200);
-memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
-    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct)))
+memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, string? band, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct, band)))
     .WithName("GetSocialCapitalIndex").WithTags("Social capital").Produces<SciContactPage>(200);
 memberV1.MapGet("/sci/summary", async (HttpContext c, ISocialCapitalService s, CancellationToken ct) =>
 {
@@ -394,6 +394,25 @@ memberV1.MapPut("/me/field-visibility/{fieldCode}", async (HttpContext c, string
 memberV1.MapGet("/notifications",async(HttpContext c,string? cursor,int? limit,ISocialCapitalService s,CancellationToken ct)=>
     Results.Ok(await s.GetInAppNotificationsAsync(Member(c),cursor,limit??20,ct)))
     .WithName("GetInAppNotifications").WithTags("Notifications").Produces<InAppNotificationPage>(200);
+memberV1.MapGet("/meeting-confirmations", async (HttpContext c, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetInteractionsAsync(Member(c), null, true, cursor, limit ?? 20, ct)))
+    .WithName("ListPendingMeetingConfirmations").WithTags("Social capital").Produces<RelationshipInteractionPage>(200);
+memberV1.MapGet("/meeting-confirmations/{commitId}", async (HttpContext c, string commitId, ISocialCapitalService s, CancellationToken ct) =>
+{
+    var value = await s.GetMeetingAsync(Member(c), commitId, ct);
+    if (value.ETag is not null) c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("GetMeetingConfirmation").WithTags("Social capital").Produces<RelationshipInteractionResponse>(200).Produces<ApiError>(404);
+memberV1.MapPost("/meeting-confirmations/{commitId}/responses", async (HttpContext c, string commitId, MeetingResponseRequest body, ISocialCapitalService s, CancellationToken ct) =>
+{
+    var value = await s.RespondToMeetingAsync(Member(c), commitId, body, Idempotency(c), ct);
+    if (value.ETag is not null) c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("RespondToMeeting").WithTags("Social capital").Produces<RelationshipInteractionResponse>(200)
+    .Produces<ApiError>(400).Produces<ApiError>(404).Produces<ApiError>(409);
+memberV1.MapGet("/contacts/{contactMemberId}/interactions", async (HttpContext c, string contactMemberId, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetInteractionsAsync(Member(c), contactMemberId, false, cursor, limit ?? 20, ct)))
+    .WithName("ListContactInteractions").WithTags("Social capital").Produces<RelationshipInteractionPage>(200);
 memberV1.MapPost("/relationship-outcomes", async (HttpContext c, RelationshipOutcomeCreateRequest body, ISocialCapitalService s, CancellationToken ct) =>
 {
     var value = await s.CreateOutcomeAsync(Member(c), body, Idempotency(c), ct); c.Response.Headers.ETag = value.ETag;

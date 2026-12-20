@@ -1264,7 +1264,6 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (!store.LiveSessions.Any(x => x.EventId == evt.EventId && x.MemberId == senderId && x.Status == "ACTIVE" && x.ActiveUntil > now))
             throw new DomainException("COMMIT_SENDER_NOT_LIVE", 403);
         if (!IsAttending(evt.EventId, request.RecipientMemberId)) throw new DomainException("EVENT_REGISTRATION_REQUIRED", 403);
-        if (IsConnected(senderId, request.RecipientMemberId)) throw new DomainException("CONNECTION_EXISTS", 409);
 
         var toRecipient = store.ConnectionRequests.Where(x => x.SenderMemberId == senderId && x.RecipientMemberId == request.RecipientMemberId).ToArray();
         // A declined Commit still counts as sent until it expires, so the sender can't tell.
@@ -1337,10 +1336,12 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var events = CommitEvents(rows);
         var profiles = ActiveProfiles(rows.Select(x => x.RecipientMemberId));
         var acceptedIds = rows.Where(x => x.Status == "ACCEPTED").Select(x => x.RequestId).ToArray();
-        var conversations = (from connection in store.Connections
+        var conversations = (from request in store.ConnectionRequests
+                             from connection in store.Connections
                              join conversation in store.Conversations on connection.ConnectionId equals conversation.ConnectionId
-                             where acceptedIds.Contains(connection.AcceptedRequestId)
-                             select new { connection.AcceptedRequestId, conversation.ConversationId }).ToDictionary(x => x.AcceptedRequestId, x => x.ConversationId);
+                             where acceptedIds.Contains(request.RequestId)
+                               && (connection.AcceptedRequestId == request.RequestId || connection.ConnectionId == request.RepeatConnectionId)
+                             select new { request.RequestId, conversation.ConversationId }).ToDictionary(x => x.RequestId, x => x.ConversationId);
 
         IReadOnlyList<OutgoingCommitResponse> result = rows.Select(x =>
         {
@@ -1400,8 +1401,31 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
                 Hash(requestId, memberId, request.Decision), contacts, ct);
             return new(saved.ConnectionId, row.SenderMemberId, "ACTIVE", saved.ConversationId);
         }
-        row.Status = "ACCEPTED";
         var pair = Pair(row.SenderMemberId, row.RecipientMemberId);
+        var existingConnection = store.Connections.SingleOrDefault(x => x.MemberLowId == pair.Low && x.MemberHighId == pair.High);
+        if (existingConnection is not null)
+        {
+            if (existingConnection.Status != "ACTIVE" || row.ContextId is null || !store.Events.Any(x => x.EventId == row.ContextId))
+                throw new DomainException("CONNECTION_EXISTS", 409);
+            var existingConversation = store.Conversations.SingleOrDefault(x => x.ConnectionId == existingConnection.ConnectionId)
+                ?? throw new DomainException("CONNECTION_NOT_ALLOWED", 409);
+            row.Status = "ACCEPTED";
+            row.RespondedAt = DateTimeOffset.UtcNow;
+            row.UpdatedAt = row.RespondedAt.Value;
+            row.RepeatConnectionId = existingConnection.ConnectionId;
+            existingConversation.UpdatedAt = row.RespondedAt.Value;
+            existingConversation.RowVersion++;
+            foreach (var id in new[] { row.SenderMemberId, row.RecipientMemberId })
+            {
+                AddChange(id, "CONNECTION_REQUEST", row.RequestId, "UPSERT", new { request_id = row.RequestId, row.Status, conversation_id = existingConversation.ConversationId });
+                AddChange(id, "CONVERSATION", existingConversation.ConversationId, "UPSERT", new { conversation_id = existingConversation.ConversationId, connection_id = existingConnection.ConnectionId });
+            }
+            AddOutbox("CONNECTION_REQUEST", row.RequestId, "CommitAccepted.v1", new { request_id = row.RequestId, sender_member_id = row.SenderMemberId,
+                recipient_member_id = row.RecipientMemberId, connection_id = existingConnection.ConnectionId, conversation_id = existingConversation.ConversationId });
+            await store.SaveAsync(ct);
+            return new(existingConnection.ConnectionId, row.SenderMemberId, "ACTIVE", existingConversation.ConversationId);
+        }
+        row.Status = "ACCEPTED";
         row.RespondedAt = DateTimeOffset.UtcNow;
         var connection = new Connection { MemberLowId = pair.Low, MemberHighId = pair.High, AcceptedRequestId = row.RequestId };
         var conversation = new Conversation { ConnectionId = connection.ConnectionId };
@@ -2123,8 +2147,13 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var mutedUntil = store.ConversationParticipants
             .Where(x => conversationIds.Contains(x.ConversationId) && x.MemberId == memberId && x.MutedUntil > now)
             .ToDictionary(x => x.ConversationId, x => x.MutedUntil);
-        var requestIds = connections.Select(x => x.AcceptedRequestId).ToArray();
-        var plans = store.ConnectionRequests.Where(x => requestIds.Contains(x.RequestId) && x.ContextId != null).AsEnumerable().ToDictionary(x => x.RequestId, PlanOf);
+        var originalRequests = connections.ToDictionary(x => x.AcceptedRequestId, x => x.ConnectionId);
+        var requestIds = originalRequests.Keys.ToArray();
+        var plans = store.ConnectionRequests.Where(x => x.Status == "ACCEPTED" && x.ContextId != null
+            && (requestIds.Contains(x.RequestId) || (x.RepeatConnectionId != null && connectionIds.Contains(x.RepeatConnectionId))))
+            .AsEnumerable().GroupBy(x => x.RepeatConnectionId ?? originalRequests[x.RequestId])
+            .ToDictionary(x => x.Key, x => PlanOf(x.OrderByDescending(r => r.RespondedAt ?? r.CreatedAt)
+                .ThenByDescending(r => r.CreatedAt).ThenByDescending(r => r.RequestId, StringComparer.Ordinal).First()));
         // Receipts on my messages can only come from the other member. Read marks everything up to a message,
         // so the highest receipted sequence is a watermark for the whole conversation.
         var myReceipts = from m in store.Messages
@@ -2145,7 +2174,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var last = lastMessages.GetValueOrDefault(c.ConversationId);
             return new ConversationResponse(c.ConversationId, c.ConnectionId, c.Status, otherId, profile?.DisplayName, profile?.Headline, profile?.Sector,
                 last is null ? null : Map(last, lastAttachments), unread.GetValueOrDefault(c.ConversationId), last?.CreatedAt ?? c.CreatedAt,
-                c.Status == "ACTIVE" && connection.Status == "ACTIVE" && !blocked.Contains(otherId), mutedUntil.GetValueOrDefault(c.ConversationId), plans.GetValueOrDefault(connection.AcceptedRequestId),
+                c.Status == "ACTIVE" && connection.Status == "ACTIVE" && !blocked.Contains(otherId), mutedUntil.GetValueOrDefault(c.ConversationId), plans.GetValueOrDefault(connection.ConnectionId),
                 deliveredThrough.GetValueOrDefault(c.ConversationId), readThrough.GetValueOrDefault(c.ConversationId));
         }).ToArray();
     }

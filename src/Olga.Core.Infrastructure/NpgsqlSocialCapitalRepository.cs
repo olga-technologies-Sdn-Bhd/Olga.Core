@@ -10,8 +10,17 @@ using Olga.Core.Domain;
 
 namespace Olga.Core.Infrastructure;
 
-public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, IIdentityProtector identityProtector) : ISocialCapitalRepository
+public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalRepository
 {
+    private readonly NpgsqlDataSource dataSource;
+    private readonly IIdentityProtector identityProtector;
+
+    public NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, IIdentityProtector identityProtector)
+    {
+        this.dataSource = dataSource;
+        this.identityProtector = identityProtector;
+    }
+
     public async Task<VentureResponse> CreateVentureAsync(string ownerMemberId, VentureCreateRequest request, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
@@ -315,23 +324,60 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
     private static string ConnectedLabel(string label, string? displayName) =>
         label == ConnectedPlaceholderLabel && !string.IsNullOrWhiteSpace(displayName) ? displayName.Trim() : label;
 
-    public async Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
+    // Imported contacts without a usable embedding have no scored projection yet. They
+    // still belong in the Repository, with no score and no contribution to SCI or Waitlist.
+    private const string UnscoredSciLinks = """
+        FROM social.contact_link l
+        JOIN social.contact_record r ON r.contact_record_pk=l.contact_record_pk
+        WHERE l.owner_member_id=@owner_member_id AND l.lifecycle_state<>'REMOVED' AND r.status='ACTIVE'
+          AND (l.lifecycle_state='CONNECTED' OR r.expires_at IS NULL OR r.expires_at>CURRENT_TIMESTAMP)
+          AND NOT EXISTS (SELECT 1 FROM social.sci_contact_projection p WHERE p.contact_link_pk=l.contact_link_pk AND p.owner_member_id=l.owner_member_id)
+          AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+              AND ((b.blocker_member_id=l.owner_member_id AND b.blocked_member_id=l.contact_member_id)
+                OR (b.blocker_member_id=l.contact_member_id AND b.blocked_member_id=l.owner_member_id)))
+        """;
+
+    public async Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null)
     {
         var (afterScore, afterProjectionId) = DecodeSciCursor(cursor);
-        await using var command = dataSource.CreateCommand("""
+        await using var command = dataSource.CreateCommand($"""
+            WITH contacts AS (
+                SELECT owner_member_id,projection_id,link_id,contact_member_id,contact_record_id,label_ciphertext,
+                       lifecycle_state,match_score,band,is_estimated,counts_in_sci,counts_in_potential,projection_state,
+                       frozen_at,freeze_reason,layer_code,layer_ordinal,outcome_points,tie_strength,reason_code,
+                       scorer_version,scoring_config_id,score_calculated_at,last_activity_at,projection_version,as_of,row_version
+                FROM social.vw_sci_contact_v2 WHERE owner_member_id=@owner_member_id
+                UNION ALL
+                SELECT l.owner_member_id,'scp_'||substr(md5(l.owner_member_id||':'||l.link_id),1,32),l.link_id,l.contact_member_id,
+                       r.contact_record_id,r.label_ciphertext,l.lifecycle_state,NULL::smallint,'REPOSITORY',
+                       l.lifecycle_state<>'CONNECTED',false,false,'ACTIVE',NULL::timestamptz,NULL::varchar,NULL::varchar,
+                       NULL::smallint,0::numeric,0::numeric,'AWAITING_SCORE',NULL::varchar,NULL::varchar,NULL::timestamptz,
+                       NULL::timestamptz,0::bigint,l.updated_at,l.row_version
+                {UnscoredSciLinks}
+            )
             SELECT v.projection_id, v.link_id, v.contact_member_id, v.contact_record_id, v.label_ciphertext,
                    v.lifecycle_state, v.match_score, v.band, v.is_estimated, v.counts_in_sci, v.counts_in_potential,
                    v.projection_state, v.frozen_at, v.freeze_reason, v.layer_code, v.layer_ordinal, v.outcome_points,
                    v.tie_strength, v.reason_code, v.scorer_version, v.scoring_config_id, v.score_calculated_at,
-                   v.last_activity_at, v.projection_version, v.as_of, v.row_version, p.display_name
-            FROM social.vw_sci_contact_v2 v
+                   v.last_activity_at, v.projection_version, v.as_of, v.row_version, p.display_name,
+                   {InteractionColumns}
+            FROM contacts v
             LEFT JOIN core.member_profile p ON p.member_id=v.contact_member_id
+            LEFT JOIN LATERAL (
+                SELECT interaction.*, p.display_name AS contact_name
+                FROM social.vw_relationship_interaction interaction
+                WHERE interaction.owner_member_id=v.owner_member_id AND interaction.contact_member_id=v.contact_member_id
+                  AND interaction.active_connection AND v.lifecycle_state='CONNECTED'
+                ORDER BY interaction.occurred_at DESC, interaction.interaction_id DESC LIMIT 1
+            ) i ON true
             WHERE v.owner_member_id=@owner_member_id
+              AND (@band IS NULL OR (v.band=@band AND v.projection_state='ACTIVE'))
               AND (@after_score IS NULL OR (COALESCE(v.match_score,-1), v.projection_id) < (@after_score, @after_projection_id))
             ORDER BY COALESCE(v.match_score,-1) DESC, v.projection_id DESC
             LIMIT @take
             """);
         Add(command, "owner_member_id", ownerMemberId);
+        Add(command, "band", band);
         command.Parameters.Add("after_score", NpgsqlDbType.Integer).Value = afterScore is null ? DBNull.Value : afterScore.Value;
         Add(command, "after_projection_id", afterProjectionId);
         command.Parameters.AddWithValue("take", limit + 1);
@@ -349,7 +395,8 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
                 NullableString(reader, 14), reader.IsDBNull(15) ? null : reader.GetInt16(15), reader.GetDecimal(16), reader.GetDecimal(17),
                 NullableString(reader, 18), NullableString(reader, 19), NullableString(reader, 20),
                 reader.IsDBNull(21) ? null : reader.GetFieldValue<DateTimeOffset>(21), reader.IsDBNull(22) ? null : reader.GetFieldValue<DateTimeOffset>(22),
-                reader.GetInt64(23), reader.GetFieldValue<DateTimeOffset>(24), $"\"{reader.GetInt64(25):x}\"")));
+                reader.GetInt64(23), reader.GetFieldValue<DateTimeOffset>(24), $"\"{reader.GetInt64(25):x}\"",
+                reader.IsDBNull(27) ? null : ReadInteraction(reader, 27))));
         }
         var page = rows.Take(limit).ToArray();
         return new(page.Select(x => x.Value).ToArray(), rows.Count > limit ? EncodeSciCursor(page[^1].ScoreKey, page[^1].ProjectionId) : null);
@@ -386,16 +433,18 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         string? goalId = null; int sciCount = 0, goalValue = 0, goalSequence = 0; string? goalOwnerType = null;
         DateTimeOffset? goalTargetAt = null;
         SciSummaryResponse summary;
-        await using (var command = new NpgsqlCommand("""
-            SELECT summary.owner_member_id, summary.sci_count, summary.potential_count, summary.waitlist_count,
-                   summary.repository_count, summary.total_contact_count, summary.core_count, summary.month_change,
-                   summary.intent_update_count, summary.goal_id, summary.goal_value, summary.goal_sequence,
+        await using (var command = new NpgsqlCommand($"""
+            SELECT owner.member_id,COALESCE(summary.sci_count,0),COALESCE(summary.potential_count,0),COALESCE(summary.waitlist_count,0),
+                   COALESCE(summary.repository_count,0)+u.total,COALESCE(summary.total_contact_count,0)+u.total,
+                   COALESCE(summary.core_count,0),COALESCE(summary.month_change,0),COALESCE(summary.intent_update_count,0),
+                   summary.goal_id, summary.goal_value, summary.goal_sequence,
                    summary.goal_source, summary.goal_owner_type, summary.goal_target_at, summary.primary_context_changed_at,
-                   state.projection_status, state.current_projection_version, summary.scorer_version,
-                   summary.scoring_config_id, summary.as_of, summary.row_version, state.row_version
-            FROM social.vw_sci_summary_v2 summary
-            JOIN social.sci_member_state state ON state.owner_member_id=summary.owner_member_id
-            WHERE summary.owner_member_id=@owner_member_id
+                   COALESCE(state.projection_status,'RECALCULATING'),COALESCE(state.current_projection_version,0),summary.scorer_version,
+                   summary.scoring_config_id,COALESCE(summary.as_of,CURRENT_TIMESTAMP),COALESCE(summary.row_version,0),COALESCE(state.row_version,0),u.total
+            FROM (SELECT @owner_member_id AS member_id) owner
+            LEFT JOIN social.vw_sci_summary_v2 summary ON summary.owner_member_id=owner.member_id
+            LEFT JOIN social.sci_member_state state ON state.owner_member_id=owner.member_id
+            CROSS JOIN (SELECT count(*)::int AS total {UnscoredSciLinks}) u
             """, connection))
         {
             Add(command, "owner_member_id", ownerMemberId);
@@ -409,7 +458,7 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
             goalTargetAt = reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14);
             summary = new(sciCount, reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6),
                 reader.GetInt32(7), reader.GetInt32(8), reader.GetString(16), reader.GetInt64(17), NullableString(reader, 18),
-                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}\"");
+                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}-{reader.GetInt32(23):x}\"");
         }
         if (goalId is null) return summary;
         var milestones = new List<SciGoalMilestoneResponse>();
@@ -434,7 +483,8 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
             SELECT l.contact_link_pk, l.link_id, r.contact_record_id, r.label_ciphertext, l.lifecycle_state, l.contact_member_id,
                    EXISTS (SELECT 1 FROM social.contact_identifier ci WHERE ci.contact_record_pk=r.contact_record_pk AND ci.identifier_type='EMAIL'),
                    EXISTS (SELECT 1 FROM social.contact_identifier ci WHERE ci.contact_record_pk=r.contact_record_pk AND ci.identifier_type='PHONE'),
-                   inv.invitation_id, {EffectiveInvitationStatus("inv")}, inv.effective_expires_at, l.created_at, r.expires_at
+                   inv.invitation_id, {EffectiveInvitationStatus("inv")}, inv.effective_expires_at, l.created_at, r.expires_at,
+                   {InteractionColumns}
             FROM social.contact_link l
             JOIN social.contact_record r ON r.contact_record_pk=l.contact_record_pk
             LEFT JOIN LATERAL (
@@ -442,6 +492,14 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
                 FROM social.invitation i JOIN social.invite_batch b ON b.invite_batch_pk=i.invite_batch_pk
                 WHERE i.contact_link_pk=l.contact_link_pk
                 ORDER BY i.created_at DESC, i.invitation_pk DESC LIMIT 1) inv ON true
+            LEFT JOIN LATERAL (
+                SELECT interaction.*, p.display_name AS contact_name
+                FROM social.vw_relationship_interaction interaction
+                LEFT JOIN core.member_profile p ON p.member_id=interaction.contact_member_id
+                WHERE interaction.owner_member_id=l.owner_member_id AND interaction.contact_member_id=l.contact_member_id
+                  AND interaction.active_connection AND l.lifecycle_state='CONNECTED'
+                ORDER BY interaction.occurred_at DESC, interaction.interaction_id DESC LIMIT 1
+            ) i ON true
             WHERE l.owner_member_id=@owner_member_id AND l.lifecycle_state<>'REMOVED'
               AND r.status='ACTIVE' AND r.expires_at>CURRENT_TIMESTAMP
               AND (@after_pk = 0 OR l.contact_link_pk < @after_pk)
@@ -459,7 +517,8 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
                 identityProtector.UnprotectContactLabel(ownerMemberId, recordId, reader.GetFieldValue<byte[]>(3)),
                 reader.GetString(4), NullableString(reader, 5), reader.GetBoolean(6), reader.GetBoolean(7),
                 NullableString(reader, 8), NullableString(reader, 9), reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
-                reader.GetFieldValue<DateTimeOffset>(11), reader.GetFieldValue<DateTimeOffset>(12))));
+                reader.GetFieldValue<DateTimeOffset>(11), reader.GetFieldValue<DateTimeOffset>(12),
+                reader.IsDBNull(13)?null:ReadInteraction(reader,13))));
         }
         var page = rows.Take(limit).ToArray();
         return new(page.Select(x => x.Value).ToArray(), rows.Count > limit ? EncodePkCursor(page[^1].Pk) : null);
@@ -566,9 +625,17 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        string status; DateTimeOffset due; DateTimeOffset? withdrawalDue;
+        var response = await DecideOutcomeAsync(connection, transaction, memberId, outcomeId, request, idempotencyKey, null, ct);
+        await transaction.CommitAsync(ct);
+        return response;
+    }
+
+    private static async Task<RelationshipOutcomeResponse> DecideOutcomeAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, MeetingResponseRequest? meeting, CancellationToken ct)
+    {
+        string status; DateTimeOffset due; DateTimeOffset? withdrawalDue; string? commitId;
         await using (var read = new NpgsqlCommand("""
-            SELECT outcome.status, outcome.confirmation_due_at, outcome.withdrawal_due_at
+            SELECT outcome.status, outcome.confirmation_due_at, outcome.withdrawal_due_at, outcome.source_commit_id
             FROM social.relationship_outcome outcome
             WHERE outcome.outcome_id=@outcome_id
               AND EXISTS (SELECT 1 FROM social.relationship_outcome_party party
@@ -580,57 +647,84 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
             await using var reader = await read.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct)) throw new DomainException("RELATIONSHIP_OUTCOME_NOT_FOUND", 404);
             status=reader.GetString(0); due=reader.GetFieldValue<DateTimeOffset>(1); withdrawalDue=reader.IsDBNull(2)?null:reader.GetFieldValue<DateTimeOffset>(2);
+            commitId=NullableString(reader,3);
         }
+        var commitResponse = commitId is not null && request.Decision is ("CONFIRM" or "DENY");
+        if (commitResponse && meeting is null && outcomeId.StartsWith("commit_meeting_", StringComparison.Ordinal))
+            throw new DomainException("MEETING_RESPONSE_REQUIRED", 409);
+        bool replayed;
         await using (var replay = new NpgsqlCommand("""
-            SELECT decision FROM social.relationship_outcome_confirmation
-            WHERE actor_type='MEMBER' AND actor_member_id=@member_id AND idempotency_key=@idempotency_key
+            SELECT c.decision, c.meeting_result_code, o.outcome_id
+            FROM social.relationship_outcome_confirmation c
+            JOIN social.relationship_outcome o ON o.relationship_outcome_pk=c.relationship_outcome_pk
+            WHERE c.actor_type='MEMBER' AND c.actor_member_id=@member_id AND c.idempotency_key=@idempotency_key
             """, connection, transaction))
         {
             Add(replay, "member_id", memberId); Add(replay, "idempotency_key", idempotencyKey);
-            var prior = (string?)await replay.ExecuteScalarAsync(ct);
-            if (prior is not null && prior != request.Decision) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
-            if (prior is null)
-            {
-                if (request.Decision is "CONFIRM" or "DENY" && (status != "PENDING" || due < DateTimeOffset.UtcNow))
-                    throw new DomainException("RELATIONSHIP_OUTCOME_NOT_PENDING", 409);
-                if (request.Decision == "WITHDRAW" && (status != "VERIFIED" || withdrawalDue is null || withdrawalDue < DateTimeOffset.UtcNow))
-                    throw new DomainException("RELATIONSHIP_OUTCOME_WITHDRAWAL_CLOSED", 409);
-                await using var insert = new NpgsqlCommand("""
-                    INSERT INTO social.relationship_outcome_confirmation (
-                        confirmation_id, relationship_outcome_pk, actor_member_id,
-                        actor_type, decision, idempotency_key)
-                    SELECT @confirmation_id, relationship_outcome_pk, @member_id, 'MEMBER', @decision, @idempotency_key
-                    FROM social.relationship_outcome WHERE outcome_id=@outcome_id
-                    """, connection, transaction);
-                Add(insert, "confirmation_id", StableId("confirm", $"{memberId}:{idempotencyKey}"));
-                Add(insert, "outcome_id", outcomeId); Add(insert, "member_id", memberId);
-                Add(insert, "decision", request.Decision); Add(insert, "idempotency_key", idempotencyKey);
-                await insert.ExecuteNonQueryAsync(ct);
-            }
+            await using var reader = await replay.ExecuteReaderAsync(ct);
+            replayed = await reader.ReadAsync(ct);
+            if (replayed && (reader.GetString(0) != request.Decision || NullableString(reader,1) != meeting?.MeetingResultCode || reader.GetString(2) != outcomeId))
+                throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+        }
+        if (replayed)
+            return await ReadOutcomeAsync(connection, transaction, outcomeId, memberId, ct)
+                ?? throw new DomainException("RELATIONSHIP_OUTCOME_NOT_FOUND", 404);
+
+        if (commitResponse)
+        {
+            if (meeting is null && await ReadMeetingAsync(connection, transaction, memberId, commitId!, ct) is null)
+                throw new DomainException("MEETING_NOT_FOUND", 404);
+            await using var existing = new NpgsqlCommand("""
+                SELECT 1 FROM social.relationship_outcome_confirmation c
+                JOIN social.relationship_outcome o ON o.relationship_outcome_pk=c.relationship_outcome_pk
+                WHERE o.outcome_id=@outcome_id AND c.actor_member_id=@member_id AND c.actor_type='MEMBER'
+                  AND c.decision IN ('CONFIRM','DENY')
+                """, connection, transaction);
+            Add(existing,"outcome_id",outcomeId); Add(existing,"member_id",memberId);
+            if (await existing.ExecuteScalarAsync(ct) is not null) throw new DomainException("MEETING_ALREADY_RESPONDED", 409);
+        }
+        if (request.Decision is "CONFIRM" or "DENY" && ((status != "PENDING" && !(commitResponse && status == "DENIED")) || due <= DateTimeOffset.UtcNow))
+            throw new DomainException("RELATIONSHIP_OUTCOME_NOT_PENDING", 409);
+        if (request.Decision == "WITHDRAW" && (status != "VERIFIED" || withdrawalDue is null || withdrawalDue < DateTimeOffset.UtcNow))
+            throw new DomainException("RELATIONSHIP_OUTCOME_WITHDRAWAL_CLOSED", 409);
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO social.relationship_outcome_confirmation (
+                confirmation_id, relationship_outcome_pk, actor_member_id,
+                actor_type, decision, idempotency_key, meeting_result_code)
+            SELECT @confirmation_id, relationship_outcome_pk, @member_id, 'MEMBER', @decision, @idempotency_key, @meeting_result_code
+            FROM social.relationship_outcome WHERE outcome_id=@outcome_id
+            """, connection, transaction))
+        {
+            Add(insert, "confirmation_id", StableId("confirm", $"{memberId}:{idempotencyKey}"));
+            Add(insert, "outcome_id", outcomeId); Add(insert, "member_id", memberId);
+            Add(insert, "decision", request.Decision); Add(insert, "idempotency_key", idempotencyKey);
+            Add(insert, "meeting_result_code", meeting?.MeetingResultCode);
+            await insert.ExecuteNonQueryAsync(ct);
         }
         await using (var decide = new NpgsqlCommand("""
             UPDATE social.relationship_outcome outcome
             SET status=CASE
                     WHEN @decision='DENY' THEN 'DENIED'
                     WHEN @decision='WITHDRAW' THEN 'WITHDRAWN'
+                    WHEN outcome.status='DENIED' THEN 'DENIED'
                     WHEN 2 <= (SELECT count(DISTINCT confirmation.actor_member_id)
                                FROM social.relationship_outcome_confirmation confirmation
                                WHERE confirmation.relationship_outcome_pk=outcome.relationship_outcome_pk
                                  AND confirmation.actor_type='MEMBER' AND confirmation.decision='CONFIRM') THEN 'VERIFIED'
                     ELSE status END,
-                verified_at=CASE WHEN @decision='CONFIRM' AND 2 <= (
+                verified_at=CASE WHEN @decision='CONFIRM' AND outcome.status<>'DENIED' AND 2 <= (
                     SELECT count(DISTINCT confirmation.actor_member_id)
                     FROM social.relationship_outcome_confirmation confirmation
                     WHERE confirmation.relationship_outcome_pk=outcome.relationship_outcome_pk
                       AND confirmation.actor_type='MEMBER' AND confirmation.decision='CONFIRM')
                     THEN COALESCE(verified_at,CURRENT_TIMESTAMP) ELSE verified_at END,
-                withdrawal_due_at=CASE WHEN @decision='CONFIRM' AND 2 <= (
+                withdrawal_due_at=CASE WHEN @decision='CONFIRM' AND outcome.status<>'DENIED' AND 2 <= (
                     SELECT count(DISTINCT confirmation.actor_member_id)
                     FROM social.relationship_outcome_confirmation confirmation
                     WHERE confirmation.relationship_outcome_pk=outcome.relationship_outcome_pk
                       AND confirmation.actor_type='MEMBER' AND confirmation.decision='CONFIRM')
                     THEN COALESCE(withdrawal_due_at,CURRENT_TIMESTAMP + interval '30 days') ELSE withdrawal_due_at END,
-                valid_until=CASE WHEN @decision='CONFIRM' AND 2 <= (
+                valid_until=CASE WHEN @decision='CONFIRM' AND outcome.status<>'DENIED' AND 2 <= (
                     SELECT count(DISTINCT confirmation.actor_member_id)
                     FROM social.relationship_outcome_confirmation confirmation
                     WHERE confirmation.relationship_outcome_pk=outcome.relationship_outcome_pk
@@ -653,7 +747,6 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         await ReprojectRelationshipsAsync(connection, transaction, outcomeId, ct);
         var response = await ReadOutcomeAsync(connection, transaction, outcomeId, memberId, ct)
             ?? throw new DomainException("RELATIONSHIP_OUTCOME_NOT_FOUND", 404);
-        await transaction.CommitAsync(ct);
         return response;
     }
 
@@ -992,13 +1085,23 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         var (afterCreatedAt,afterId)=DecodeNotificationCursor(cursor);
         await using var command=dataSource.CreateCommand("""
             SELECT n.notification_id,n.purpose_code,n.resource_type,n.resource_id,n.template_code,n.status,
-                   n.scheduled_at,n.expires_at,n.created_at,n.row_version,evt.name,
-                   CASE WHEN n.purpose_code='EVENT_CANCELLED' THEN evt.cancellation_reason END
+                   n.scheduled_at,n.expires_at,n.created_at,n.row_version,COALESCE(evt.name,meeting.event_name),
+                   CASE WHEN n.purpose_code='EVENT_CANCELLED' THEN evt.cancellation_reason END,
+                   waitlist.contact_record_id,waitlist.label_ciphertext,profile.display_name
             FROM notification.notification n
             LEFT JOIN event.event evt ON n.resource_type='EVENT' AND evt.event_id=n.resource_id
                 AND n.purpose_code IN ('EVENT_CANCELLED','EVENT_DETAILS_CHANGED')
+            LEFT JOIN social.vw_relationship_interaction meeting ON n.purpose_code='MEETING_CONFIRM'
+                AND n.resource_type='CONNECTION_REQUEST' AND meeting.commit_id=n.resource_id AND meeting.owner_member_id=n.member_id
+            LEFT JOIN social.vw_sci_contact_v2 waitlist ON n.purpose_code IN ('SCI_WAITLIST_ENTERED','SCI_WAITLIST_EXITED')
+                AND n.resource_type='CONTACT_LINK' AND waitlist.link_id=n.resource_id AND waitlist.owner_member_id=n.member_id
+                AND waitlist.projection_state='ACTIVE'
+            LEFT JOIN core.member_profile profile ON profile.member_id=waitlist.contact_member_id
             WHERE n.member_id=@member_id AND n.channel='IN_APP' AND n.status<>'SUPPRESSED'
               AND n.expires_at>CURRENT_TIMESTAMP
+              AND (n.purpose_code NOT IN ('SCI_WAITLIST_ENTERED','SCI_WAITLIST_EXITED') OR waitlist.link_id IS NOT NULL)
+              AND (n.purpose_code<>'MEETING_CONFIRM' OR (meeting.active_connection AND meeting.own_decision IS NULL
+                  AND meeting.status IN ('PENDING','DENIED') AND meeting.confirmation_due_at>CURRENT_TIMESTAMP))
               AND (@after_created_at IS NULL OR (n.created_at,n.notification_id)<(@after_created_at,@after_id))
             ORDER BY n.created_at DESC,n.notification_id DESC LIMIT @take
             """);
@@ -1010,7 +1113,8 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
         await using var reader=await command.ExecuteReaderAsync(ct);
         while(await reader.ReadAsync(ct)) rows.Add(new(reader.GetString(0),reader.GetString(1),NullableString(reader,2),NullableString(reader,3),
             reader.GetString(4),reader.GetString(5),reader.GetFieldValue<DateTimeOffset>(6),reader.GetFieldValue<DateTimeOffset>(7),
-            reader.GetFieldValue<DateTimeOffset>(8),$"\"{reader.GetInt64(9):x}\"",NullableString(reader,10),NullableString(reader,11)));
+            reader.GetFieldValue<DateTimeOffset>(8),$"\"{reader.GetInt64(9):x}\"",NullableString(reader,10),NullableString(reader,11),
+            reader.IsDBNull(12) ? null : ConnectedLabel(identityProtector.UnprotectContactLabel(memberId,reader.GetString(12),reader.GetFieldValue<byte[]>(13)),NullableString(reader,14))));
         var page=rows.Take(limit).ToArray();
         return new(page,rows.Count>limit?EncodeNotificationCursor(page[^1].CreatedAt,page[^1].NotificationId):null);
     }
@@ -1215,17 +1319,17 @@ public sealed class NpgsqlSocialCapitalRepository(NpgsqlDataSource dataSource, I
     private static string EncodePkCursor(long pk) => Convert.ToBase64String(Encoding.UTF8.GetBytes(pk.ToString(CultureInfo.InvariantCulture)));
     private static string EncodeNotificationCursor(DateTimeOffset createdAt,string notificationId) =>
         Convert.ToBase64String(Encoding.UTF8.GetBytes($"{createdAt.UtcTicks}\n{notificationId}"));
-    private static (DateTimeOffset? CreatedAt,string? NotificationId) DecodeNotificationCursor(string? cursor)
+    private static (DateTimeOffset? CreatedAt,string? NotificationId) DecodeNotificationCursor(string? cursor, string errorCode = "NOTIFICATION_CURSOR_INVALID")
     {
         if(string.IsNullOrWhiteSpace(cursor)) return (null,null);
         try
         {
             var parts=Encoding.UTF8.GetString(Convert.FromBase64String(cursor)).Split('\n');
-            if(parts.Length!=2||!long.TryParse(parts[0],NumberStyles.None,CultureInfo.InvariantCulture,out var ticks)||ticks<=0
+            if(parts.Length!=2||!long.TryParse(parts[0],NumberStyles.None,CultureInfo.InvariantCulture,out var ticks)||ticks<=0||ticks>DateTimeOffset.MaxValue.Ticks
                ||string.IsNullOrWhiteSpace(parts[1])||parts[1].Length>64) throw new FormatException();
             return (new DateTimeOffset(ticks,TimeSpan.Zero),parts[1]);
         }
-        catch(FormatException){throw new DomainException("NOTIFICATION_CURSOR_INVALID");}
+        catch(FormatException){throw new DomainException(errorCode);}
     }
     private static long DecodePkCursor(string? cursor, string errorCode)
     {
