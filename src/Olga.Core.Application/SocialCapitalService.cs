@@ -25,12 +25,15 @@ public interface ISocialCapitalRepository
     Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct);
+    Task<RelationshipInteractionPage> GetInteractionsAsync(string memberId, string? contactMemberId, bool pendingOnly, string? cursor, int limit, CancellationToken ct);
+    Task<RelationshipInteractionResponse?> GetMeetingAsync(string memberId, string commitId, CancellationToken ct);
+    Task<RelationshipInteractionResponse> RespondToMeetingAsync(string memberId, string commitId, MeetingResponseRequest request, string idempotencyKey, CancellationToken ct);
     Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<InviteBatchDetailResponse?> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct);
     Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, int expiresInDays, string idempotencyKey, CancellationToken ct);
@@ -54,12 +57,15 @@ public interface ISocialCapitalService
     Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct);
+    Task<RelationshipInteractionPage> GetInteractionsAsync(string memberId, string? contactMemberId, bool pendingOnly, string? cursor, int limit, CancellationToken ct);
+    Task<RelationshipInteractionResponse> GetMeetingAsync(string memberId, string commitId, CancellationToken ct);
+    Task<RelationshipInteractionResponse> RespondToMeetingAsync(string memberId, string commitId, MeetingResponseRequest request, string idempotencyKey, CancellationToken ct);
     Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
     Task<InviteBatchDetailResponse> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct);
     Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, InvitationResendRequest request, string idempotencyKey, CancellationToken ct);
@@ -170,10 +176,10 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
         return repository.AcceptInvitationAsync(recipientMemberId, token.ToLowerInvariant(), idempotencyKey, ct);
     }
 
-    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
+    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null)
     {
-        if (limit is < 1 or > 100) throw new DomainException("SCI_QUERY_INVALID");
-        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct);
+        if (limit is < 1 or > 100 || band is not (null or "NETWORK" or "WAITLIST" or "REPOSITORY")) throw new DomainException("SCI_QUERY_INVALID");
+        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct, band);
     }
 
     public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) =>
@@ -196,7 +202,7 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
 
     public Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(request.OutcomeId) || request.OutcomeId.Length > 64
+        if (string.IsNullOrWhiteSpace(request.OutcomeId) || request.OutcomeId.Length > 64 || request.OutcomeId.StartsWith("commit_meeting_", StringComparison.Ordinal)
             || string.IsNullOrWhiteSpace(request.ContactMemberId) || request.ContactMemberId.Length > 64
             || request.ContactMemberId == memberId || request.OutcomeType is not ("MEETING" or "INTRODUCTION" or "RESULT")
             || (request.OutcomeType == "RESULT") != !string.IsNullOrWhiteSpace(request.ResultType)
@@ -219,6 +225,31 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
     {
         if (limit is < 1 or > 100) throw new DomainException("CONTACT_QUERY_INVALID");
         return repository.ListContactsAsync(ownerMemberId, cursor, limit, ct);
+    }
+
+    public Task<RelationshipInteractionPage> GetInteractionsAsync(string memberId, string? contactMemberId, bool pendingOnly, string? cursor, int limit, CancellationToken ct)
+    {
+        if (limit is < 1 or > 100 || (!pendingOnly && string.IsNullOrWhiteSpace(contactMemberId))
+            || contactMemberId?.Length > 64 || contactMemberId == memberId)
+            throw new DomainException("RELATIONSHIP_INTERACTION_QUERY_INVALID");
+        return repository.GetInteractionsAsync(memberId, contactMemberId, pendingOnly, cursor, limit, ct);
+    }
+
+    public async Task<RelationshipInteractionResponse> GetMeetingAsync(string memberId, string commitId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(commitId) || commitId.Length > 64) throw new DomainException("MEETING_NOT_FOUND", 404);
+        return await repository.GetMeetingAsync(memberId, commitId, ct) ?? throw new DomainException("MEETING_NOT_FOUND", 404);
+    }
+
+    public Task<RelationshipInteractionResponse> RespondToMeetingAsync(string memberId, string commitId, MeetingResponseRequest request, string idempotencyKey, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(commitId) || commitId.Length > 64 || request.Decision is not ("CONFIRM" or "DENY")
+            || (request.MeetingResultCode is not null && (request.Decision != "CONFIRM" || request.MeetingResultCode is not
+                ("GOT_TO_KNOW" or "FOLLOW_UP" or "BUSINESS_OPPORTUNITY" or "INTRODUCTION" or "COLLABORATION" or "NO_FURTHER_ACTION"
+                    or "STRONG_FIT" or "USEFUL" or "NOT_A_FIT"))))
+            throw new DomainException("MEETING_RESPONSE_INVALID");
+        if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
+        return repository.RespondToMeetingAsync(memberId, commitId, request, idempotencyKey, ct);
     }
 
     public async Task<InviteBatchDetailResponse> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct)

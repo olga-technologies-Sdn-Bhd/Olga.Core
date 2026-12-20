@@ -28,10 +28,16 @@ This foundation is not the full product backlog. Entra token validation and exte
 Before deploying the Core API and worker, bring PostgreSQL to schema v3.1 with the event change,
 venue image, and moderation case ownership updates. For an existing v3.0 database, apply
 `migrations/010_v3_0_to_v3_1_member_event_hosting.sql` from the database repository, then apply
-any pending migrations `011_event_change_notifications.sql`, `012_venue_images.sql`, and
-`013_moderation_case_ownership.sql` in order. Migration `010` adds `event.event.capacity` and
+any pending migrations `011_event_change_notifications.sql`, `012_venue_images.sql`,
+`013_moderation_case_ownership.sql`, `014_sci_projection_version.sql`,
+`015_push_notification_policies.sql`, `016_venue_details.sql`, `017_meeting_interactions.sql`,
+`018_repeat_commits.sql`, and `019_waitlist_notifications.sql`
+in order. Migration `010` adds `event.event.capacity` and
 the other member-hosting fields used by Core. Follow the database repository’s upgrade instructions
 for older baselines. Apply schema changes as the migration identity before deploying Core.
+Meeting confirmations, repeat Commits and SCI Waitlist alerts require migrations `017`, `018` and `019`.
+On development, use the single guarded script `deploy/development/OLGA_SCI_Meetings_And_Waitlist.sql`
+after `016`. The full database setup includes all three migration bodies.
 
 ## Run locally
 

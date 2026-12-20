@@ -8,6 +8,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Azure.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
@@ -362,8 +363,8 @@ memberV1.MapPost("/invite-batches", async (HttpContext c, InviteBatchCreateReque
 memberV1.MapPost("/invitations/{token}/accept", async (HttpContext c, string token, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.AcceptInvitationAsync(Member(c), token, Idempotency(c), ct)))
     .WithName("AcceptInvitation").WithTags("Social capital").Produces<InvitationAcceptResponse>(200);
-memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
-    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct)))
+memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, string? band, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct, band)))
     .WithName("GetSocialCapitalIndex").WithTags("Social capital").Produces<SciContactPage>(200);
 memberV1.MapGet("/sci/summary", async (HttpContext c, ISocialCapitalService s, CancellationToken ct) =>
 {
@@ -393,6 +394,25 @@ memberV1.MapPut("/me/field-visibility/{fieldCode}", async (HttpContext c, string
 memberV1.MapGet("/notifications",async(HttpContext c,string? cursor,int? limit,ISocialCapitalService s,CancellationToken ct)=>
     Results.Ok(await s.GetInAppNotificationsAsync(Member(c),cursor,limit??20,ct)))
     .WithName("GetInAppNotifications").WithTags("Notifications").Produces<InAppNotificationPage>(200);
+memberV1.MapGet("/meeting-confirmations", async (HttpContext c, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetInteractionsAsync(Member(c), null, true, cursor, limit ?? 20, ct)))
+    .WithName("ListPendingMeetingConfirmations").WithTags("Social capital").Produces<RelationshipInteractionPage>(200);
+memberV1.MapGet("/meeting-confirmations/{commitId}", async (HttpContext c, string commitId, ISocialCapitalService s, CancellationToken ct) =>
+{
+    var value = await s.GetMeetingAsync(Member(c), commitId, ct);
+    if (value.ETag is not null) c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("GetMeetingConfirmation").WithTags("Social capital").Produces<RelationshipInteractionResponse>(200).Produces<ApiError>(404);
+memberV1.MapPost("/meeting-confirmations/{commitId}/responses", async (HttpContext c, string commitId, MeetingResponseRequest body, ISocialCapitalService s, CancellationToken ct) =>
+{
+    var value = await s.RespondToMeetingAsync(Member(c), commitId, body, Idempotency(c), ct);
+    if (value.ETag is not null) c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("RespondToMeeting").WithTags("Social capital").Produces<RelationshipInteractionResponse>(200)
+    .Produces<ApiError>(400).Produces<ApiError>(404).Produces<ApiError>(409);
+memberV1.MapGet("/contacts/{contactMemberId}/interactions", async (HttpContext c, string contactMemberId, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetInteractionsAsync(Member(c), contactMemberId, false, cursor, limit ?? 20, ct)))
+    .WithName("ListContactInteractions").WithTags("Social capital").Produces<RelationshipInteractionPage>(200);
 memberV1.MapPost("/relationship-outcomes", async (HttpContext c, RelationshipOutcomeCreateRequest body, ISocialCapitalService s, CancellationToken ct) =>
 {
     var value = await s.CreateOutcomeAsync(Member(c), body, Idempotency(c), ct); c.Response.Headers.ETag = value.ETag;
@@ -907,11 +927,12 @@ communityAdminV1.MapGet("/events/{eventId}/live-sessions", async (string communi
 communityAdminV1.MapGet("/events/{eventId}/report", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
     Results.Ok(await s.GetReportAsync(communityId, eventId, ct)))
     .WithName("AdminGetCommunityEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);
-communityAdminV1.MapGet("/events/{eventId}/check-in-qr", async (HttpContext c, string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
+communityAdminV1.MapGet("/events/{eventId}/check-in-qr", async (HttpContext c, string communityId, string eventId, IAdminEventService s, IOptions<InviteLinkOptions> links, CancellationToken ct) =>
 {
     c.Response.Headers.CacheControl = "no-store";
     var code = await s.GetCommunityCheckInQrAsync(communityId, eventId, ct);
-    var png = QRCoder.PngByteQRCodeHelper.GetQRCode(code.QrPayload, QRCoder.QRCodeGenerator.ECCLevel.Q, 8);
+    var payload = InviteLinks.CheckInQrPayload(links.Value, code.EventId, code.Token, code.QrPayload);
+    var png = QRCoder.PngByteQRCodeHelper.GetQRCode(payload, QRCoder.QRCodeGenerator.ECCLevel.Q, 8);
     return Results.Ok(new AdminEventCheckInCodeResponse(Convert.ToBase64String(png), code.OpensAt, code.ClosesAt));
 }).WithName("AdminGetCommunityCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInCodeResponse>(200);
 communityAdminV1.MapGet("/events/{eventId}/report.csv", async (string communityId, string eventId, IAdminEventService s, CancellationToken ct) =>
@@ -927,7 +948,11 @@ legacyEventAdminV1.AddEndpointFilter(async (invocation, next) =>
         .RequireCommunityAsync(http.User, AdminEventService.LegacyEventCommunityId, http.RequestAborted);
     return await next(invocation);
 });
-legacyEventAdminV1.MapGet("/check-in-qr", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetCheckInQrAsync(eventId, ct)))
+legacyEventAdminV1.MapGet("/check-in-qr", async (string eventId, IAdminEventService s, IOptions<InviteLinkOptions> links, CancellationToken ct) =>
+{
+    var code = await s.GetCheckInQrAsync(eventId, ct);
+    return Results.Ok(code with { QrPayload = InviteLinks.CheckInQrPayload(links.Value, code.EventId, code.Token, code.QrPayload) });
+})
     .WithName("AdminGetEventCheckInQr").WithTags("Admin events").Produces<AdminEventCheckInQrResponse>(200).Produces<ApiError>(404);
 legacyEventAdminV1.MapGet("/report", async (string eventId, IAdminEventService s, CancellationToken ct) => Results.Ok(await s.GetReportAsync(eventId, ct)))
     .WithName("AdminGetEventReport").WithTags("Admin events").Produces<AdminEventReportResponse>(200).Produces<ApiError>(404);

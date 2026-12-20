@@ -227,8 +227,8 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
                     scorer_version=EXCLUDED.scorer_version, scoring_config_id=EXCLUDED.scoring_config_id,
                     projection_version=EXCLUDED.projection_version, score_calculated_at=EXCLUDED.score_calculated_at,
                     last_activity_at=EXCLUDED.last_activity_at, as_of=EXCLUDED.as_of, updated_at=CURRENT_TIMESTAMP
-                RETURNING contact_link_pk, projection_version
-            )
+                RETURNING contact_link_pk, projection_version, projection_state
+            ), band_changed AS (
             INSERT INTO social.sci_band_change (
                 band_change_id, owner_member_id, contact_link_pk, cause_event_id,
                 from_score, to_score, from_band, to_band, scorer_version, scoring_config_id, occurred_at)
@@ -237,6 +237,20 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
             FROM upserted u LEFT JOIN previous p ON p.contact_link_pk=u.contact_link_pk
             WHERE p.band IS DISTINCT FROM @band
             ON CONFLICT (band_change_id) DO NOTHING
+            RETURNING band_change_id,owner_member_id,contact_link_pk,from_band,to_band
+            ), waitlist_changed AS (
+                SELECT b.*,l.link_id,CASE WHEN b.to_band='WAITLIST' THEN 'SCI_WAITLIST_ENTERED' ELSE 'SCI_WAITLIST_EXITED' END AS purpose
+                FROM band_changed b JOIN social.contact_link l ON l.contact_link_pk=b.contact_link_pk
+                JOIN upserted u ON u.contact_link_pk=b.contact_link_pk AND u.projection_state='ACTIVE'
+                WHERE b.from_band='WAITLIST' OR b.to_band='WAITLIST'
+            )
+            SELECT notification.try_enqueue('not_'||substr(md5(w.band_change_id),1,32),w.owner_member_id,w.purpose,'IN_APP',
+                'CONTACT_LINK',w.link_id,w.purpose,'waitlist:'||w.band_change_id,'GENERAL',NULL)
+            FROM waitlist_changed w JOIN iam.member m ON m.member_id=w.owner_member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL
+            WHERE EXISTS (SELECT 1 FROM notification.notification_policy p WHERE p.purpose_code=w.purpose
+                AND p.channel='IN_APP' AND p.status='ACTIVE' AND p.effective_from<=CURRENT_TIMESTAMP
+                AND (p.community_id IS NULL OR p.community_id=m.community_id)
+                AND (p.effective_to IS NULL OR p.effective_to>CURRENT_TIMESTAMP))
             """, connection, transaction);
         Bind(command, eventId, change);
         await command.ExecuteNonQueryAsync(ct);

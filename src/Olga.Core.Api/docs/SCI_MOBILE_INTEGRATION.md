@@ -66,6 +66,8 @@ Recommended handling:
 
 ## 3. Primary intent flow
 
+During business onboarding, collect and confirm both OFFER and WANT, create or reuse the member's venture, preview the complete set and submit it through the existing primary-intent endpoints. Import phone contacts only after the member explicitly chooses to import and grants permission. Import before submitting the primary intent so the first scoring job sees those contacts. No invitation is sent by importing. Imported contacts awaiting usable scoring evidence appear in Repository with a null score, and contribute only to the Repository and total contact counts.
+
 One primary intent is required. A semantic tag change is allowed at most once every 24 hours. Rewording while keeping the same canonical tags is allowed. Always preview before saving.
 
 ### 3.1 Create or select a venture — Core
@@ -202,11 +204,17 @@ The API already returns whole-number scores. Bands are:
 | `10–29` | `WAITLIST` |
 | `30+` | `NETWORK` and eligible to count in SCI when Connected |
 
+The mobile tab and dashboard are labelled SCI / Social Capital Index. The `NETWORK` band is displayed as High match, while Waitlist and Repository retain their names. The dashboard links directly to its Waitlist with the server's `waitlist_count`.
+
+The in-app notification feed includes `SCI_WAITLIST_ENTERED` and `SCI_WAITLIST_EXITED` with `resource_type: "CONTACT_LINK"`, the affected link ID as `resource_id`, and `contact_label` for the owner's display. Movement notices are emitted once per score-band change, including the initial scored entry into Waitlist. They require database migration `019_waitlist_notifications.sql`, included in the combined DEV script `deploy/development/OLGA_SCI_Meetings_And_Waitlist.sql`. No score thresholds or SCI eligibility rules are changed.
+
 ### SCI contacts
 
 ```text
 GET /v1/sci/contacts?limit=50&cursor=<opaque_cursor>
 ```
+
+Use `band=WAITLIST`, `band=NETWORK` or `band=REPOSITORY` to page active contacts in that band directly. Reset the cursor when the band changes. Omit `band` for the complete contact list, including applicable history.
 
 Use response flags as the authority:
 
@@ -312,6 +320,8 @@ GET    /v1/me/blocks
 ```
 
 All mutations require `Idempotency-Key`. A block or removal immediately excludes the contact from active SCI and layers. Unblocking does not reconnect members; a new connection flow is required. Declines and blocks must not generate user-visible notifications.
+
+Already-connected members can send further event Commits using the same creation and acceptance routes. Each accepted repeat Commit reuses the existing connection and chat while recording its own meeting identity. See [Meeting outcomes and contact interaction history](MEETING_OUTCOMES_MOBILE_INTEGRATION.md#meeting-again-with-a-connected-contact) for the mobile flow and SCI behavior.
 
 ## 7. Verified relationship outcomes — Core
 
@@ -489,7 +499,7 @@ Response `200`, with the new ETag in the body and the `ETag` header:
 These are backend/API gaps, not mobile workarounds:
 
 1. The notification feed returns template/resource metadata but no display title/body, and there is no read/dismiss mutation. Mobile cannot implement a complete notification inbox without an agreed local template catalogue or an API enhancement.
-2. Relationship outcomes have create/decision endpoints but no member list/detail endpoint. An incoming confirmation screen cannot reliably restore state after restart from the current contract.
+2. Accepted Commit confirmations and contact interaction history now have member-facing retrieval and response endpoints. See [Meeting outcomes and contact interaction history](MEETING_OUTCOMES_MOBILE_INTEGRATION.md) for the separate mobile contract. Manually created outcomes are available in the contact history through their outcome IDs.
 3. Primary-intent history returns metadata only; there is no endpoint returning the full current intent set. Mobile cannot reconstruct the current edit form after reinstall/logout unless it retains the intent IDs and reads both underlying intents.
 4. `expires_at` is required from mobile although the approved business rules do not define a primary-intent expiry. Backend/product must define a server-managed value or an approved duration; mobile must not invent policy.
 5. Notification preferences support update but no read/list endpoint for all current preferences or supported purpose codes.

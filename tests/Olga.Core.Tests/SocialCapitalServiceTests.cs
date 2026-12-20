@@ -195,7 +195,7 @@ public sealed class SocialCapitalServiceTests
         public Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, IReadOnlyList<ProtectedContactImport> contacts, int retentionDays, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
+        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null) => throw new NotSupportedException();
         public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct)
         { Calls.Add(("SciHistory", ownerMemberId, from.ToString("yyyy-MM-dd"))); return Task.FromResult<IReadOnlyList<SciHistoryPoint>>([new(from, 1, 2)]); }
@@ -213,6 +213,9 @@ public sealed class SocialCapitalServiceTests
             Task.FromResult(new MemberDiscoveryPreferenceResponse(false,false,"\"0\"",Now));
         public Task<MemberDiscoveryPreferenceResponse> SaveDiscoveryPreferenceAsync(string memberId, MemberDiscoveryPreferenceRequest request, string expectedETag, CancellationToken ct) =>
             Task.FromResult(new MemberDiscoveryPreferenceResponse(request.FindByPhone,request.FindByEmail,"\"1\"",Now));
+        public Task<RelationshipInteractionPage> GetInteractionsAsync(string memberId, string? contactMemberId, bool pendingOnly, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
+        public Task<RelationshipInteractionResponse?> GetMeetingAsync(string memberId, string commitId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<RelationshipInteractionResponse> RespondToMeetingAsync(string memberId, string commitId, MeetingResponseRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<InAppNotificationPage> GetInAppNotificationsAsync(string memberId,string? cursor,int limit,CancellationToken ct) =>
             Task.FromResult(new InAppNotificationPage([],null));
     }

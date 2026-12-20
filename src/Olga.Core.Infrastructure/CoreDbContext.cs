@@ -422,6 +422,19 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
                 savedConnectionId = reader.GetString(0);
                 savedConversationId = reader.GetString(1);
             }
+            // Existing relationships already have their contacts and SCI scoring state.
+            await using (var firstConnection = CreateCommand("""
+                SELECT EXISTS (SELECT 1 FROM social.connection WHERE connection_id=@connection_id AND accepted_request_id=@request_id)
+                """, transaction))
+            {
+                AddVarchar(firstConnection, "connection_id", savedConnectionId, 64);
+                AddVarchar(firstConnection, "request_id", requestId, 64);
+                if (await firstConnection.ExecuteScalarAsync(ct) is false)
+                {
+                    await transaction.CommitAsync(ct);
+                    return (savedConnectionId, savedConversationId);
+                }
+            }
             await using (var link = CreateCommand("""
                 UPDATE social.contact_link l
                 SET connection_id=@connection_id, lifecycle_state='CONNECTED',
@@ -711,7 +724,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         model.Entity<EventRegistration>(e => { e.ToTable("event_registration", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("event_registration_id").UseIdentityByDefaultColumn(); e.Property(x => x.InvitedByMemberId).HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.EventId, x.MemberId }).IsUnique(); });
         model.Entity<LiveModeSession>(e => { e.ToTable("live_mode_session", "event"); e.HasKey(x => x.SessionId); e.Property(x => x.SessionId).HasColumnName("live_session_id").HasMaxLength(64); e.Property(x => x.StartedAt).HasColumnName("activated_at"); e.Property(x => x.RevokedAt).HasColumnName("disabled_at"); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.EventId, x.MemberId, x.Status }); });
         model.Entity<EventPresence>(e => { e.ToTable("event_presence", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("presence_id").UseIdentityByDefaultColumn(); e.Property(x => x.SessionId).HasColumnName("live_session_id").HasMaxLength(64); e.Property(x => x.CoarseCell).HasMaxLength(32); e.HasIndex(x => new { x.SessionId, x.ExpiresAt }); });
-        model.Entity<ConnectionRequest>(e => { e.ToTable("connection_request", "social"); e.HasKey(x => x.RequestId); e.Property(x => x.RequestId).HasColumnName("connection_request_id").HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.RecipientMemberId, x.Status, x.ExpiresAt }); });
+        model.Entity<ConnectionRequest>(e => { e.ToTable("connection_request", "social"); e.HasKey(x => x.RequestId); e.Property(x => x.RequestId).HasColumnName("connection_request_id").HasMaxLength(64); e.Property(x => x.RepeatConnectionId).HasColumnName("repeat_connection_id").HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.RecipientMemberId, x.Status, x.ExpiresAt }); });
         model.Entity<Connection>(e => { e.ToTable("connection", "social"); e.HasKey(x => x.ConnectionId); e.Property(x => x.ConnectionId).HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.MemberLowId, x.MemberHighId }).IsUnique(); });
         model.Entity<MemberBlock>(e => { e.ToTable("member_block", "social"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("block_id").UseIdentityByDefaultColumn(); e.HasIndex(x => new { x.BlockerMemberId, x.BlockedMemberId }); });
         model.Entity<Conversation>(e => { e.ToTable("conversation", "chat"); e.HasKey(x => x.ConversationId); e.Property(x => x.ConversationId).HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => x.ConnectionId).IsUnique(); });

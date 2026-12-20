@@ -75,7 +75,8 @@ public sealed record SciContactResponse(
     DateTimeOffset? LastActivityAt,
     long ProjectionVersion,
     DateTimeOffset AsOf,
-    string ETag);
+    string ETag,
+    RelationshipInteractionResponse? LastInteraction = null);
 
 public sealed record SciContactPage(IReadOnlyList<SciContactResponse> Items, string? NextCursor);
 
@@ -134,7 +135,8 @@ public sealed record InAppNotificationResponse(
     DateTimeOffset CreatedAt,
     string ETag,
     string? EventName = null,
-    string? CancellationReason = null);
+    string? CancellationReason = null,
+    string? ContactLabel = null);
 public sealed record InAppNotificationPage(IReadOnlyList<InAppNotificationResponse> Items,string? NextCursor);
 
 public sealed record RelationshipOutcomeCreateRequest(
@@ -144,6 +146,27 @@ public sealed record RelationshipOutcomeCreateRequest(
     DateTimeOffset OccurredAt,
     string? ResultType = null);
 public sealed record RelationshipOutcomeDecisionRequest(string Decision);
+public sealed record MeetingResponseRequest(string Decision, string? MeetingResultCode = null);
+public sealed record RelationshipInteractionResponse(
+    string InteractionId,
+    string ContactMemberId,
+    string? ContactName,
+    string? OutcomeId,
+    string? CommitId,
+    string? EventId,
+    string? EventName,
+    string OutcomeType,
+    string Status,
+    DateTimeOffset OccurredAt,
+    DateTimeOffset ConfirmationDueAt,
+    DateTimeOffset? VerifiedAt,
+    DateTimeOffset? ValidUntil,
+    string? OwnDecision,
+    string? MeetingResultCode,
+    string? ResultType,
+    bool CanRespond,
+    string? ETag);
+public sealed record RelationshipInteractionPage(IReadOnlyList<RelationshipInteractionResponse> Items, string? NextCursor);
 public sealed record RelationshipOutcomeResponse(
     string OutcomeId,
     string OutcomeType,
@@ -171,7 +194,8 @@ public sealed record ImportedContactResponse(
     string? InvitationStatus,
     DateTimeOffset? InvitationExpiresAt,
     DateTimeOffset ImportedAt,
-    DateTimeOffset ExpiresAt);
+    DateTimeOffset ExpiresAt,
+    RelationshipInteractionResponse? LastInteraction = null);
 public sealed record ImportedContactPage(IReadOnlyList<ImportedContactResponse> Items, string? NextCursor);
 
 public sealed record InvitationStatusResponse(
