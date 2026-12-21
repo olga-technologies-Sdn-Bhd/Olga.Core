@@ -25,6 +25,9 @@ public interface IChatPushStore
 {
     // Null when the message or the recipient's participation no longer exists.
     Task<ChatPushFacts?> GetMessageFactsAsync(string messageId, string recipientMemberId, CancellationToken ct);
+    // Durable at-most-once claim per message, recipient and installation, including across token rotation.
+    // Never release an uncertain send: the provider may already have accepted it.
+    Task<bool> TryClaimDeliveryAsync(string messageId, string recipientMemberId, string deviceId, CancellationToken ct);
     // Delivered records last_success_at; otherwise the provider rejected the token and it becomes INVALID.
     Task RecordResultAsync(long pushTokenId, bool delivered, CancellationToken ct);
 }

@@ -39,6 +39,16 @@ Meeting confirmations, repeat Commits and SCI Waitlist alerts require migrations
 On development, use the single guarded script `deploy/development/OLGA_SCI_Meetings_And_Waitlist.sql`
 after `016`. The full database setup includes all three migration bodies.
 
+Before deploying the chat push deduplication worker, apply
+`migrations/022_chat_push_delivery.sql` from the database repository as the
+migration identity. Chat pushes claim each message/recipient/device once
+before sending, including across worker restarts and token rotation. An interrupted
+or uncertain send is not retried, so a push can be missed; the message remains
+available through REST/sync. Retain claims while their messages/events can be replayed.
+The push payload now includes `message_id`; mobile must use it to deduplicate chat
+alerts arriving through both push and SignalR.
+The database repository also includes this table in its new-database setup.
+
 ## Run locally
 
 ```powershell

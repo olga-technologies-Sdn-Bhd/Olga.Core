@@ -494,6 +494,21 @@ Response `200`, with the new ETag in the body and the `ETag` header:
 - The optional incremental endpoint `GET /v1/sync/changes` may be used by the existing app sync layer, but it does not replace authoritative resource reads.
 - Never optimistically add to SCI. Wait for the server projection.
 
+### Refresh feedback
+
+- Keep the last confirmed SCI value visible throughout recalculation; never replace it with zero or block navigation.
+- On Home and SCI, show the inline status **Refreshing your SCI…** while the projection is not `READY`, or a saved intent is still waiting for a newer projection version. An old `READY` response must not end that wait.
+- After 60 seconds, use **Still refreshing. You can keep exploring.** with **Check again**. Continue checking every 30 seconds while that screen is focused and foregrounded. The action restarts the faster 3–5 second checks.
+- When ready, clear the status and refresh affected lists from their first page. Display the returned count even if it did not change; recalculation does not guarantee an increase.
+- While ready, Home and SCI check the summary every 15 seconds while focused and foregrounded, so changes from other members are picked up without leaving the screen. Refetch lists only when the summary changes. Pause checks in the background and refresh on return.
+- Keep the initial SCI skeleton until the first load finishes. Announce status changes politely to screen readers, without a popup or success toast.
+
+### Chat push deduplication
+
+Chat push data includes `message_id` alongside `conversation_id`. Deduplicate foreground alerts by signed-in member and message ID. SignalR refreshes chat data and must not raise a second local alert for the same message. On iOS, remote chat pushes use the in-app banner while foregrounded; the native delegate must not also show a system banner. Local Nearby alerts retain their native presentation.
+
+Apply database migration `022_chat_push_delivery.sql` before deploying the worker. The durable per-message/recipient/device claim is recorded before provider submission; an uncertain or interrupted send is not retried. This avoids repeated alerts but can miss a push. Messages remain authoritative through REST/sync.
+
 ## 11. Backend contract gaps affecting mobile
 
 These are backend/API gaps, not mobile workarounds:

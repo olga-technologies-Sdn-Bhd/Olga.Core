@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 using Olga.Core.Application;
 using Olga.Core.Infrastructure;
 using Olga.Core.Worker;
@@ -63,6 +64,39 @@ public sealed class ChatPushTests
         Assert.Equal(("m1", "B"), Assert.Single(store.Asked));
         Assert.Equal([("FCM", "fcm-token"), ("APNS", "rejected-token")], sender.Sent.Select(x => (x.Provider, x.Token)));
         Assert.Equal([(1L, true), (2L, false)], store.Results);
+        Assert.All(sender.Sent, sent => Assert.Equal("m1", sent.Content.Data["message_id"]));
+    }
+
+    [Fact]
+    public async Task Replayed_message_with_a_new_event_id_only_alerts_each_device_once()
+    {
+        var store = new FakeStore(Facts() with { Targets = [Target(1, "d1", "FCM", "one"), Target(2, "d2", "APNS", "two")] });
+        var sender = new FakeSender();
+        var first = new ChatPushDispatcher(store, sender, Protector, new FixedTime(), NullLogger<ChatPushDispatcher>.Instance);
+        var restarted = new ChatPushDispatcher(store, sender, Protector, new FixedTime(), NullLogger<ChatPushDispatcher>.Instance);
+        var work = new PushWork("e1", "MessageCreated.v1", """{"message_id":"m1","conversation_id":"c1","recipient_member_id":"B"}""");
+
+        await first.DispatchAsync(work, default);
+        await restarted.DispatchAsync(work with { OutboxEventId = "e2" }, default);
+        await restarted.DispatchAsync(work with { PayloadJson = """{"message_id":"m2","conversation_id":"c1","recipient_member_id":"B"}""" }, default);
+
+        Assert.Equal(4, sender.Sent.Count);
+        Assert.Equal(2, sender.Sent.Count(x => x.Content.Data["message_id"] == "m1"));
+        Assert.Equal(2, sender.Sent.Count(x => x.Content.Data["message_id"] == "m2"));
+    }
+
+    [Fact]
+    public async Task An_uncertain_provider_send_is_not_repeated()
+    {
+        var store = new FakeStore(Facts());
+        var sender = new FakeSender { ThrowAfterSend = true };
+        var dispatcher = new ChatPushDispatcher(store, sender, Protector, new FixedTime(), NullLogger<ChatPushDispatcher>.Instance);
+        var work = new PushWork("e1", "MessageCreated.v1", """{"message_id":"m1","conversation_id":"c1","recipient_member_id":"B"}""");
+
+        await Assert.ThrowsAsync<TimeoutException>(() => dispatcher.DispatchAsync(work, default));
+        await dispatcher.DispatchAsync(work, default);
+
+        Assert.Single(sender.Sent);
     }
 
     [Fact]
@@ -93,16 +127,20 @@ public sealed class ChatPushTests
     {
         public List<(string MessageId, string RecipientId)> Asked { get; } = [];
         public List<(long Id, bool Delivered)> Results { get; } = [];
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<(string, string, string), byte> claims = new();
         public Task<ChatPushFacts?> GetMessageFactsAsync(string messageId, string recipientMemberId, CancellationToken ct) { Asked.Add((messageId, recipientMemberId)); return Task.FromResult<ChatPushFacts?>(facts); }
+        public Task<bool> TryClaimDeliveryAsync(string messageId, string recipientMemberId, string deviceId, CancellationToken ct) => Task.FromResult(claims.TryAdd((messageId, recipientMemberId, deviceId), 0));
         public Task RecordResultAsync(long pushTokenId, bool delivered, CancellationToken ct) { Results.Add((pushTokenId, delivered)); return Task.CompletedTask; }
     }
 
     private sealed class FakeSender : IPushSender
     {
         public List<(string Provider, string Token, PushContent Content)> Sent { get; } = [];
+        public bool ThrowAfterSend { get; init; }
         public Task<PushResult> SendAsync(string provider, string token, PushContent content, CancellationToken ct)
         {
             Sent.Add((provider, token, content));
+            if (ThrowAfterSend) throw new TimeoutException();
             return Task.FromResult(token == "rejected-token" ? PushResult.TokenInvalid : PushResult.Delivered);
         }
     }
@@ -111,5 +149,32 @@ public sealed class ChatPushTests
     {
         public bool Fail { get; init; }
         public Task PublishAsync(ClaimedOutboxEvent outboxEvent, CancellationToken cancellationToken) => Fail ? throw new InvalidOperationException("Service Bus down") : Task.CompletedTask;
+    }
+}
+
+public sealed class ChatPushPostgreSqlTests
+{
+    // OLGA_TEST_POSTGRES must be a disposable PostgreSQL 17 database with migration 022 applied.
+    [PostgreSqlFact]
+    public async Task Concurrent_workers_claim_once_and_new_instances_preserve_device_and_member_scope()
+    {
+        await using var dataSource = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_TEST_POSTGRES")!);
+        var messageId = "push_test_" + Guid.NewGuid().ToString("N");
+        var store = new NpgsqlChatPushStore(dataSource);
+        try
+        {
+            var claims = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+                new NpgsqlChatPushStore(dataSource).TryClaimDeliveryAsync(messageId, "recipient-a", "device-a", default)));
+            Assert.Single(claims.Where(claimed => claimed));
+            Assert.False(await store.TryClaimDeliveryAsync(messageId, "recipient-a", "device-a", default));
+            Assert.True(await store.TryClaimDeliveryAsync(messageId, "recipient-a", "device-b", default));
+            Assert.True(await store.TryClaimDeliveryAsync(messageId, "recipient-b", "device-a", default));
+        }
+        finally
+        {
+            await using var cleanup = dataSource.CreateCommand("DELETE FROM notification.chat_push_delivery WHERE message_id=@message_id");
+            cleanup.Parameters.AddWithValue("message_id", messageId);
+            await cleanup.ExecuteNonQueryAsync();
+        }
     }
 }
