@@ -46,6 +46,7 @@ public interface IAdminEventService
     // Same effect as the member stopping Live Mode.
     Task EndLiveSessionAsync(string communityId, string eventId, string memberId, CancellationToken ct, string? expectedSessionId = null);
     Task<IReadOnlyList<AdminVenueResponse>> GetVenuesAsync(string communityId, CancellationToken ct);
+    VenueOverlapResponse CheckVenueOverlap(string communityId, string venueId, DateTimeOffset startsAt, DateTimeOffset endsAt, string? eventId);
     Task<AdminVenueResponse> UpdateVenueAsync(string communityId, string venueId, AdminVenueUpdateRequest request, string? ifMatch, CancellationToken ct);
     Task<AdminVenueResponse> CreateVenueAsync(string communityId, AdminVenueCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<IReadOnlyList<VenuePackageResponse>> GetVenuePackagesAsync(string communityId, string? venueId, CancellationToken ct);
@@ -131,7 +132,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         else if (status is "PUBLISHED" or "ACTIVE") query = query.Where(x => x.Status == status && x.EndsAt > now);
         else if (status is not null) query = query.Where(x => x.Status == status);
         if (term.Length != 0) query = query.Where(x => x.Name.ToLower().Contains(term) || store.Venues.Any(v =>
-            v.CommunityId == communityId && v.VenueId == x.VenueId && v.Name.ToLower().Contains(term)));
+            v.VenueId == x.VenueId && v.Name.ToLower().Contains(term)));
         if (after is not null) query = query.Where(x => x.StartsAt < after.Time ||
             (x.StartsAt == after.Time && string.Compare(x.EventId, after.Id) < 0));
         var rows = query.OrderByDescending(x => x.StartsAt).ThenByDescending(x => x.EventId).Take(size + 1).ToArray();
@@ -164,9 +165,6 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
 
     private async Task<AdminEventResponse> CreateEventAsync(string communityId, AdminEventCreateRequest request, string idempotencyKey, string scope, string actorId, string origin, string? hostMemberId, CancellationToken ct)
     {
-        Validate(communityId, request.Name, request.Description, request.StartsAt, request.EndsAt, request.VenueId, request.Capacity, request.MinAttendees, request.Theme, request.VenuePackageId, request.CustomVenueText);
-        if (request.Publish && request.EndsAt <= DateTimeOffset.UtcNow) throw new DomainException("EVENT_ALREADY_ENDED", 409);
-        if (hostMemberId is not null && !store.Accounts.Any(x => x.MemberId == hostMemberId && x.CommunityId == communityId && x.Status == "ACTIVE" && x.DeletedAt == null)) throw new DomainException("EVENT_HOST_NOT_FOUND", 404);
         // Preserve replay compatibility with admin requests created before the hosting fields existed.
         var legacyAdminRequest = scope == "admin.event.create" && request is
             { HostMemberId: null, Capacity: null, MinAttendees: null, Theme: null, VenuePackageId: null, CustomVenueText: null };
@@ -185,7 +183,14 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         var idScope = scope == "admin.event.create" ? "event.create" : scope;
         var eventId = $"evt_{Hash(idScope, actorId, idempotencyKey)[..32]}";
         var existing = store.Events.SingleOrDefault(x => x.EventId == eventId);
-        if (existing is not null) return MapAll([existing])[0];
+        if (existing is not null)
+        {
+            if (existing.CommunityId != communityId) throw new DomainException("IDEMPOTENCY_RESULT_NOT_FOUND", 409);
+            return MapAll([existing])[0];
+        }
+        Validate(communityId, request.Name, request.Description, request.StartsAt, request.EndsAt, request.VenueId, request.Capacity, request.MinAttendees, request.Theme, request.VenuePackageId, request.CustomVenueText);
+        if (request.Publish && request.EndsAt <= DateTimeOffset.UtcNow) throw new DomainException("EVENT_ALREADY_ENDED", 409);
+        if (hostMemberId is not null && !store.Accounts.Any(x => x.MemberId == hostMemberId && x.CommunityId == communityId && x.Status == "ACTIVE" && x.DeletedAt == null)) throw new DomainException("EVENT_HOST_NOT_FOUND", 404);
 
         var row = new EventRecord
         {
@@ -222,7 +227,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         if (row.Status is ("PUBLISHED" or "ACTIVE") && row.EndsAt <= DateTimeOffset.UtcNow)
             throw new DomainException("EVENT_ALREADY_ENDED", 409);
         Validate(communityId, request.Name, request.Description, request.StartsAt, request.EndsAt, request.VenueId, request.Capacity, request.MinAttendees, request.Theme, request.VenuePackageId, request.CustomVenueText,
-            row.VenueId == request.VenueId && row.VenuePackageId == request.VenuePackageId && row.Capacity == request.Capacity);
+            row.VenueId == request.VenueId && row.VenuePackageId == request.VenuePackageId && row.Capacity == request.Capacity, row.VenueId == request.VenueId);
         if (request.Capacity is { } capacity && row.Capacity != capacity &&
             store.Registrations.Count(x => x.EventId == eventId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN")) > capacity)
             throw new DomainException("EVENT_CAPACITY_BELOW_CONFIRMED", 409);
@@ -548,10 +553,26 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         await store.SaveAsync(ct);
     }
 
+    public VenueOverlapResponse CheckVenueOverlap(string communityId, string venueId, DateTimeOffset startsAt, DateTimeOffset endsAt, string? eventId) =>
+        CheckVenueOverlap(store, communityId, venueId, startsAt, endsAt, eventId);
+
+    internal static VenueOverlapResponse CheckVenueOverlap(ICoreStore store, string communityId, string venueId, DateTimeOffset startsAt, DateTimeOffset endsAt, string? eventId)
+    {
+        if (endsAt <= startsAt) throw new DomainException("EVENT_TIME_RANGE_INVALID");
+        if (!store.Venues.Any(x => x.VenueId == venueId && x.Status == "ACTIVE" &&
+            (x.CommunityId == communityId || x.Availability == "PLATFORM" ||
+             store.Events.Any(e => e.EventId == eventId && e.CommunityId == communityId && e.VenueId == venueId))))
+            throw new DomainException("VENUE_NOT_FOUND", 404);
+        return new(store.Events.Any(e => e.VenueId == venueId &&
+            (e.Status == "PUBLISHED" || e.Status == "ACTIVE") &&
+            e.StartsAt < endsAt && e.EndsAt > startsAt &&
+            (e.EventId != eventId || e.CommunityId != communityId)));
+    }
+
     public Task<IReadOnlyList<AdminVenueResponse>> GetVenuesAsync(string communityId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        IReadOnlyList<AdminVenueResponse> result = store.Venues.Where(x => x.CommunityId == communityId).OrderBy(x => x.Name).AsEnumerable().Select(Map).ToArray();
+        IReadOnlyList<AdminVenueResponse> result = store.Venues.Where(x => x.CommunityId == communityId || x.Availability == "PLATFORM" || store.Events.Any(e => e.CommunityId == communityId && e.VenueId == x.VenueId)).OrderBy(x => x.Name).AsEnumerable().Select(x => Map(x, communityId)).ToArray();
         return Task.FromResult(result);
     }
 
@@ -582,6 +603,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
             {
                 VenueId = venueId,
                 CommunityId = communityId,
+                Availability = request.Availability ?? "COMMUNITY",
                 Name = request.Name.Trim(),
                 CountryCode = request.CountryCode.ToUpperInvariant(),
                 Region = request.Region?.Trim(),
@@ -601,18 +623,16 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         var venue = store.Venues.SingleOrDefault(x => x.CommunityId == communityId && x.VenueId == venueId)
             ?? throw new DomainException("VENUE_NOT_FOUND", 404);
         RequireVersion(ifMatch, venue.RowVersion);
-        ValidateVenue(new(request.Name, request.CountryCode, request.TimezoneId, request.City, request.Region, request.Details));
+        ValidateVenue(new(request.Name, request.CountryCode, request.TimezoneId, request.City, request.Region, request.Details, request.Availability));
         if (request.Details is { } details &&
             ((!string.IsNullOrWhiteSpace(venue.VenueType) && string.IsNullOrWhiteSpace(details.VenueType)) ||
              (!string.IsNullOrWhiteSpace(venue.Address) && string.IsNullOrWhiteSpace(details.Address))))
             throw new DomainException("VENUE_DETAILS_REQUIRED");
         if (request.Status is not ("ACTIVE" or "RETIRED")) throw new DomainException("VENUE_STATUS_INVALID");
         var now = DateTimeOffset.UtcNow;
-        if (venue.TimezoneId != request.TimezoneId && store.Events.Any(x => x.CommunityId == communityId &&
-            x.VenueId == venueId && (x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.EndsAt > now))
+        if (venue.TimezoneId != request.TimezoneId && store.Events.Any(x => x.VenueId == venueId && (x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.EndsAt > now))
             throw new DomainException("VENUE_TIMEZONE_IN_USE", 409);
-        if (venue.Status != request.Status && request.Status == "RETIRED" && store.Events.Any(x => x.CommunityId == communityId &&
-            x.VenueId == venueId && (x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.EndsAt > now))
+        if (venue.Status != request.Status && request.Status == "RETIRED" && store.Events.Any(x => x.VenueId == venueId && (x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.EndsAt > now))
             throw new DomainException("VENUE_IN_USE", 409);
         venue.Name = request.Name.Trim();
         venue.CountryCode = request.CountryCode.ToUpperInvariant();
@@ -620,6 +640,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         venue.Region = request.Region?.Trim();
         venue.TimezoneId = request.TimezoneId;
         venue.Status = request.Status;
+        if (request.Availability is not null) venue.Availability = request.Availability;
         if (request.Details is not null) ApplyVenueDetails(venue, request.Details);
         venue.UpdatedAt = now;
         await store.SaveAsync(ct);
@@ -628,6 +649,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
 
     private static void ValidateVenue(AdminVenueCreateRequest request)
     {
+        if (request.Availability is not null and not ("COMMUNITY" or "PLATFORM")) throw new DomainException("VENUE_AVAILABILITY_INVALID");
         if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 200) throw new DomainException("VENUE_INVALID");
         if (request.CountryCode is not { Length: 2 } || !request.CountryCode.All(char.IsAsciiLetter)) throw new DomainException("VENUE_COUNTRY_INVALID");
         if (request.City?.Length > 120 || request.Region?.Length > 120) throw new DomainException("VENUE_INVALID");
@@ -664,7 +686,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
     public Task<IReadOnlyList<VenuePackageResponse>> GetVenuePackagesAsync(string communityId, string? venueId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var venueIds = store.Venues.Where(x => x.CommunityId == communityId).Select(x => x.VenueId).ToArray();
+        var venueIds = store.Venues.Where(x => x.CommunityId == communityId || x.Availability == "PLATFORM" || store.Events.Any(e => e.CommunityId == communityId && e.VenueId == x.VenueId)).Select(x => x.VenueId).ToArray();
         IReadOnlyList<VenuePackageResponse> result = store.VenuePackages
             .Where(x => venueIds.Contains(x.VenueId) && (venueId == null || x.VenueId == venueId))
             .OrderBy(x => x.Name).AsEnumerable().Select(MapVenuePackage).ToArray();
@@ -674,7 +696,7 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
     public Task<VenuePackageResponse> GetVenuePackageAsync(string communityId, string venuePackageId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var package = FindVenuePackage(communityId, venuePackageId);
+        var package = FindVenuePackage(communityId, venuePackageId, false);
         return Task.FromResult(MapVenuePackage(package));
     }
 
@@ -708,18 +730,18 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         return MapVenuePackage(row);
     }
 
-    private VenuePackage FindVenuePackage(string communityId, string venuePackageId) =>
+    private VenuePackage FindVenuePackage(string communityId, string venuePackageId, bool ownerOnly = true) =>
         (from package in store.VenuePackages
          join venue in store.Venues on package.VenueId equals venue.VenueId
-         where package.VenuePackageId == venuePackageId && venue.CommunityId == communityId
+         where package.VenuePackageId == venuePackageId && (venue.CommunityId == communityId || (!ownerOnly && (venue.Availability == "PLATFORM" || store.Events.Any(e => e.CommunityId == communityId && e.VenueId == venue.VenueId))))
          select package).SingleOrDefault() ?? throw new DomainException("VENUE_PACKAGE_NOT_FOUND", 404);
 
-    private void Validate(string communityId, string name, string? description, DateTimeOffset startsAt, DateTimeOffset endsAt, string? venueId, short? capacity, short? minAttendees, string? theme, string? venuePackageId, string? customVenueText, bool keepPackage = false)
+    private void Validate(string communityId, string name, string? description, DateTimeOffset startsAt, DateTimeOffset endsAt, string? venueId, short? capacity, short? minAttendees, string? theme, string? venuePackageId, string? customVenueText, bool keepPackage = false, bool keepVenue = false)
     {
         if (string.IsNullOrWhiteSpace(name) || name.Length > 250 || description?.Length > 2000 || theme?.Length > 120 || customVenueText?.Length > 300) throw new DomainException("EVENT_INVALID");
         if (endsAt <= startsAt) throw new DomainException("EVENT_TIME_RANGE_INVALID");
         if (capacity is <= 0 || minAttendees is <= 0 || (minAttendees is not null && (capacity is null || minAttendees > capacity))) throw new DomainException("EVENT_GUEST_LIMITS_INVALID");
-        if (venueId is not null && !store.Venues.Any(x => x.VenueId == venueId && x.CommunityId == communityId && x.Status == "ACTIVE")) throw new DomainException("VENUE_NOT_FOUND", 404);
+        if (venueId is not null && !store.Venues.Any(x => x.VenueId == venueId && (keepVenue || x.CommunityId == communityId || x.Availability == "PLATFORM") && x.Status == "ACTIVE")) throw new DomainException("VENUE_NOT_FOUND", 404);
         if (venuePackageId is not null && !keepPackage)
         {
             var package = store.VenuePackages.SingleOrDefault(x => x.VenuePackageId == venuePackageId && x.VenueId == venueId && x.Status == "ACTIVE")
@@ -804,8 +826,8 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         .OrderByDescending(x => x.PolicyVersion)
         .FirstOrDefault();
 
-    private static AdminVenueResponse Map(Venue x) => new(x.VenueId, x.Name, x.CountryCode, x.Region, x.City, x.TimezoneId, x.Status, x.CreatedAt, $"\"{x.RowVersion}\"",
-        new(x.VenueType, x.Cuisines, x.Description, x.VenueGroup, x.Locality, x.Address, x.Latitude, x.Longitude, x.ContactPhone));
+    private static AdminVenueResponse Map(Venue x, string? communityId = null) => new(x.VenueId, x.Name, x.CountryCode, x.Region, x.City, x.TimezoneId, x.Status, x.CreatedAt, $"\"{x.RowVersion}\"",
+        new(x.VenueType, x.Cuisines, x.Description, x.VenueGroup, x.Locality, x.Address, x.Latitude, x.Longitude, x.ContactPhone), x.Availability, x.CommunityId, communityId is null || x.CommunityId == communityId || x.Availability == "PLATFORM");
     internal static VenuePackageResponse MapVenuePackage(VenuePackage x) => new(x.VenuePackageId, x.VenueId, x.Name, x.Description, x.PriceMinor, x.Currency, x.MinGuests, x.MaxGuests, x.Status, $"\"{x.RowVersion}\"");
     private static string AggregateKey(string eventId, string memberId)
     {

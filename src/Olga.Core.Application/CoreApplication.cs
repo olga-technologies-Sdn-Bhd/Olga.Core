@@ -95,6 +95,7 @@ public interface ICoreService
     Task<MemberLookupResponse> LookupMemberByEmailAsync(MemberLookupRequest request, CancellationToken ct, bool emailProofVerified = false);
     Task<MemberLookupResponse> LookupMemberByPhoneAsync(PhoneMemberLookupRequest request, CancellationToken ct);
     Task<MemberLookupResponse> LinkVerifiedEmailAsync(LinkVerifiedEmailRequest request, string idempotencyKey, CancellationToken ct);
+    Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct);
     Task<PhoneVerificationStartResponse> StartPhoneVerificationAsync(PhoneVerificationStartRequest request, string idempotencyKey, CancellationToken ct);
     Task<PhoneVerificationCheckResponse> CheckPhoneVerificationAsync(PhoneVerificationCheckRequest request, string idempotencyKey, CancellationToken ct);
     Task ProvisionMemberAsync(string memberId, CancellationToken ct);
@@ -273,8 +274,14 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             new[] { request.DisplayName, request.Headline, request.ProfessionalSummary, request.RoleCategory }.Count(value => !string.IsNullOrWhiteSpace(value)) * 25m,
             identities);
         await store.CreateMemberAsync(member, ct);
-        return new MemberRegistrationResponse(memberId, identities.FirstOrDefault(x => x.Provider == "EMAIL")?.DisplayHint,
-            identities.FirstOrDefault(x => x.Provider == "PHONE")?.DisplayHint, "DRAFT", "\"1\"");
+        // A reused registration key must never return another identity's member.
+        var registered = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE" && (x.Provider == "EMAIL" || x.Provider == "PHONE"))
+            .Select(x => new { x.Provider, x.ProviderSubjectHash, x.DisplayHint }).ToList();
+        if (registered.Count != identities.Count || identities.Any(proof => !registered.Any(x => x.Provider == proof.Provider && x.ProviderSubjectHash == proof.SubjectHash)))
+            throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+        var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+        return new MemberRegistrationResponse(memberId, registered.FirstOrDefault(x => x.Provider == "EMAIL")?.DisplayHint,
+            registered.FirstOrDefault(x => x.Provider == "PHONE")?.DisplayHint, profile.Status, $"\"{profile.Version}\"");
     }
 
     public async Task<MemberLookupResponse> LookupMemberByEmailAsync(MemberLookupRequest request, CancellationToken ct, bool emailProofVerified = false)
@@ -331,12 +338,14 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             throw new DomainException("PHONE_VERIFICATION_INVALID", 403);
         var emailHash = identityProtector.EmailLookupHash(request.Email);
         var phoneHash = identityProtector.PhoneLookupHash(request.Phone);
-        return await store.RunEventWriteAsync($"identity-phone:{phoneHash}", $"identity-email:{emailHash}", async () =>
+        var memberId = store.Identities.Where(x => x.Provider == "PHONE" && x.ProviderSubjectHash == phoneHash).Select(x => x.MemberId).SingleOrDefault()
+            ?? store.Identities.Where(x => x.Provider == "EMAIL" && x.ProviderSubjectHash == emailHash).Select(x => x.MemberId).SingleOrDefault()
+            ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
+        return await store.RunEventWriteAsync($"member-contact:{memberId}", null, async () =>
         {
             var emailIdentity = store.Identities.SingleOrDefault(x => x.Provider == "EMAIL" && x.ProviderSubjectHash == emailHash);
             var phoneIdentity = store.Identities.SingleOrDefault(x => x.Provider == "PHONE" && x.ProviderSubjectHash == phoneHash);
-            var memberId = phoneIdentity?.MemberId ?? emailIdentity?.MemberId
-                ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
+            if (phoneIdentity is null && emailIdentity is null) throw new DomainException("MEMBER_NOT_REGISTERED", 404);
             EnsureNotDeletionPending(memberId);
             if (emailIdentity is not null && (emailIdentity.MemberId != memberId || emailIdentity.Status != "ACTIVE") ||
                 phoneIdentity is not null && (phoneIdentity.MemberId != memberId || phoneIdentity.Status != "ACTIVE"))
@@ -366,6 +375,77 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             }
             await store.SaveAsync(ct);
             return new MemberLookupResponse(memberId, profile.DisplayName, profile.Status, $"\"{profile.Version}\"", true, true);
+        }, ct);
+    }
+
+    public async Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
+        if (string.IsNullOrWhiteSpace(ifMatch)) throw new DomainException("IF_MATCH_REQUIRED", 428);
+        // The API validates email tokens; phone proofs are validated against the exact number here.
+        ProtectedIdentity Protect(MemberContactProof proof)
+        {
+            if (proof is null || string.IsNullOrWhiteSpace(proof.Value) || string.IsNullOrWhiteSpace(proof.VerificationToken))
+                throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
+            return proof.Provider switch
+            {
+                "EMAIL" => identityProtector.ProtectEmail(memberId, proof.Value, false),
+                "PHONE" when PhoneVerification().ValidateProof(proof.Value, proof.VerificationToken) => identityProtector.ProtectPhone(memberId, proof.Value, false, true),
+                "PHONE" => throw new DomainException("PHONE_VERIFICATION_INVALID", 403),
+                _ => throw new DomainException("MEMBER_IDENTITY_INVALID")
+            };
+        }
+        var current = Protect(request.Current);
+        var contact = Protect(request.Contact);
+        const string scope = "iam.update_contact";
+        var requestHash = Hash(scope, current.Provider, current.SubjectHash, contact.Provider, contact.SubjectHash, ifMatch);
+        // Serialize contact changes for this member, including registration recovery linking.
+        // The unique provider/subject index protects contacts claimed by different members.
+        return await store.RunEventWriteAsync($"member-contact:{memberId}", null, async () =>
+        {
+            EnsureNotDeletionPending(memberId);
+            if (!store.Accounts.Any(x => x.MemberId == memberId && x.Status == "ACTIVE")) throw new DomainException("MEMBER_NOT_ACTIVE", 403);
+            var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+            var now = DateTimeOffset.UtcNow;
+            var replay = store.IdempotencyRecords.SingleOrDefault(x => x.Scope == scope && x.ActorId == memberId && x.IdempotencyKey == idempotencyKey);
+            if (replay is not null && replay.ExpiresAt > now)
+            {
+                if (replay.RequestHash != requestHash) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+                return WithContactHints(Map(profile));
+            }
+            var identities = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE").ToList();
+            if (!identities.Any(x => x.Provider == current.Provider && x.ProviderSubjectHash == current.SubjectHash && x.VerifiedAt != null))
+                throw new DomainException("CONTACT_ACCOUNT_MISMATCH", 403);
+            EnsureProfileEtag(profile, ifMatch);
+            var existing = store.Identities.SingleOrDefault(x => x.Provider == contact.Provider && x.ProviderSubjectHash == contact.SubjectHash);
+            if (existing is not null && (existing.MemberId != memberId || existing.Status != "ACTIVE"))
+                throw new DomainException("MEMBER_IDENTITY_ALREADY_REGISTERED", 409);
+            var target = identities.SingleOrDefault(x => x.Provider == contact.Provider);
+            if (existing is not null && existing.Id != target?.Id)
+                throw new DomainException("MEMBER_IDENTITY_ALREADY_REGISTERED", 409);
+            if (target is null)
+            {
+                target = new MemberIdentity { MemberId = memberId, Provider = contact.Provider, IsPrimary = false };
+                store.Add(target);
+            }
+            target.ProviderSubjectHash = contact.SubjectHash;
+            target.ProviderSubjectCiphertext = contact.SubjectCiphertext;
+            target.DisplayHint = contact.DisplayHint;
+            target.VerifiedAt = now;
+            TouchProfile(profile);
+            store.Add(new AuditEvent { ActorType = "MEMBER", ActorId = memberId, Action = "MEMBER_CONTACT_VERIFIED",
+                ResourceType = "MEMBER", ResourceId = memberId, CorrelationId = Guid.NewGuid().ToString("N") });
+            if (replay is null)
+            {
+                replay = new IdempotencyRecord { Scope = scope, ActorId = memberId, IdempotencyKey = idempotencyKey };
+                store.Add(replay);
+            }
+            replay.RequestHash = requestHash;
+            replay.StatusCode = 200;
+            replay.ResponseRef = memberId;
+            replay.ExpiresAt = now.AddHours(24);
+            await store.SaveAsync(ct);
+            return WithContactHints(Map(profile));
         }, ct);
     }
 
@@ -1063,11 +1143,11 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
     public async Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct)
     {
-        var community = MemberCommunity(memberId);
+        var community = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
         var events = await GetEventsAsync(memberId, ct);
         var now = DateTimeOffset.UtcNow;
         return store.Venues
-            .Where(x => x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+            .Where(x => x.Status == "ACTIVE" && (x.CommunityId == community || x.Availability == "PLATFORM"))
             .OrderBy(x => x.Name)
             .ToList()
             .Select(v =>
@@ -1081,8 +1161,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
     public async Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct)
     {
-        var community = MemberCommunity(memberId);
-        var venue = store.Venues.SingleOrDefault(x => x.VenueId == venueId && x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+        var community = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
+        var venue = store.Venues.SingleOrDefault(x => x.VenueId == venueId && x.Status == "ACTIVE" && (x.CommunityId == community || x.Availability == "PLATFORM" || store.Events.Any(e => e.VenueId == venueId && e.CommunityId == community && (e.Status == "PUBLISHED" || e.Status == "ACTIVE") && e.EndsAt > DateTimeOffset.UtcNow)))
             ?? throw new DomainException("VENUE_NOT_FOUND", 404);
         var now = DateTimeOffset.UtcNow;
         var here = VenueEvents(await GetEventsAsync(memberId, ct), venue.VenueId, now);

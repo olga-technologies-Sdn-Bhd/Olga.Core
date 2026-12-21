@@ -260,6 +260,7 @@ public sealed class EventMatchingPolicy
 
 public sealed class Venue
 {
+    public string Availability { get; set; } = "COMMUNITY";
     public string VenueId { get; set; } = "";
     public string? VenueType { get; set; }
     public string[] Cuisines { get; set; } = [];
@@ -324,6 +325,7 @@ public sealed class MemberIdentity
     public bool IsPrimary { get; set; }
     public string Status { get; set; } = "ACTIVE";
     public DateTimeOffset? VerifiedAt { get; set; }
+    public long RowVersion { get; set; } = 1;
 }
 
 public sealed class EventRegistration

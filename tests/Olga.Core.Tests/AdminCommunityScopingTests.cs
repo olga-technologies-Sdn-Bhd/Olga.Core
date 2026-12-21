@@ -55,6 +55,39 @@ public sealed class AdminCommunityScopingTests
     }
 
     [Fact]
+    public async Task Platform_venues_are_shared_without_leaking_event_details_and_overlap_is_advisory()
+    {
+        await using var db = Database();
+        var now = DateTimeOffset.UtcNow.AddDays(1);
+        db.Set<Venue>().AddRange(
+            new Venue { VenueId = "global", CommunityId = "olga", Name = "Shared", CountryCode = "MY", Availability = "PLATFORM" },
+            new Venue { VenueId = "local", CommunityId = "olga", Name = "Local", CountryCode = "MY" });
+        db.EventRecords.Add(new EventRecord { EventId = "other-event", CommunityId = "olga", VenueId = "global", Name = "Other",
+            Status = "PUBLISHED", StartsAt = now, EndsAt = now.AddHours(2) });
+        await db.SaveChangesAsync();
+        var service = new AdminEventService(db);
+
+        var available = Assert.Single(await service.GetVenuesAsync("other", default));
+        Assert.Equal("global", available.VenueId);
+        Assert.True(available.AvailableForBooking);
+        Assert.True(service.CheckVenueOverlap("other", "global", now.AddMinutes(30), now.AddHours(1), null).HasOverlap);
+        Assert.False(service.CheckVenueOverlap("other", "global", now.AddHours(2), now.AddHours(3), null).HasOverlap);
+        Assert.False(service.CheckVenueOverlap("olga", "global", now, now.AddHours(2), "other-event").HasOverlap);
+        Assert.Throws<DomainException>(() => service.CheckVenueOverlap("other", "local", now, now.AddHours(1), null));
+
+        var request = new AdminEventCreateRequest("Independent event", now, now.AddHours(1), VenueId: "global");
+        var created = await service.CreateEventAsync("other", request, "shared-venue-create", default);
+        Assert.Equal("global", created.VenueId);
+
+        db.Venues.Single(x => x.VenueId == "global").Availability = "COMMUNITY";
+        await db.SaveChangesAsync();
+        Assert.False(Assert.Single(await service.GetVenuesAsync("other", default)).AvailableForBooking);
+        Assert.Equal(created.EventId, (await service.CreateEventAsync("other", request, "shared-venue-create", default)).EventId);
+        Assert.Equal("global", (await service.GetEventAsync("other", created.EventId, default)).VenueId);
+        await Assert.ThrowsAsync<DomainException>(() => service.CreateEventAsync("other", request, "new-event", default));
+    }
+
+    [Fact]
     public async Task Pending_venue_images_are_private_and_never_servable()
     {
         await using var db = Database();
@@ -106,6 +139,17 @@ public sealed class AdminCommunityScopingTests
             var denied = await Assert.ThrowsAsync<DomainException>(() => service.ReadMemberApprovedAsync(memberId, venue.VenueId, default));
             Assert.Equal("VENUE_IMAGE_NOT_FOUND", denied.Code);
         }
+
+        venue.Availability = "PLATFORM";
+        await db.SaveChangesAsync();
+        var shared = await service.ReadMemberApprovedAsync("member-b", venue.VenueId, default);
+        await using (var content = shared.Content)
+        {
+            using var buffer = new MemoryStream();
+            await content.CopyToAsync(buffer);
+            Assert.Equal(expected, buffer.ToArray());
+        }
+        await Assert.ThrowsAsync<DomainException>(() => service.ReadMemberApprovedAsync("member-c", venue.VenueId, default));
 
         venue.Status = "RETIRED";
         await db.SaveChangesAsync();

@@ -10,6 +10,7 @@ public interface IHostedEventService
     Task<HostedEventResponse> GetAsync(string memberId, string eventId, CancellationToken ct);
     Task<HostedEventInvitationResponse> GetInvitationAsync(string memberId, string eventId, CancellationToken ct);
     Task<IReadOnlyList<HostedVenueOption>> GetVenueOptionsAsync(string memberId, CancellationToken ct);
+    VenueOverlapResponse CheckVenueOverlap(string memberId, string venueId, DateTimeOffset startsAt, DateTimeOffset endsAt, string? eventId);
     Task<HostedEventResponse> CreateAsync(string memberId, HostedEventCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<HostedEventResponse> UpdateAsync(string memberId, string eventId, HostedEventUpdateRequest request, string? ifMatch, CancellationToken ct);
     Task<HostedEventResponse> PublishAsync(string memberId, string eventId, string? ifMatch, CancellationToken ct);
@@ -28,11 +29,18 @@ public sealed class HostedEventService(ICoreStore store, IEventAuthoringService 
         return (await events.GetHostedEventsAsync(ActiveCommunity(memberId), memberId, ct)).Select(MapEvent).ToArray();
     }
 
+    public VenueOverlapResponse CheckVenueOverlap(string memberId, string venueId, DateTimeOffset startsAt, DateTimeOffset endsAt, string? eventId)
+    {
+        var communityId = ActiveCommunity(memberId);
+        if (eventId is not null) RequireOwned(memberId, eventId);
+        return AdminEventService.CheckVenueOverlap(store, communityId, venueId, startsAt, endsAt, eventId);
+    }
+
     public Task<IReadOnlyList<HostedVenueOption>> GetVenueOptionsAsync(string memberId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         var communityId = ActiveCommunity(memberId);
-        var venues = store.Venues.Where(x => x.CommunityId == communityId && x.Status == "ACTIVE").OrderBy(x => x.Name).ToArray();
+        var venues = store.Venues.Where(x => (x.CommunityId == communityId || x.Availability == "PLATFORM") && x.Status == "ACTIVE").OrderBy(x => x.Name).ToArray();
         var ids = venues.Select(x => x.VenueId).ToArray();
         var packages = store.VenuePackages.Where(x => ids.Contains(x.VenueId) && x.Status == "ACTIVE").OrderBy(x => x.Name)
             .AsEnumerable().ToLookup(x => x.VenueId, AdminEventService.MapVenuePackage);
