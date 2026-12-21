@@ -28,6 +28,131 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Registration_key_cannot_be_reused_for_different_verified_contacts()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var first = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Member", "original@example.com"), "same-key", default);
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.RegisterMemberAsync("olga",
+            new MemberCreateRequest("Member", "other@example.com"), "same-key", default));
+        Assert.Equal("IDEMPOTENCY_KEY_REUSED", error.Code);
+        Assert.Single(db.MemberProfiles);
+        Assert.Single(db.MemberIdentities);
+        Assert.Equal(first.MemberId, (await service.LookupMemberByEmailAsync(new("original@example.com"), default)).MemberId);
+    }
+
+    [Fact]
+    public async Task Phone_first_member_links_verified_email_without_creating_another_member()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var registered = await service.RegisterMemberAsync("olga",
+            new MemberCreateRequest("Member", Phone: "+60123456789", PhoneVerificationToken: "verified"), "phone-first", default);
+        var request = new LinkVerifiedEmailRequest("member@example.com", "+60123456789", "verified");
+        var linked = await service.LinkVerifiedEmailAsync(request, "link-email", default);
+        var replay = await service.LinkVerifiedEmailAsync(request, "link-email", default);
+        Assert.Equal(registered.MemberId, linked.MemberId);
+        Assert.Equal(linked.MemberId, replay.MemberId);
+        Assert.True(linked.EmailVerified);
+        Assert.True(linked.PhoneVerified);
+        Assert.Single(db.MemberProfiles);
+        Assert.Equal(2, db.MemberIdentities.Count());
+    }
+
+    [Fact]
+    public async Task Verified_identities_on_different_accounts_cannot_be_merged()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        await service.RegisterMemberAsync("olga", new MemberCreateRequest("Phone", Phone: "+60123456789", PhoneVerificationToken: "verified"), "phone-first", default);
+        await service.RegisterMemberAsync("olga", new MemberCreateRequest("Email", Email: "member@example.com"), "email-first", default);
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.LinkVerifiedEmailAsync(
+            new("member@example.com", "+60123456789", "verified"), "link-conflict", default));
+        Assert.Equal("MEMBER_IDENTITY_ALREADY_REGISTERED", error.Code);
+        Assert.Equal(2, db.MemberProfiles.Count());
+    }
+
+    [Theory]
+    [InlineData("different@example.com", "+60123456789")]
+    [InlineData("member@example.com", "+60987654321")]
+    public async Task Existing_member_cannot_sign_in_with_a_different_verified_identity(string email, string phone)
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var original = await service.RegisterMemberAsync("olga",
+            new MemberCreateRequest("Member", "member@example.com", "+60123456789", PhoneVerificationToken: "verified"), "register-original", default);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.LinkVerifiedEmailAsync(
+            new(email, phone, "verified"), "link-mismatch", default));
+
+        Assert.Equal("MEMBER_IDENTITY_ALREADY_LINKED", error.Code);
+        Assert.Single(db.MemberProfiles);
+        Assert.Equal(2, db.MemberIdentities.Count());
+        Assert.Equal(original.MemberId, (await service.LookupMemberByEmailAsync(new("member@example.com"), default)).MemberId);
+        Assert.Equal(original.MemberId, (await service.LookupMemberByPhoneAsync(new("+60123456789", "verified"), default)).MemberId);
+    }
+
+    [Fact]
+    public async Task Email_only_member_can_add_and_change_mobile_without_changing_member_id()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var registered = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Member", "member@example.com"), "email-only", default);
+        var email = new MemberContactProof("EMAIL", "member@example.com", "verified");
+        var initial = new MemberContactUpdateRequest(email, new("PHONE", "+60123456789", "verified"));
+        var added = await service.UpdateContactAsync(registered.MemberId, initial, "add-phone", registered.ETag, default);
+        Assert.True(added.EmailVerified);
+        Assert.True(added.PhoneVerified);
+        Assert.Equal(registered.MemberId, (await service.LookupMemberByPhoneAsync(new("+60123456789", "verified"), default)).MemberId);
+        var change = new MemberContactUpdateRequest(email, new("PHONE", "+60987654321", "verified"));
+        var updated = await service.UpdateContactAsync(registered.MemberId, change, "change-phone", added.ETag, default);
+        var replay = await service.UpdateContactAsync(registered.MemberId, change, "change-phone", added.ETag, default);
+        Assert.Equal(updated.ETag, replay.ETag);
+        Assert.Equal(registered.MemberId, (await service.LookupMemberByPhoneAsync(new("+60987654321", "verified"), default)).MemberId);
+        var old = await Assert.ThrowsAsync<DomainException>(() => service.LookupMemberByPhoneAsync(new("+60123456789", "verified"), default));
+        Assert.Equal("MEMBER_NOT_REGISTERED", old.Code);
+        Assert.Equal(2, db.MemberIdentities.Count());
+        Assert.Single(db.MemberProfiles);
+    }
+
+    [Fact]
+    public async Task Phone_only_member_can_add_and_change_email_with_verified_current_contact()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var registered = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Member", Phone: "+60123456789", PhoneVerificationToken: "verified"), "phone-only", default);
+        var phone = new MemberContactProof("PHONE", "+60123456789", "verified");
+        var added = await service.UpdateContactAsync(registered.MemberId, new(phone, new("EMAIL", "old@example.com", "verified")), "add-email", registered.ETag, default);
+        var changed = await service.UpdateContactAsync(registered.MemberId, new(new("EMAIL", "old@example.com", "verified"), new("EMAIL", "new@example.com", "verified")), "change-email", added.ETag, default);
+        Assert.True(changed.EmailVerified);
+        Assert.True(changed.PhoneVerified);
+        Assert.Equal(registered.MemberId, (await service.LookupMemberByEmailAsync(new("new@example.com"), default)).MemberId);
+        var old = await Assert.ThrowsAsync<DomainException>(() => service.LookupMemberByEmailAsync(new("old@example.com"), default));
+        Assert.Equal("MEMBER_NOT_REGISTERED", old.Code);
+        Assert.Equal(2, db.MemberIdentities.Count());
+    }
+
+    [Fact]
+    public async Task Contact_change_rejects_another_accounts_proof_or_a_taken_contact()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var first = await service.RegisterMemberAsync("olga", new MemberCreateRequest("First", "first@example.com"), "first", default);
+        await service.RegisterMemberAsync("olga", new MemberCreateRequest("Other", Phone: "+60123456789", PhoneVerificationToken: "verified"), "other", default);
+        var wrongOwner = await Assert.ThrowsAsync<DomainException>(() => service.UpdateContactAsync(first.MemberId,
+            new(new("PHONE", "+60123456789", "verified"), new("EMAIL", "replacement@example.com", "verified")), "wrong-owner", first.ETag, default));
+        Assert.Equal("CONTACT_ACCOUNT_MISMATCH", wrongOwner.Code);
+        var taken = await Assert.ThrowsAsync<DomainException>(() => service.UpdateContactAsync(first.MemberId,
+            new(new("EMAIL", "first@example.com", "verified"), new("PHONE", "+60123456789", "verified")), "taken", first.ETag, default));
+        Assert.Equal("MEMBER_IDENTITY_ALREADY_REGISTERED", taken.Code);
+        var invalid = await Assert.ThrowsAsync<DomainException>(() => service.UpdateContactAsync(first.MemberId,
+            new(new("EMAIL", "first@example.com", "verified"), new("PHONE", "+60987654321", "invalid")), "invalid", first.ETag, default));
+        Assert.Equal("PHONE_VERIFICATION_INVALID", invalid.Code);
+        Assert.Equal(2, db.MemberIdentities.Count());
+        Assert.Equal(first.MemberId, (await service.LookupMemberByEmailAsync(new("first@example.com"), default)).MemberId);
+    }
+
+    [Fact]
     public async Task Member_lookup_by_email_returns_the_registered_draft_member_for_any_case_or_whitespace()
     {
         await using var db = Db();
@@ -219,6 +344,27 @@ public sealed class CoreServiceTests
         Assert.Equal("*********3210", own.PhoneHint);
         Assert.Equal((registered.EmailHint, registered.PhoneHint), (own.EmailHint, own.PhoneHint));
         Assert.Equal((own.EmailHint, own.PhoneHint), (updated.EmailHint, updated.PhoneHint));
+    }
+
+    [Fact]
+    public async Task Structured_profile_survives_legacy_edits_and_is_private_to_the_member()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var registered = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Member", "member@example.com"), "register-profile", default);
+        var viewer = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Viewer", "viewer@example.com"), "register-viewer", default);
+        var details = new ProfessionalDetails("Director", "Company", "Technology", "Kuala Lumpur", "Scaling", "Universities", ["Malaysia"]);
+        var offering = new ProfileOffering("offer_1", "We provide enterprise workforce training programmes for universities and employers.");
+        var saved = await service.UpdateProfileAsync(registered.MemberId,
+            new("Member", "Director", "Professional introduction", "Director", ProfessionalDetails: details, Offerings: [offering]), registered.ETag, default);
+        var legacy = await service.UpdateProfileAsync(registered.MemberId,
+            new("Member", "Director", "Updated introduction", "Director"), saved.ETag, default);
+        Assert.Equal("Company", legacy.ProfessionalDetails?.Organization);
+        Assert.Single(legacy.Offerings!);
+        Assert.Equal("offer_1", legacy.Offerings![0].OfferingId);
+        var visible = await service.GetVisibleProfileAsync(viewer.MemberId, registered.MemberId, default);
+        Assert.Null(visible.ProfessionalDetails);
+        Assert.Null(visible.Offerings);
     }
 
     [Fact]

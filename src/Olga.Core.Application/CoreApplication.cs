@@ -74,6 +74,7 @@ public interface ICoreStore
     Task<IReadOnlyList<MatchScore>> GetMatchScoresAsync(long[] matchResultIds, CancellationToken ct);
     // Reads the member's own nlp.nlp_intent rows; empty when the store has no NLP data.
     Task<IReadOnlyList<ExportIntent>> GetMemberIntentsAsync(string memberId, CancellationToken ct);
+    Task<IReadOnlyList<string>> GetActiveVentureIdsAsync(string memberId, CancellationToken ct);
     // Distinct eligible NLP match pairs found in an event; null when the store has no NLP data or no read access.
     Task<IReadOnlyList<(string RequesterId, string CandidateId)>?> GetEventMatchPairsAsync(string eventId, CancellationToken ct);
 }
@@ -91,8 +92,10 @@ public sealed record IdempotencyClaim(bool Acquired, string RequestHash, short? 
 public interface ICoreService
 {
     Task<MemberRegistrationResponse> RegisterMemberAsync(string communityId, MemberCreateRequest request, string idempotencyKey, CancellationToken ct);
-    Task<MemberLookupResponse> LookupMemberByEmailAsync(MemberLookupRequest request, CancellationToken ct);
+    Task<MemberLookupResponse> LookupMemberByEmailAsync(MemberLookupRequest request, CancellationToken ct, bool emailProofVerified = false);
     Task<MemberLookupResponse> LookupMemberByPhoneAsync(PhoneMemberLookupRequest request, CancellationToken ct);
+    Task<MemberLookupResponse> LinkVerifiedEmailAsync(LinkVerifiedEmailRequest request, string idempotencyKey, CancellationToken ct);
+    Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct);
     Task<PhoneVerificationStartResponse> StartPhoneVerificationAsync(PhoneVerificationStartRequest request, string idempotencyKey, CancellationToken ct);
     Task<PhoneVerificationCheckResponse> CheckPhoneVerificationAsync(PhoneVerificationCheckRequest request, string idempotencyKey, CancellationToken ct);
     Task ProvisionMemberAsync(string memberId, CancellationToken ct);
@@ -271,23 +274,32 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             new[] { request.DisplayName, request.Headline, request.ProfessionalSummary, request.RoleCategory }.Count(value => !string.IsNullOrWhiteSpace(value)) * 25m,
             identities);
         await store.CreateMemberAsync(member, ct);
-        return new MemberRegistrationResponse(memberId, identities.FirstOrDefault(x => x.Provider == "EMAIL")?.DisplayHint,
-            identities.FirstOrDefault(x => x.Provider == "PHONE")?.DisplayHint, "DRAFT", "\"1\"");
+        // A reused registration key must never return another identity's member.
+        var registered = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE" && (x.Provider == "EMAIL" || x.Provider == "PHONE"))
+            .Select(x => new { x.Provider, x.ProviderSubjectHash, x.DisplayHint }).ToList();
+        if (registered.Count != identities.Count || identities.Any(proof => !registered.Any(x => x.Provider == proof.Provider && x.ProviderSubjectHash == proof.SubjectHash)))
+            throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+        var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+        return new MemberRegistrationResponse(memberId, registered.FirstOrDefault(x => x.Provider == "EMAIL")?.DisplayHint,
+            registered.FirstOrDefault(x => x.Provider == "PHONE")?.DisplayHint, profile.Status, $"\"{profile.Version}\"");
     }
 
-    public Task<MemberLookupResponse> LookupMemberByEmailAsync(MemberLookupRequest request, CancellationToken ct)
+    public async Task<MemberLookupResponse> LookupMemberByEmailAsync(MemberLookupRequest request, CancellationToken ct, bool emailProofVerified = false)
     {
         ct.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(request.Email)) throw new DomainException("MEMBER_IDENTITY_REQUIRED");
         var subjectHash = identityProtector.EmailLookupHash(request.Email);
-        var memberId = store.Identities
+        var identity = store.Identities
             .Where(x => x.Provider == "EMAIL" && x.ProviderSubjectHash == subjectHash && x.Status == "ACTIVE")
-            .Select(x => x.MemberId)
+            .Select(x => new { x.Id, x.MemberId, x.VerifiedAt })
             .FirstOrDefault() ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
+        var memberId = identity.MemberId;
         if (IsDeletionPending(memberId)) throw DeletionPending(memberId);
+        if (emailProofVerified && identity.VerifiedAt is null) await store.MarkIdentityVerifiedAsync(identity.Id, memberId, ct);
         var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
         var mapped = Map(profile);
-        return Task.FromResult(new MemberLookupResponse(mapped.MemberId, profile.DisplayName, mapped.ProfileStatus, mapped.ETag));
+        var verified = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE" && x.VerifiedAt != null).Select(x => x.Provider).ToArray();
+        return new MemberLookupResponse(mapped.MemberId, profile.DisplayName, mapped.ProfileStatus, mapped.ETag, emailProofVerified || verified.Contains("EMAIL"), verified.Contains("PHONE"));
     }
 
     public async Task<MemberLookupResponse> LookupMemberByPhoneAsync(PhoneMemberLookupRequest request, CancellationToken ct)
@@ -313,7 +325,128 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (!store.Profiles.Any(x => x.MemberId == memberId)) await store.EnsureMemberAsync(memberId, ct);
         var profile = store.Profiles.Single(x => x.MemberId == memberId);
         var mapped = Map(profile);
-        return new MemberLookupResponse(mapped.MemberId, profile.DisplayName, mapped.ProfileStatus, mapped.ETag);
+        return new MemberLookupResponse(mapped.MemberId, profile.DisplayName, mapped.ProfileStatus, mapped.ETag,
+            store.Identities.Any(x => x.MemberId == memberId && x.Provider == "EMAIL" && x.Status == "ACTIVE" && x.VerifiedAt != null), true);
+    }
+
+    public async Task<MemberLookupResponse> LinkVerifiedEmailAsync(LinkVerifiedEmailRequest request, string idempotencyKey, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
+        // The API has validated the signed Entra email proof. Validate the phone proof as well.
+        if (string.IsNullOrWhiteSpace(request.Phone) || string.IsNullOrWhiteSpace(request.PhoneVerificationToken) ||
+            !PhoneVerification().ValidateProof(request.Phone, request.PhoneVerificationToken))
+            throw new DomainException("PHONE_VERIFICATION_INVALID", 403);
+        var emailHash = identityProtector.EmailLookupHash(request.Email);
+        var phoneHash = identityProtector.PhoneLookupHash(request.Phone);
+        var memberId = store.Identities.Where(x => x.Provider == "PHONE" && x.ProviderSubjectHash == phoneHash).Select(x => x.MemberId).SingleOrDefault()
+            ?? store.Identities.Where(x => x.Provider == "EMAIL" && x.ProviderSubjectHash == emailHash).Select(x => x.MemberId).SingleOrDefault()
+            ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
+        return await store.RunEventWriteAsync($"member-contact:{memberId}", null, async () =>
+        {
+            var emailIdentity = store.Identities.SingleOrDefault(x => x.Provider == "EMAIL" && x.ProviderSubjectHash == emailHash);
+            var phoneIdentity = store.Identities.SingleOrDefault(x => x.Provider == "PHONE" && x.ProviderSubjectHash == phoneHash);
+            if (phoneIdentity is null && emailIdentity is null) throw new DomainException("MEMBER_NOT_REGISTERED", 404);
+            EnsureNotDeletionPending(memberId);
+            if (emailIdentity is not null && (emailIdentity.MemberId != memberId || emailIdentity.Status != "ACTIVE") ||
+                phoneIdentity is not null && (phoneIdentity.MemberId != memberId || phoneIdentity.Status != "ACTIVE"))
+                throw new DomainException("MEMBER_IDENTITY_ALREADY_REGISTERED", 409);
+            if (emailIdentity is null && store.Identities.Any(x => x.MemberId == memberId && x.Provider == "EMAIL" && x.Status == "ACTIVE") ||
+                phoneIdentity is null && store.Identities.Any(x => x.MemberId == memberId && x.Provider == "PHONE" && x.Status == "ACTIVE"))
+                throw new DomainException("MEMBER_IDENTITY_ALREADY_LINKED", 409);
+            var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId)
+                ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+            var now = DateTimeOffset.UtcNow;
+            var changed = emailIdentity?.VerifiedAt is null || phoneIdentity?.VerifiedAt is null;
+            void Link(MemberIdentity? identity, ProtectedIdentity proof)
+            {
+                if (identity is not null) { identity.VerifiedAt ??= now; return; }
+                store.Add(new MemberIdentity { MemberId = memberId, Provider = proof.Provider, ProviderSubjectHash = proof.SubjectHash,
+                    ProviderSubjectCiphertext = proof.SubjectCiphertext, DisplayHint = proof.DisplayHint, IsPrimary = false, VerifiedAt = now });
+            }
+            Link(emailIdentity, identityProtector.ProtectEmail(memberId, request.Email, false));
+            Link(phoneIdentity, identityProtector.ProtectPhone(memberId, request.Phone, false, true));
+            if (changed)
+            {
+                store.Add(new AuditEvent
+                {
+                    ActorType = "MEMBER", ActorId = memberId, Action = "MEMBER_IDENTITIES_VERIFIED",
+                    ResourceType = "MEMBER", ResourceId = memberId, CorrelationId = Guid.NewGuid().ToString("N")
+                });
+            }
+            await store.SaveAsync(ct);
+            return new MemberLookupResponse(memberId, profile.DisplayName, profile.Status, $"\"{profile.Version}\"", true, true);
+        }, ct);
+    }
+
+    public async Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
+        if (string.IsNullOrWhiteSpace(ifMatch)) throw new DomainException("IF_MATCH_REQUIRED", 428);
+        // The API validates email tokens; phone proofs are validated against the exact number here.
+        ProtectedIdentity Protect(MemberContactProof proof)
+        {
+            if (proof is null || string.IsNullOrWhiteSpace(proof.Value) || string.IsNullOrWhiteSpace(proof.VerificationToken))
+                throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
+            return proof.Provider switch
+            {
+                "EMAIL" => identityProtector.ProtectEmail(memberId, proof.Value, false),
+                "PHONE" when PhoneVerification().ValidateProof(proof.Value, proof.VerificationToken) => identityProtector.ProtectPhone(memberId, proof.Value, false, true),
+                "PHONE" => throw new DomainException("PHONE_VERIFICATION_INVALID", 403),
+                _ => throw new DomainException("MEMBER_IDENTITY_INVALID")
+            };
+        }
+        var current = Protect(request.Current);
+        var contact = Protect(request.Contact);
+        const string scope = "iam.update_contact";
+        var requestHash = Hash(scope, current.Provider, current.SubjectHash, contact.Provider, contact.SubjectHash, ifMatch);
+        // Serialize contact changes for this member, including registration recovery linking.
+        // The unique provider/subject index protects contacts claimed by different members.
+        return await store.RunEventWriteAsync($"member-contact:{memberId}", null, async () =>
+        {
+            EnsureNotDeletionPending(memberId);
+            if (!store.Accounts.Any(x => x.MemberId == memberId && x.Status == "ACTIVE")) throw new DomainException("MEMBER_NOT_ACTIVE", 403);
+            var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
+            var now = DateTimeOffset.UtcNow;
+            var replay = store.IdempotencyRecords.SingleOrDefault(x => x.Scope == scope && x.ActorId == memberId && x.IdempotencyKey == idempotencyKey);
+            if (replay is not null && replay.ExpiresAt > now)
+            {
+                if (replay.RequestHash != requestHash) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+                return WithContactHints(Map(profile));
+            }
+            var identities = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE").ToList();
+            if (!identities.Any(x => x.Provider == current.Provider && x.ProviderSubjectHash == current.SubjectHash && x.VerifiedAt != null))
+                throw new DomainException("CONTACT_ACCOUNT_MISMATCH", 403);
+            EnsureProfileEtag(profile, ifMatch);
+            var existing = store.Identities.SingleOrDefault(x => x.Provider == contact.Provider && x.ProviderSubjectHash == contact.SubjectHash);
+            if (existing is not null && (existing.MemberId != memberId || existing.Status != "ACTIVE"))
+                throw new DomainException("MEMBER_IDENTITY_ALREADY_REGISTERED", 409);
+            var target = identities.SingleOrDefault(x => x.Provider == contact.Provider);
+            if (existing is not null && existing.Id != target?.Id)
+                throw new DomainException("MEMBER_IDENTITY_ALREADY_REGISTERED", 409);
+            if (target is null)
+            {
+                target = new MemberIdentity { MemberId = memberId, Provider = contact.Provider, IsPrimary = false };
+                store.Add(target);
+            }
+            target.ProviderSubjectHash = contact.SubjectHash;
+            target.ProviderSubjectCiphertext = contact.SubjectCiphertext;
+            target.DisplayHint = contact.DisplayHint;
+            target.VerifiedAt = now;
+            TouchProfile(profile);
+            store.Add(new AuditEvent { ActorType = "MEMBER", ActorId = memberId, Action = "MEMBER_CONTACT_VERIFIED",
+                ResourceType = "MEMBER", ResourceId = memberId, CorrelationId = Guid.NewGuid().ToString("N") });
+            if (replay is null)
+            {
+                replay = new IdempotencyRecord { Scope = scope, ActorId = memberId, IdempotencyKey = idempotencyKey };
+                store.Add(replay);
+            }
+            replay.RequestHash = requestHash;
+            replay.StatusCode = 200;
+            replay.ResponseRef = memberId;
+            replay.ExpiresAt = now.AddHours(24);
+            await store.SaveAsync(ct);
+            return WithContactHints(Map(profile));
+        }, ct);
     }
 
     public async Task<PhoneVerificationStartResponse> StartPhoneVerificationAsync(PhoneVerificationStartRequest request, string idempotencyKey, CancellationToken ct)
@@ -420,6 +553,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             throw new DomainException("PROFILE_NOT_FOUND", 404);
         // Names stay hidden until members connect (a Commit is accepted).
         var mapped = Map(profile);
+        if (!self) mapped = mapped with { ProfessionalDetails = null, Offerings = null, MatchingReady = null };
         if (!self && !connected) mapped = mapped with { DisplayName = null };
         // The intent is left out entirely (never null) unless this viewer may see it, so its existence is not revealed.
         if (self || connected && !IsBlocked(actorId, memberId) && FieldAudience(memberId, IntentField) == "CONNECTED")
@@ -597,6 +731,25 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         profile.Headline = request.Headline?.Trim();
         profile.Biography = request.ProfessionalSummary?.Trim();
         profile.Sector = request.RoleCategory?.Trim();
+        if (request.ProfessionalDetails is { } details)
+        {
+            ValidateProfessionalDetails(details);
+            profile.ProfessionalDetailsJson = JsonSerializer.Serialize(details, JsonOptions);
+        }
+        if (request.Offerings is { } offerings)
+        {
+            ValidateOfferings(offerings);
+            if (offerings.Any(offer => offer.VentureId is not null))
+            {
+                var owned = await store.GetActiveVentureIdsAsync(memberId, ct);
+                if (offerings.Any(offer => offer.VentureId is not null && !owned.Contains(offer.VentureId, StringComparer.Ordinal)))
+                    throw new DomainException("VENTURE_NOT_FOUND", 404);
+            }
+            profile.OfferingsJson = JsonSerializer.Serialize(offerings.Select(offer => offer with
+            {
+                Description = string.Join(' ', offer.Description.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            }), JsonOptions);
+        }
         profile.Visibility = request.Visibility;
         profile.Status = "ACTIVE";
         profile.CompletenessScore = CalculateCompleteness(profile);
@@ -866,12 +1019,14 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var hints = store.Identities
             .Where(x => x.MemberId == profile.MemberId && x.Status == "ACTIVE" && x.DisplayHint != null)
             .OrderByDescending(x => x.IsPrimary)
-            .Select(x => new { x.Provider, x.DisplayHint })
+            .Select(x => new { x.Provider, x.DisplayHint, x.VerifiedAt })
             .ToList();
         return profile with
         {
             EmailHint = hints.FirstOrDefault(x => x.Provider == "EMAIL")?.DisplayHint,
-            PhoneHint = hints.FirstOrDefault(x => x.Provider == "PHONE")?.DisplayHint
+            PhoneHint = hints.FirstOrDefault(x => x.Provider == "PHONE")?.DisplayHint,
+            EmailVerified = hints.Any(x => x.Provider == "EMAIL" && x.VerifiedAt.HasValue),
+            PhoneVerified = hints.Any(x => x.Provider == "PHONE" && x.VerifiedAt.HasValue)
         };
     }
 
@@ -988,11 +1143,11 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
     public async Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct)
     {
-        var community = MemberCommunity(memberId);
+        var community = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
         var events = await GetEventsAsync(memberId, ct);
         var now = DateTimeOffset.UtcNow;
         return store.Venues
-            .Where(x => x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+            .Where(x => x.Status == "ACTIVE" && (x.CommunityId == community || x.Availability == "PLATFORM"))
             .OrderBy(x => x.Name)
             .ToList()
             .Select(v =>
@@ -1006,8 +1161,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
     public async Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct)
     {
-        var community = MemberCommunity(memberId);
-        var venue = store.Venues.SingleOrDefault(x => x.VenueId == venueId && x.Status == "ACTIVE" && (community == null || x.CommunityId == community))
+        var community = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
+        var venue = store.Venues.SingleOrDefault(x => x.VenueId == venueId && x.Status == "ACTIVE" && (x.CommunityId == community || x.Availability == "PLATFORM" || store.Events.Any(e => e.VenueId == venueId && e.CommunityId == community && (e.Status == "PUBLISHED" || e.Status == "ACTIVE") && e.EndsAt > DateTimeOffset.UtcNow)))
             ?? throw new DomainException("VENUE_NOT_FOUND", 404);
         var now = DateTimeOffset.UtcNow;
         var here = VenueEvents(await GetEventsAsync(memberId, ct), venue.VenueId, now);
@@ -2308,7 +2463,39 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return features;
     }
 
-    private static decimal CalculateCompleteness(MemberProfile x) => new[] { x.DisplayName, x.Headline, x.Biography, x.Sector }.Count(v => !string.IsNullOrWhiteSpace(v)) * 25m;
+    private static decimal CalculateCompleteness(MemberProfile x)
+    {
+        if (x.ProfessionalDetailsJson is null)
+            return new[] { x.DisplayName, x.Headline, x.Biography, x.Sector }.Count(v => !string.IsNullOrWhiteSpace(v)) * 25m;
+        var details = JsonSerializer.Deserialize<ProfessionalDetails>(x.ProfessionalDetailsJson, JsonOptions);
+        var offerings = ReadOfferings(x);
+        var fields = new[] { x.DisplayName, details?.RoleTitle, details?.Organization, details?.Industry, details?.City, details?.CustomerSegments };
+        return Math.Round((fields.Count(v => !string.IsNullOrWhiteSpace(v)) + (offerings.Count > 0 ? 1 : 0)) * 100m / 7m, 2);
+    }
+
+    private static IReadOnlyList<ProfileOffering> ReadOfferings(MemberProfile profile) =>
+        profile.OfferingsJson is null ? [] : JsonSerializer.Deserialize<ProfileOffering[]>(profile.OfferingsJson, JsonOptions) ?? [];
+
+    private static void ValidateProfessionalDetails(ProfessionalDetails details)
+    {
+        var values = new[] { details.RoleTitle, details.Organization, details.Industry, details.City, details.Stage, details.CustomerSegments, details.Country, details.MemberType, details.Function, details.Seniority, details.Expertise, details.BuyingRemit, details.BuyingAuthority, details.InvestmentSectors, details.InvestmentStages, details.InvestmentRange };
+        if (values.Any(value => value?.Length > 250) || details.TargetMarkets?.Count > 20 ||
+            details.TargetMarkets?.Any(value => string.IsNullOrWhiteSpace(value) || value.Length > 120) == true ||
+            details.CurrentMarkets?.Count > 20 || details.CurrentMarkets?.Any(value => string.IsNullOrWhiteSpace(value) || value.Length > 120) == true)
+            throw new DomainException("PROFESSIONAL_DETAILS_INVALID");
+    }
+
+    private static void ValidateOfferings(IReadOnlyList<ProfileOffering> offerings)
+    {
+        if (offerings.Count > 20 || offerings.Any(x => x is null || string.IsNullOrWhiteSpace(x.OfferingId) ||
+            x.OfferingId.Length > 64 || !x.OfferingId.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-') ||
+            string.IsNullOrWhiteSpace(x.Description) || string.Join(' ', x.Description.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).Length < 50 || x.Description.Length > 1000 ||
+            x.Name?.Length > 150 || x.Industry?.Length > 128 || x.BuyerIndustries?.Length > 250 ||
+            x.VentureId?.Length > 64 || x.Markets?.Count > 20 || x.Markets?.Any(m => string.IsNullOrWhiteSpace(m) || m.Length > 120) == true ||
+            x.TargetMarkets?.Count > 20 || x.TargetMarkets?.Any(m => string.IsNullOrWhiteSpace(m) || m.Length > 120) == true) ||
+            offerings.Select(x => x.OfferingId).Distinct(StringComparer.Ordinal).Count() != offerings.Count)
+            throw new DomainException("PROFILE_OFFERINGS_INVALID");
+    }
     private static string EncodeCursor(long value) => Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(value.ToString(System.Globalization.CultureInfo.InvariantCulture)));
     private static void EnsureReplayMatches(IdempotencyClaim claim, string requestHash)
     {
@@ -2340,7 +2527,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .OrderByDescending(r => r.UpdatedAt)
             .Select(r => r.Status)
             .FirstOrDefault();
-        return new(x.MemberId, x.DisplayName, x.Headline, x.Biography, x.Sector, x.Status, x.Visibility, x.CompletenessScore, $"\"{x.Version}\"", x.UpdatedAt, imageUrl, imageStatus, Industries: industries, IndustryQuestionnaireStatus: questionnaireStatus);
+        return new(x.MemberId, x.DisplayName, x.Headline, x.Biography, x.Sector, x.Status, x.Visibility, x.CompletenessScore, $"\"{x.Version}\"", x.UpdatedAt, imageUrl, imageStatus, Industries: industries, IndustryQuestionnaireStatus: questionnaireStatus,
+            ProfessionalDetails: x.ProfessionalDetailsJson is null ? null : JsonSerializer.Deserialize<ProfessionalDetails>(x.ProfessionalDetailsJson, JsonOptions),
+            Offerings: ReadOfferings(x), MatchingReady: ReadOfferings(x).Count > 0);
     }
     public static string OriginalImagePath(string memberId, string imageId) => $"members/{Uri.EscapeDataString(memberId)}/{Uri.EscapeDataString(imageId)}/original";
     public static string DerivativeImagePath(string memberId, string imageId, int pixels) => $"members/{Uri.EscapeDataString(memberId)}/{Uri.EscapeDataString(imageId)}/avatar-{pixels}.webp";

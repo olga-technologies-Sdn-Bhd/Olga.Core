@@ -14,17 +14,17 @@ public sealed class VenueImageService(ICoreStore store, IProfileImageStorage sto
 
     public VenueImageStatus ReadStatus(string company, string venueId)
     {
-        var venue = Find(company, venueId);
+        var venue = Find(company, venueId, false);
         var latest = Images(venueId).OrderByDescending(x => x.VenueImagePk).Select(x => x.Status).FirstOrDefault();
         return new(latest, Images(venueId).Any(x => x.Status == "APPROVED"), Version(venue));
     }
 
     public Task<Stream> ReadApprovedAsync(string company, string venueId, CancellationToken ct)
     {
-        Find(company, venueId);
+        var venue = Find(company, venueId, false);
         var approved = Images(venueId).Where(x => x.Status == "APPROVED").OrderByDescending(x => x.VenueImagePk).FirstOrDefault()
             ?? throw new DomainException("VENUE_IMAGE_NOT_FOUND", 404);
-        return storage.OpenReadAsync(DisplayPath(company, venueId, approved.ImageId), ct);
+        return storage.OpenReadAsync(DisplayPath(venue.CommunityId, venueId, approved.ImageId), ct);
     }
 
     public async Task<(Stream Content, string ETag)> ReadMemberApprovedAsync(string memberId, string venueId, CancellationToken ct)
@@ -33,7 +33,7 @@ public sealed class VenueImageService(ICoreStore store, IProfileImageStorage sto
         var approved = (from venue in store.Venues
                         join image in store.VenueImages on venue.VenueId equals image.VenueId
                         where venue.VenueId == venueId && venue.Status == "ACTIVE" && image.Status == "APPROVED"
-                            && store.Accounts.Any(member => member.MemberId == memberId && member.CommunityId == venue.CommunityId
+                            && store.Accounts.Any(member => member.MemberId == memberId && (member.CommunityId == venue.CommunityId || venue.Availability == "PLATFORM" || store.Events.Any(e => e.VenueId == venueId && e.CommunityId == member.CommunityId && (e.Status == "PUBLISHED" || e.Status == "ACTIVE") && e.EndsAt > DateTimeOffset.UtcNow))
                                 && member.Status == "ACTIVE" && member.DeletedAt == null)
                         orderby image.VenueImagePk descending
                         select new { venue.CommunityId, image.ImageId, image.RowVersion }).FirstOrDefault()
@@ -92,7 +92,7 @@ public sealed class VenueImageService(ICoreStore store, IProfileImageStorage sto
     public static string OriginalPath(string company, string venueId, string imageId, string sha) => $"venue/{company}/{venueId}/{imageId}/{sha}/original";
     public static string DisplayPath(string company, string venueId, string imageId) => $"venue/{company}/{venueId}/{imageId}/display.webp";
     private IQueryable<VenueImage> Images(string id) => store.VenueImages.Where(x => x.VenueId == id);
-    private Venue Find(string company, string id) => store.Venues.SingleOrDefault(x => x.CommunityId == company && x.VenueId == id)
+    private Venue Find(string company, string id, bool ownerOnly = true) => store.Venues.SingleOrDefault(x => x.VenueId == id && (x.CommunityId == company || (!ownerOnly && (x.Availability == "PLATFORM" || store.Events.Any(e => e.CommunityId == company && e.VenueId == id)))))
         ?? throw new DomainException("VENUE_NOT_FOUND", 404);
     private static string Version(Venue venue) => FormattableString.Invariant($"\"{venue.RowVersion}\"");
     private static void RequireVersion(Venue venue, string? actual)

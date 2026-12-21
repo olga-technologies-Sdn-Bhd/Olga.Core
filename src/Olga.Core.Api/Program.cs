@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using Azure.Identity;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -11,6 +12,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Microsoft.OpenApi;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.JsonWebTokens;
 using Microsoft.IdentityModel.Tokens;
 using Npgsql;
 using Olga.Core.Api;
@@ -82,6 +84,24 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
         options.MetadataAddress = $"{adminIssuer.TrimEnd('/')}/.well-known/openid-configuration";
     else
         options.Configuration = new OpenIdConnectConfiguration();
+});
+var memberEmailIssuer = builder.Configuration["AzureAd:Issuer"] ?? "";
+var memberEmailAudience = builder.Configuration["MemberIdentity:MobileClientId"] ?? "";
+var requireVerifiedEmail = builder.Configuration.GetValue<bool>("MemberIdentity:RequireVerifiedEmail");
+builder.Services.AddAuthentication().AddJwtBearer("MemberEmailProof", options =>
+{
+    options.MapInboundClaims = false;
+    options.RequireHttpsMetadata = true;
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = true, ValidIssuer = memberEmailIssuer,
+        ValidateAudience = true, ValidAudience = memberEmailAudience,
+        ValidateLifetime = true, ValidateIssuerSigningKey = true,
+        ClockSkew = TimeSpan.FromMinutes(2)
+    };
+    if (Uri.TryCreate(memberEmailIssuer, UriKind.Absolute, out _))
+        options.MetadataAddress = $"{memberEmailIssuer.TrimEnd('/')}/.well-known/openid-configuration";
+    else options.Configuration = new OpenIdConnectConfiguration();
 });
 builder.Services.AddAuthorization(options =>
 {
@@ -454,25 +474,35 @@ memberV1.MapDelete("/contacts/{linkId}", async (HttpContext c, string linkId, IS
 }).WithName("DeleteImportedContact").WithTags("Social capital").Produces(204).Produces<ApiError>(409);
 v1.MapPost("/members", async (HttpContext c, MemberCreateRequest body, ICoreService s, CancellationToken ct) =>
 {
+    if (requireVerifiedEmail && !string.IsNullOrWhiteSpace(body.Email))
+        await RequireVerifiedEmailAsync(c, body.Email);
     var value = await s.RegisterMemberAsync(defaultCommunityId, body, Idempotency(c), ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Created("/v1/me/profile", value);
 })
-    .WithName("RegisterMember").WithTags("Members").Produces<MemberRegistrationResponse>(201);
+    .WithName("RegisterMember").WithTags("Members").Produces<MemberRegistrationResponse>(201).Produces<ApiError>(403);
+v1.MapPost("/members/link-email", async (HttpContext c, LinkVerifiedEmailRequest body, ICoreService s, CancellationToken ct) =>
+{
+    await RequireVerifiedEmailAsync(c, body.Email);
+    var value = await s.LinkVerifiedEmailAsync(body, Idempotency(c), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("LinkVerifiedMemberEmail").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
 v1.MapPost("/members/lookup", async (HttpContext c, MemberLookupRequest body, ICoreService s, CancellationToken ct) =>
 {
-    var value = await s.LookupMemberByEmailAsync(body, ct);
+    if (requireVerifiedEmail) await RequireVerifiedEmailAsync(c, body.Email);
+    var value = await s.LookupMemberByEmailAsync(body, ct, requireVerifiedEmail);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
-    .WithName("LookupMember").WithTags("Members").Produces<MemberLookupResponse>(200);
+    .WithName("LookupMember").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
 v1.MapPost("/members/lookup/phone", async (HttpContext c, PhoneMemberLookupRequest body, ICoreService s, CancellationToken ct) =>
 {
     var value = await s.LookupMemberByPhoneAsync(body, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
-    .WithName("LookupMemberByPhone").WithTags("Phone authentication").Produces<MemberLookupResponse>(200);
+    .WithName("LookupMemberByPhone").WithTags("Phone authentication").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
 v1.MapPost("/auth/phone/verifications", async (HttpContext c, PhoneVerificationStartRequest body, ICoreService s, CancellationToken ct) =>
     Results.Accepted(value: await s.StartPhoneVerificationAsync(body, Idempotency(c), ct)))
     .RequireRateLimiting(phoneSendRateLimit)
@@ -493,6 +523,18 @@ profileV1.MapGet("", async (HttpContext c, ICoreService s, CancellationToken ct)
 profileV1.MapPatch("", async (HttpContext c, ProfileUpdateRequest body, ICoreService s, CancellationToken ct) => { var value = await s.UpdateProfileAsync(Member(c), body, c.Request.Headers.IfMatch.FirstOrDefault(), ct); c.Response.Headers.ETag = value.ETag; return Results.Ok(value); })
     .WithMetadata(new IfMatchMetadata())
     .WithName("UpdateOwnProfile").WithTags("Members").Produces<ProfileResponse>(200);
+memberV1.MapPut("/me/contact-identity", async (HttpContext c, MemberContactUpdateRequest body, ICoreService s, CancellationToken ct) =>
+{
+    var memberId = OptionalMember(c) ?? throw new DomainException("MEMBER_ID_REQUIRED", 403);
+    foreach (var proof in new[] { body.Current, body.Contact })
+    {
+        if (proof is null) throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
+        if (proof.Provider == "EMAIL") await RequireFreshContactEmailAsync(c, proof, ct);
+    }
+    var value = await s.UpdateContactAsync(memberId, body, Idempotency(c), c.Request.Headers.IfMatch.FirstOrDefault(), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("UpdateVerifiedContact").WithTags("Members").Produces<ProfileResponse>(200).Produces<ApiError>(403).Produces<ApiError>(409);
 memberV1.MapGet("/profile-industries", async (ICoreService s, CancellationToken ct) => Results.Ok(await s.GetIndustriesAsync(ct)))
     .WithName("GetProfileIndustries").WithTags("Members").Produces<IReadOnlyList<IndustryResponse>>(200);
 memberV1.MapGet("/profile-industries/{sectorCode}/questionnaire", async (string sectorCode, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetIndustryQuestionnaireAsync(sectorCode, ct)))
@@ -595,6 +637,9 @@ memberV1.MapGet("/me/hosted-events", async (HttpContext c, IHostedEventService s
     .WithName("ListHostedEvents").WithTags("Hosted events").Produces<IReadOnlyList<HostedEventResponse>>(200);
 memberV1.MapGet("/me/hosting-venue-options", async (HttpContext c, IHostedEventService s, CancellationToken ct) => Results.Ok(await s.GetVenueOptionsAsync(Member(c), ct)))
     .WithName("ListHostingVenueOptions").WithTags("Hosted events").Produces<IReadOnlyList<HostedVenueOption>>(200);
+memberV1.MapGet("/me/hosting-venue-options/{venueId}/overlap", (HttpContext c, string venueId, DateTimeOffset startsAt, DateTimeOffset endsAt, string? eventId, IHostedEventService s) =>
+    Results.Ok(s.CheckVenueOverlap(Member(c), venueId, startsAt, endsAt, eventId)))
+    .WithName("MemberVenueOverlap").WithTags("Member events").Produces<VenueOverlapResponse>(200);
 memberV1.MapPost("/me/hosted-events", async (HttpContext c, HostedEventCreateRequest body, IHostedEventService s, CancellationToken ct) =>
 {
     var value = await MemberEventWrite(c, "create", "new:" + Member(c), body, 201, member => s.CreateAsync(member, body, Idempotency(c), ct), ct); c.Response.Headers.ETag = value.ETag;
@@ -971,6 +1016,12 @@ communityAdminV1.MapPost("/events/{eventId}/live-sessions/{memberId}/end", async
     }, ct);
     return Results.NoContent();
 }).WithName("AdminEndLiveSession").WithTags("Admin events").Produces(204);
+communityAdminV1.MapGet("/venues/{venueId}/overlap", async (HttpContext c, string communityId, string venueId, DateTimeOffset startsAt, DateTimeOffset endsAt, string? eventId, IAdminEventService s, IAdminContextService contexts, CancellationToken ct) =>
+{
+    var admin = await contexts.RequireCommunityAsync(c.User, communityId, ct);
+    if (!admin.Permissions.Contains("VENUE_READ") || !admin.Permissions.Contains("EVENT_MANAGE")) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
+    return Results.Ok(s.CheckVenueOverlap(communityId, venueId, startsAt, endsAt, eventId));
+}).WithName("AdminVenueOverlap").WithTags("Admin venues").Produces<VenueOverlapResponse>(200);
 communityAdminV1.MapGet("/venues", async (HttpContext c, string communityId, IAdminEventService s, IAdminContextService contexts, CancellationToken ct) =>
 {
     var admin = await contexts.RequireCommunityAsync(c.User, communityId, ct);
@@ -982,6 +1033,7 @@ communityAdminV1.MapPost("/venues", async (HttpContext c, string communityId, Ad
 {
     var admin = await contextService.RequireCommunityAsync(c.User, communityId, ct);
     if (!admin.Permissions.Contains("VENUE_MANAGE")) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
+    if (body.Availability == "PLATFORM" && !admin.IsPlatformAdmin) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
     var value = await s.CreateVenueAsync(communityId, body, Idempotency(c), ct);
     await AuditAdminAsync(c, communityId, "VENUE_CREATED", "VENUE", value.VenueId, contextService, audit, ct);
     c.Response.Headers.ETag = value.ETag;
@@ -989,6 +1041,8 @@ communityAdminV1.MapPost("/venues", async (HttpContext c, string communityId, Ad
 }).WithName("AdminCreateVenue").WithTags("Admin venues").Produces<AdminVenueResponse>(201);
 communityAdminV1.MapPut("/venues/{venueId}", async (HttpContext c, string communityId, string venueId, AdminVenueUpdateRequest body, IAdminEventService s, IAdminContextService contextService, IAdminAuditService audit, CancellationToken ct) =>
 {
+    var admin = await contextService.RequireCommunityAsync(c.User, communityId, ct);
+    if (body.Availability is not null && !admin.IsPlatformAdmin) throw new DomainException("ADMIN_PERMISSION_REQUIRED", 403);
     var value = await AdminEventWrite(c, communityId, contextService, "VENUE_MANAGE", "venue.update", venueId, body, 200, async () =>
     {
         var changed = await s.UpdateVenueAsync(communityId, venueId, body, c.Request.Headers.IfMatch.ToString(), ct);
@@ -1226,6 +1280,39 @@ sciAdminV1.MapPost("/approvals/{approvalId}/apply", async (HttpContext c, string
 if (local) await LocalDevelopmentSeeder.SeedAsync(app.Services, CancellationToken.None);
 app.Run();
 
+static async Task RequireVerifiedEmailAsync(HttpContext context, string? email)
+{
+    if (string.IsNullOrWhiteSpace(email)) throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+    var result = await context.AuthenticateAsync("MemberEmailProof");
+    var principal = result.Principal;
+    var matches = principal is not null && principal.FindAll("email").Concat(principal.FindAll("emails"))
+        .Any(claim => string.Equals(claim.Value.Trim(), email.Trim(), StringComparison.OrdinalIgnoreCase));
+    if (!result.Succeeded || !matches || string.Equals(result.Principal?.FindFirst("email_verified")?.Value, "false", StringComparison.OrdinalIgnoreCase))
+        throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+}
+
+static async Task RequireFreshContactEmailAsync(HttpContext context, MemberContactProof proof, CancellationToken ct)
+{
+    if (string.IsNullOrWhiteSpace(proof.Value) || string.IsNullOrWhiteSpace(proof.VerificationToken))
+        throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
+    var options = context.RequestServices.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>().Get("MemberEmailProof");
+    if (options.ConfigurationManager is null) throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+    var metadata = await options.ConfigurationManager.GetConfigurationAsync(ct);
+    var parameters = options.TokenValidationParameters.Clone();
+    parameters.IssuerSigningKeys = metadata.SigningKeys;
+    var result = await new JsonWebTokenHandler().ValidateTokenAsync(proof.VerificationToken, parameters);
+    if (!result.IsValid || result.ClaimsIdentity is null) throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+    var identity = result.ClaimsIdentity;
+    var matches = identity.FindAll("email").Concat(identity.FindAll("emails"))
+        .Any(claim => string.Equals(claim.Value.Trim(), proof.Value.Trim(), StringComparison.OrdinalIgnoreCase));
+    var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    var authTime = identity.FindFirst("auth_time")?.Value;
+    if (!matches || string.Equals(identity.FindFirst("email_verified")?.Value, "false", StringComparison.OrdinalIgnoreCase) ||
+        !long.TryParse(identity.FindFirst("iat")?.Value, out var issuedAt) || issuedAt < now - 600 || issuedAt > now + 120 ||
+        (authTime is not null && (!long.TryParse(authTime, out var authenticatedAt) || authenticatedAt < now - 600 || authenticatedAt > now + 120)))
+        throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+}
+
 static bool HasScope(System.Security.Claims.ClaimsPrincipal user, string requiredScope) =>
     !string.IsNullOrWhiteSpace(requiredScope) && user.FindAll("scp")
         .SelectMany(claim => claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
@@ -1348,6 +1435,9 @@ static async Task Error(HttpContext context, int status, string code, Exception?
         "IF_MATCH_REQUIRED" => "An If-Match header is required.",
         "MEMBER_NOT_REGISTERED" => "The member must be registered by the identity service before profile onboarding.",
         "MEMBER_IDENTITY_ALREADY_REGISTERED" => "This email or phone number already belongs to a member; sign in instead.",
+        "MEMBER_IDENTITY_ALREADY_LINKED" => "The email and mobile number do not match the registered account. Please use your registered details.",
+        "CONTACT_ACCOUNT_MISMATCH" => "The contact you verified does not belong to this account.",
+        "CONTACT_VERIFICATION_REQUIRED" => "Verify your registered contact and the contact you want to save.",
         "MEMBER_IDENTITY_REVOKED" => "This email or phone number has been revoked and can't be used to sign in.",
         "PHONE_VERIFICATION_RECIPIENT_NOT_ALLOWED" => "This phone number cannot receive a verification code in the current environment.",
         "PHONE_VERIFICATION_CONFIGURATION_ERROR" or "PHONE_VERIFICATION_UNAVAILABLE" => "Phone verification is temporarily unavailable.",
