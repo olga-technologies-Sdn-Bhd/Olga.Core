@@ -605,6 +605,22 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
+    async Task<IReadOnlyList<string>> ICoreStore.GetActiveVentureIdsAsync(string memberId, CancellationToken ct)
+    {
+        if (!Database.IsRelational()) return [];
+        await using var command = CreateCommand("SELECT venture_id FROM core.venture WHERE owner_member_id = @member_id AND status = 'ACTIVE'");
+        AddVarchar(command, "member_id", memberId, 64);
+        var close = await OpenIfNeededAsync(ct);
+        try
+        {
+            var ids = new List<string>();
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) ids.Add(reader.GetString(0));
+            return ids;
+        }
+        finally { if (close) await Database.CloseConnectionAsync(); }
+    }
+
     async Task<IReadOnlyList<Contracts.ExportIntent>> ICoreStore.GetMemberIntentsAsync(string memberId, CancellationToken ct)
     {
         if (!Database.IsRelational()) return [];
@@ -705,7 +721,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         });
         model.Entity<AuditEvent>(e => { e.ToTable("audit_event", "ops"); e.HasKey(x => x.AuditEventId); e.Property(x => x.AuditEventId).UseIdentityByDefaultColumn(); e.Property(x => x.CommunityId).HasMaxLength(64); e.Property(x => x.ActorType).HasMaxLength(24); e.Property(x => x.ActorId).HasMaxLength(64); e.Property(x => x.Action).HasMaxLength(128); e.Property(x => x.ResourceType).HasMaxLength(64); e.Property(x => x.ResourceId).HasMaxLength(64); e.Property(x => x.Outcome).HasMaxLength(16); e.Property(x => x.CorrelationId).HasMaxLength(64); e.Property(x => x.MetadataJson).HasColumnType("jsonb"); e.HasIndex(x => new { x.CommunityId, x.OccurredAt }); });
         model.Entity<MemberAccount>(e => { e.ToTable("member", "iam"); e.HasKey(x => x.MemberId); e.Property(x => x.MemberId).HasMaxLength(64); e.Property(x => x.CommunityId).HasMaxLength(64); e.Property(x => x.Status).HasMaxLength(24); });
-        model.Entity<MemberProfile>(e => { e.ToTable("member_profile", "core"); e.HasKey(x => x.MemberId); e.Property(x => x.MemberId).HasMaxLength(64); e.Property(x => x.DisplayName).HasMaxLength(150); e.Property(x => x.Headline).HasMaxLength(240); e.Property(x => x.Biography).HasColumnName("professional_summary").HasMaxLength(2000); e.Property(x => x.Sector).HasColumnName("role_category").HasMaxLength(64); e.Property(x => x.Status).HasColumnName("profile_status").HasMaxLength(24); e.Property(x => x.Visibility).HasMaxLength(20); e.Property(x => x.CompletenessScore).HasPrecision(5, 2); ConfigureVersion(e.Property(x => x.Version).HasColumnName("row_version")); });
+        model.Entity<MemberProfile>(e => { e.ToTable("member_profile", "core"); e.HasKey(x => x.MemberId); e.Property(x => x.MemberId).HasMaxLength(64); e.Property(x => x.DisplayName).HasMaxLength(150); e.Property(x => x.Headline).HasMaxLength(240); e.Property(x => x.Biography).HasColumnName("professional_summary").HasMaxLength(2000); e.Property(x => x.ProfessionalDetailsJson).HasColumnName("professional_details").HasColumnType("jsonb"); e.Property(x => x.OfferingsJson).HasColumnName("offerings").HasColumnType("jsonb"); e.Property(x => x.Sector).HasColumnName("role_category").HasMaxLength(64); e.Property(x => x.Status).HasColumnName("profile_status").HasMaxLength(24); e.Property(x => x.Visibility).HasMaxLength(20); e.Property(x => x.CompletenessScore).HasPrecision(5, 2); ConfigureVersion(e.Property(x => x.Version).HasColumnName("row_version")); });
         model.Entity<Sector>(e => { e.ToTable("sector", "core"); e.HasKey(x => x.SectorCode); e.Property(x => x.SectorCode).HasMaxLength(64); e.Property(x => x.ParentSectorCode).HasMaxLength(64); e.Property(x => x.Name).HasMaxLength(150); e.Property(x => x.Status).HasMaxLength(16); });
         model.Entity<MemberSector>(e => { e.ToTable("member_sector", "core"); e.HasKey(x => new { x.MemberId, x.SectorCode }); e.Property(x => x.MemberId).HasMaxLength(64); e.Property(x => x.SectorCode).HasMaxLength(64); e.Property(x => x.CustomSectorName).HasMaxLength(150); e.HasIndex(x => x.MemberId).IsUnique().HasFilter("is_primary IS TRUE"); });
         model.Entity<SectorQuestionnaire>(e => { e.ToTable("sector_questionnaire", "core"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("sector_questionnaire_id").UseIdentityByDefaultColumn(); e.Property(x => x.QuestionnaireId).HasColumnName("questionnaire_api_id").HasMaxLength(64); e.Property(x => x.SectorCode).HasMaxLength(64); e.Property(x => x.Status).HasMaxLength(16); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => x.QuestionnaireId).IsUnique(); });

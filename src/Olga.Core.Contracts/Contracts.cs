@@ -24,14 +24,15 @@ public sealed record MemberCreateRequest(
 public sealed record MemberRegistrationResponse(string MemberId, string? EmailHint, string? PhoneHint, string ProfileStatus, string ETag);
 public sealed record MemberLookupRequest(string? Email);
 public sealed record PhoneMemberLookupRequest(string? Phone, string? VerificationToken);
-public sealed record MemberLookupResponse(string MemberId, string DisplayName, string ProfileStatus, string ETag);
+public sealed record MemberLookupResponse(string MemberId, string DisplayName, string ProfileStatus, string ETag, bool? EmailVerified = null, bool? PhoneVerified = null);
+public sealed record LinkVerifiedEmailRequest(string Email, string Phone, string PhoneVerificationToken);
 public sealed record PhoneVerificationStartRequest(string? Phone, string Channel = "sms");
 public sealed record PhoneVerificationStartResponse(string Status);
 public sealed record PhoneVerificationCheckRequest(string? Phone, string? Code);
 public sealed record PhoneVerificationCheckResponse(string VerificationToken, DateTimeOffset ExpiresAt);
 // display_name is null when another member reads a profile they aren't connected to.
 // email_hint and phone_hint are the member's own masked contact details: set only on /v1/me/profile, never for another member.
-public sealed record ProfileResponse(string MemberId, string? DisplayName, string? Headline, string? ProfessionalSummary, string? RoleCategory, string ProfileStatus, string Visibility, decimal CompletenessScore, string ETag, DateTimeOffset UpdatedAt, string? ProfileImageUrl = null, string? ProfileImageStatus = null, string? EmailHint = null, string? PhoneHint = null, IReadOnlyList<MemberIndustryResponse>? Industries = null, string? IndustryQuestionnaireStatus = null, MemberIntentSummary? Intent = null);
+public sealed record ProfileResponse(string MemberId, string? DisplayName, string? Headline, string? ProfessionalSummary, string? RoleCategory, string ProfileStatus, string Visibility, decimal CompletenessScore, string ETag, DateTimeOffset UpdatedAt, string? ProfileImageUrl = null, string? ProfileImageStatus = null, string? EmailHint = null, string? PhoneHint = null, IReadOnlyList<MemberIndustryResponse>? Industries = null, string? IndustryQuestionnaireStatus = null, MemberIntentSummary? Intent = null, ProfessionalDetails? ProfessionalDetails = null, IReadOnlyList<ProfileOffering>? Offerings = null, bool? EmailVerified = null, bool? PhoneVerified = null, bool? MatchingReady = null);
 // The member's latest live intent, shown on their profile only to themself or, when they allow it, to connected members.
 public sealed record MemberIntentSummary(string Text, DateTimeOffset UpdatedAt);
 // Who can see a profile field. A field with no saved row uses its default audience; its ETag is then "0".
@@ -39,7 +40,9 @@ public sealed record FieldVisibilityResponse(string FieldCode, string Audience, 
 public sealed record FieldVisibilityPage(IReadOnlyList<FieldVisibilityResponse> Items, string ETag);
 public sealed record FieldVisibilityUpdateRequest(string? Audience);
 public sealed record ProfileImageUploadResponse(string ImageId, string Status, string ETag);
-public sealed record ProfileUpdateRequest(string DisplayName, string? Headline, string? ProfessionalSummary, string? RoleCategory, string Visibility = "MEMBERS");
+public sealed record ProfessionalDetails(string? RoleTitle, string? Organization, string? Industry, string? City, string? Stage, string? CustomerSegments, IReadOnlyList<string>? TargetMarkets, string? Country = null, string? MemberType = null, string? Function = null, string? Seniority = null, IReadOnlyList<string>? CurrentMarkets = null, string? Expertise = null, string? BuyingRemit = null, string? BuyingAuthority = null, string? InvestmentSectors = null, string? InvestmentStages = null, string? InvestmentRange = null);
+public sealed record ProfileOffering(string OfferingId, string Description, string? Name = null, string? Industry = null, string? BuyerIndustries = null, IReadOnlyList<string>? Markets = null, string? VentureId = null, IReadOnlyList<string>? TargetMarkets = null);
+public sealed record ProfileUpdateRequest(string DisplayName, string? Headline, string? ProfessionalSummary, string? RoleCategory, string Visibility = "MEMBERS", ProfessionalDetails? ProfessionalDetails = null, IReadOnlyList<ProfileOffering>? Offerings = null);
 public sealed record IndustryResponse(string Code, string Name, int SortOrder);
 public sealed record MemberIndustryResponse(string Code, string Name, bool IsPrimary, string? CustomName = null);
 public sealed record ProfileQuestionResponse(string QuestionId, string Code, int Version, string Prompt, string AnswerType, bool IsRequired, int SortOrder, System.Text.Json.JsonElement Configuration);
@@ -201,7 +204,7 @@ public sealed record HostedEventResponse(string EventId, string CommunityId, str
 public sealed record HostedEventInvitationResponse(string EventId, string MemberId, string Status, string ETag);
 public sealed record HostedEventDashboardResponse(string EventId, int Invited, int Confirmed, int Declined, int Cancelled, short? Capacity, short? MinAttendees, bool MinimumReached, IReadOnlyList<HostedEventInvitationResponse> Invitations);
 public sealed record AdminStatsResponse(int TotalMembers, int ActiveMembers, int UpcomingEvents, int OpenReports, int PendingPrivacyRequests, int ConnectionsLast7Days);
-public sealed record AdminMemberResponse(string MemberId, string DisplayName, string? Headline, string? RoleCategory, string ProfileStatus, string Visibility, decimal CompletenessScore, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string ETag = "");
+public sealed record AdminMemberResponse(string MemberId, string DisplayName, string? Headline, string? RoleCategory, string ProfileStatus, string Visibility, decimal CompletenessScore, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, string ETag = "", string? Organization = null, string? Industry = null, string? City = null, int? OfferingCount = null, bool? MatchingReady = null, bool? EmailVerified = null, bool? PhoneVerified = null);
 public sealed record AdminMemberStatusRequest(string ProfileStatus, string? Reason = null);
 public sealed record AdminReportResponse(string ReportId, string SourceType, string? SubjectMemberId, string? SubjectDisplayName, string? ResourceType, string? ResourceId, string Priority, string Status, DateTimeOffset CreatedAt, DateTimeOffset? ClosedAt, string ETag = "", string? AssignedAdminPrincipalId = null, DateTimeOffset? EscalatedAt = null, string? AssignedAdminName = null);
 public sealed record AdminReportWorkflowRequest(string Action, string? Reason);

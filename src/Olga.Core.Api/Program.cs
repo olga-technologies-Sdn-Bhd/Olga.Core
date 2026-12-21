@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using Azure.Identity;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -82,6 +83,24 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
         options.MetadataAddress = $"{adminIssuer.TrimEnd('/')}/.well-known/openid-configuration";
     else
         options.Configuration = new OpenIdConnectConfiguration();
+});
+var memberEmailIssuer = builder.Configuration["AzureAd:Issuer"] ?? "";
+var memberEmailAudience = builder.Configuration["MemberIdentity:MobileClientId"] ?? "";
+var requireVerifiedEmail = builder.Configuration.GetValue<bool>("MemberIdentity:RequireVerifiedEmail");
+builder.Services.AddAuthentication().AddJwtBearer("MemberEmailProof", options =>
+{
+    options.MapInboundClaims = false;
+    options.RequireHttpsMetadata = true;
+    options.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = true, ValidIssuer = memberEmailIssuer,
+        ValidateAudience = true, ValidAudience = memberEmailAudience,
+        ValidateLifetime = true, ValidateIssuerSigningKey = true,
+        ClockSkew = TimeSpan.FromMinutes(2)
+    };
+    if (Uri.TryCreate(memberEmailIssuer, UriKind.Absolute, out _))
+        options.MetadataAddress = $"{memberEmailIssuer.TrimEnd('/')}/.well-known/openid-configuration";
+    else options.Configuration = new OpenIdConnectConfiguration();
 });
 builder.Services.AddAuthorization(options =>
 {
@@ -454,25 +473,35 @@ memberV1.MapDelete("/contacts/{linkId}", async (HttpContext c, string linkId, IS
 }).WithName("DeleteImportedContact").WithTags("Social capital").Produces(204).Produces<ApiError>(409);
 v1.MapPost("/members", async (HttpContext c, MemberCreateRequest body, ICoreService s, CancellationToken ct) =>
 {
+    if (requireVerifiedEmail && !string.IsNullOrWhiteSpace(body.Email))
+        await RequireVerifiedEmailAsync(c, body.Email);
     var value = await s.RegisterMemberAsync(defaultCommunityId, body, Idempotency(c), ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Created("/v1/me/profile", value);
 })
-    .WithName("RegisterMember").WithTags("Members").Produces<MemberRegistrationResponse>(201);
+    .WithName("RegisterMember").WithTags("Members").Produces<MemberRegistrationResponse>(201).Produces<ApiError>(403);
+v1.MapPost("/members/link-email", async (HttpContext c, LinkVerifiedEmailRequest body, ICoreService s, CancellationToken ct) =>
+{
+    await RequireVerifiedEmailAsync(c, body.Email);
+    var value = await s.LinkVerifiedEmailAsync(body, Idempotency(c), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("LinkVerifiedMemberEmail").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
 v1.MapPost("/members/lookup", async (HttpContext c, MemberLookupRequest body, ICoreService s, CancellationToken ct) =>
 {
-    var value = await s.LookupMemberByEmailAsync(body, ct);
+    if (requireVerifiedEmail) await RequireVerifiedEmailAsync(c, body.Email);
+    var value = await s.LookupMemberByEmailAsync(body, ct, requireVerifiedEmail);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
-    .WithName("LookupMember").WithTags("Members").Produces<MemberLookupResponse>(200);
+    .WithName("LookupMember").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
 v1.MapPost("/members/lookup/phone", async (HttpContext c, PhoneMemberLookupRequest body, ICoreService s, CancellationToken ct) =>
 {
     var value = await s.LookupMemberByPhoneAsync(body, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
-    .WithName("LookupMemberByPhone").WithTags("Phone authentication").Produces<MemberLookupResponse>(200);
+    .WithName("LookupMemberByPhone").WithTags("Phone authentication").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
 v1.MapPost("/auth/phone/verifications", async (HttpContext c, PhoneVerificationStartRequest body, ICoreService s, CancellationToken ct) =>
     Results.Accepted(value: await s.StartPhoneVerificationAsync(body, Idempotency(c), ct)))
     .RequireRateLimiting(phoneSendRateLimit)
@@ -1226,6 +1255,17 @@ sciAdminV1.MapPost("/approvals/{approvalId}/apply", async (HttpContext c, string
 if (local) await LocalDevelopmentSeeder.SeedAsync(app.Services, CancellationToken.None);
 app.Run();
 
+static async Task RequireVerifiedEmailAsync(HttpContext context, string? email)
+{
+    if (string.IsNullOrWhiteSpace(email)) throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+    var result = await context.AuthenticateAsync("MemberEmailProof");
+    var principal = result.Principal;
+    var matches = principal is not null && principal.FindAll("email").Concat(principal.FindAll("emails"))
+        .Any(claim => string.Equals(claim.Value.Trim(), email.Trim(), StringComparison.OrdinalIgnoreCase));
+    if (!result.Succeeded || !matches || string.Equals(result.Principal?.FindFirst("email_verified")?.Value, "false", StringComparison.OrdinalIgnoreCase))
+        throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+}
+
 static bool HasScope(System.Security.Claims.ClaimsPrincipal user, string requiredScope) =>
     !string.IsNullOrWhiteSpace(requiredScope) && user.FindAll("scp")
         .SelectMany(claim => claim.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries))
@@ -1348,6 +1388,7 @@ static async Task Error(HttpContext context, int status, string code, Exception?
         "IF_MATCH_REQUIRED" => "An If-Match header is required.",
         "MEMBER_NOT_REGISTERED" => "The member must be registered by the identity service before profile onboarding.",
         "MEMBER_IDENTITY_ALREADY_REGISTERED" => "This email or phone number already belongs to a member; sign in instead.",
+        "MEMBER_IDENTITY_ALREADY_LINKED" => "The email and mobile number do not match the registered account. Please use your registered details.",
         "MEMBER_IDENTITY_REVOKED" => "This email or phone number has been revoked and can't be used to sign in.",
         "PHONE_VERIFICATION_RECIPIENT_NOT_ALLOWED" => "This phone number cannot receive a verification code in the current environment.",
         "PHONE_VERIFICATION_CONFIGURATION_ERROR" or "PHONE_VERIFICATION_UNAVAILABLE" => "Phone verification is temporarily unavailable.",

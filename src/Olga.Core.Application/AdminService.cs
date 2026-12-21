@@ -173,7 +173,8 @@ public sealed class AdminService(ICoreStore store) : IAdminService
         var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId &&
             store.Accounts.Any(a => a.MemberId == x.MemberId && a.CommunityId == communityId))
             ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
-        return Task.FromResult(Map(profile));
+        var verifiedProviders = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE" && x.VerifiedAt != null).Select(x => x.Provider).ToArray();
+        return Task.FromResult(Map(profile) with { EmailVerified = verifiedProviders.Contains("EMAIL"), PhoneVerified = verifiedProviders.Contains("PHONE") });
     }
 
     public Task<AdminReportResponse> GetReportAsync(string communityId, string reportId, CancellationToken ct)
@@ -454,7 +455,13 @@ public sealed class AdminService(ICoreStore store) : IAdminService
 
     private void AddChange(string communityId, string memberId, string type, string id, object payload) => store.Add(new SyncChange { CommunityId = communityId, MemberScopeId = memberId, ResourceType = type, ResourceId = id, ChangeType = "UPSERT", PayloadJson = JsonSerializer.Serialize(payload, JsonOptions) });
 
-    private static AdminMemberResponse Map(MemberProfile x) => new(x.MemberId, x.DisplayName, x.Headline, x.Sector, x.Status, x.Visibility, x.CompletenessScore, x.CreatedAt, x.UpdatedAt, $"\"{x.Version}\"");
+    private static AdminMemberResponse Map(MemberProfile x)
+    {
+        var details = x.ProfessionalDetailsJson is null ? null : JsonSerializer.Deserialize<ProfessionalDetails>(x.ProfessionalDetailsJson, JsonOptions);
+        var count = x.OfferingsJson is null ? (int?)null : JsonSerializer.Deserialize<ProfileOffering[]>(x.OfferingsJson, JsonOptions)?.Length;
+        return new(x.MemberId, x.DisplayName, x.Headline, x.Sector, x.Status, x.Visibility, x.CompletenessScore, x.CreatedAt, x.UpdatedAt, $"\"{x.Version}\"",
+            details?.Organization, details?.Industry, details?.City, count, count.HasValue ? count.Value > 0 : null);
+    }
     private static AdminReportResponse Map(ModerationCase x, string? subjectName) => new(x.ModerationCaseId, x.SourceType, x.SubjectMemberId, subjectName, x.ResourceType, x.ResourceId, x.Priority, x.Status, x.CreatedAt, x.ClosedAt, $"\"{x.RowVersion}\"", x.AssignedAdminPrincipalId, x.EscalatedAt);
     private static AdminPrivacyRequestResponse Map(PrivacyRequest x) => new(x.PrivacyRequestId, x.MemberId, x.RequestType, x.Status, x.CreatedAt, x.DueAt, x.VerifiedAt, x.CompletedAt, $"\"{x.RowVersion}\"");
 

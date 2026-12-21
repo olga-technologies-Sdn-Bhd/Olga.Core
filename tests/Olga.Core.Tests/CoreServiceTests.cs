@@ -28,6 +28,57 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Phone_first_member_links_verified_email_without_creating_another_member()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var registered = await service.RegisterMemberAsync("olga",
+            new MemberCreateRequest("Member", Phone: "+60123456789", PhoneVerificationToken: "verified"), "phone-first", default);
+        var request = new LinkVerifiedEmailRequest("member@example.com", "+60123456789", "verified");
+        var linked = await service.LinkVerifiedEmailAsync(request, "link-email", default);
+        var replay = await service.LinkVerifiedEmailAsync(request, "link-email", default);
+        Assert.Equal(registered.MemberId, linked.MemberId);
+        Assert.Equal(linked.MemberId, replay.MemberId);
+        Assert.True(linked.EmailVerified);
+        Assert.True(linked.PhoneVerified);
+        Assert.Single(db.MemberProfiles);
+        Assert.Equal(2, db.MemberIdentities.Count());
+    }
+
+    [Fact]
+    public async Task Verified_identities_on_different_accounts_cannot_be_merged()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        await service.RegisterMemberAsync("olga", new MemberCreateRequest("Phone", Phone: "+60123456789", PhoneVerificationToken: "verified"), "phone-first", default);
+        await service.RegisterMemberAsync("olga", new MemberCreateRequest("Email", Email: "member@example.com"), "email-first", default);
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.LinkVerifiedEmailAsync(
+            new("member@example.com", "+60123456789", "verified"), "link-conflict", default));
+        Assert.Equal("MEMBER_IDENTITY_ALREADY_REGISTERED", error.Code);
+        Assert.Equal(2, db.MemberProfiles.Count());
+    }
+
+    [Theory]
+    [InlineData("different@example.com", "+60123456789")]
+    [InlineData("member@example.com", "+60987654321")]
+    public async Task Existing_member_cannot_sign_in_with_a_different_verified_identity(string email, string phone)
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var original = await service.RegisterMemberAsync("olga",
+            new MemberCreateRequest("Member", "member@example.com", "+60123456789", PhoneVerificationToken: "verified"), "register-original", default);
+
+        var error = await Assert.ThrowsAsync<DomainException>(() => service.LinkVerifiedEmailAsync(
+            new(email, phone, "verified"), "link-mismatch", default));
+
+        Assert.Equal("MEMBER_IDENTITY_ALREADY_LINKED", error.Code);
+        Assert.Single(db.MemberProfiles);
+        Assert.Equal(2, db.MemberIdentities.Count());
+        Assert.Equal(original.MemberId, (await service.LookupMemberByEmailAsync(new("member@example.com"), default)).MemberId);
+        Assert.Equal(original.MemberId, (await service.LookupMemberByPhoneAsync(new("+60123456789", "verified"), default)).MemberId);
+    }
+
+    [Fact]
     public async Task Member_lookup_by_email_returns_the_registered_draft_member_for_any_case_or_whitespace()
     {
         await using var db = Db();
@@ -219,6 +270,27 @@ public sealed class CoreServiceTests
         Assert.Equal("*********3210", own.PhoneHint);
         Assert.Equal((registered.EmailHint, registered.PhoneHint), (own.EmailHint, own.PhoneHint));
         Assert.Equal((own.EmailHint, own.PhoneHint), (updated.EmailHint, updated.PhoneHint));
+    }
+
+    [Fact]
+    public async Task Structured_profile_survives_legacy_edits_and_is_private_to_the_member()
+    {
+        await using var db = Db();
+        var service = Service(db);
+        var registered = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Member", "member@example.com"), "register-profile", default);
+        var viewer = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Viewer", "viewer@example.com"), "register-viewer", default);
+        var details = new ProfessionalDetails("Director", "Company", "Technology", "Kuala Lumpur", "Scaling", "Universities", ["Malaysia"]);
+        var offering = new ProfileOffering("offer_1", "We provide enterprise workforce training programmes for universities and employers.");
+        var saved = await service.UpdateProfileAsync(registered.MemberId,
+            new("Member", "Director", "Professional introduction", "Director", ProfessionalDetails: details, Offerings: [offering]), registered.ETag, default);
+        var legacy = await service.UpdateProfileAsync(registered.MemberId,
+            new("Member", "Director", "Updated introduction", "Director"), saved.ETag, default);
+        Assert.Equal("Company", legacy.ProfessionalDetails?.Organization);
+        Assert.Single(legacy.Offerings!);
+        Assert.Equal("offer_1", legacy.Offerings![0].OfferingId);
+        var visible = await service.GetVisibleProfileAsync(viewer.MemberId, registered.MemberId, default);
+        Assert.Null(visible.ProfessionalDetails);
+        Assert.Null(visible.Offerings);
     }
 
     [Fact]

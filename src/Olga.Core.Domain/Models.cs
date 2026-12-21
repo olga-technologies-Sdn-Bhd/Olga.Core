@@ -78,6 +78,8 @@ public sealed class MemberProfile
     public string DisplayName { get; set; } = "";
     public string? Headline { get; set; }
     public string? Biography { get; set; }
+    public string? ProfessionalDetailsJson { get; set; }
+    public string? OfferingsJson { get; set; }
     public string? Sector { get; set; }
     public string Visibility { get; set; } = "MEMBERS";
     public string Status { get; set; } = "DRAFT";
