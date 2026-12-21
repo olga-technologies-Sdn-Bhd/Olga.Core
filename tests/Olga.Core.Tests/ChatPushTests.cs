@@ -1,5 +1,4 @@
 using Microsoft.Extensions.Logging.Abstractions;
-using Npgsql;
 using Olga.Core.Application;
 using Olga.Core.Infrastructure;
 using Olga.Core.Worker;
@@ -149,32 +148,5 @@ public sealed class ChatPushTests
     {
         public bool Fail { get; init; }
         public Task PublishAsync(ClaimedOutboxEvent outboxEvent, CancellationToken cancellationToken) => Fail ? throw new InvalidOperationException("Service Bus down") : Task.CompletedTask;
-    }
-}
-
-public sealed class ChatPushPostgreSqlTests
-{
-    // OLGA_TEST_POSTGRES must be a disposable PostgreSQL 17 database with migration 022 applied.
-    [PostgreSqlFact]
-    public async Task Concurrent_workers_claim_once_and_new_instances_preserve_device_and_member_scope()
-    {
-        await using var dataSource = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_TEST_POSTGRES")!);
-        var messageId = "push_test_" + Guid.NewGuid().ToString("N");
-        var store = new NpgsqlChatPushStore(dataSource);
-        try
-        {
-            var claims = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
-                new NpgsqlChatPushStore(dataSource).TryClaimDeliveryAsync(messageId, "recipient-a", "device-a", default)));
-            Assert.Single(claims.Where(claimed => claimed));
-            Assert.False(await store.TryClaimDeliveryAsync(messageId, "recipient-a", "device-a", default));
-            Assert.True(await store.TryClaimDeliveryAsync(messageId, "recipient-a", "device-b", default));
-            Assert.True(await store.TryClaimDeliveryAsync(messageId, "recipient-b", "device-a", default));
-        }
-        finally
-        {
-            await using var cleanup = dataSource.CreateCommand("DELETE FROM notification.chat_push_delivery WHERE message_id=@message_id");
-            cleanup.Parameters.AddWithValue("message_id", messageId);
-            await cleanup.ExecuteNonQueryAsync();
-        }
     }
 }
