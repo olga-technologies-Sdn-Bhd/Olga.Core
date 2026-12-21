@@ -78,10 +78,11 @@ public sealed class ChatPushDispatcher(IChatPushStore store, IPushSender sender,
         if (Text(payload, "message_id") is not { } messageId || Text(payload, "conversation_id") is not { } conversationId || Text(payload, "recipient_member_id") is not { } recipientId) return;
         if (await store.GetMessageFactsAsync(messageId, recipientId, ct) is not { } facts) return;
         if (ChatPush.Plan(conversationId, facts, time.GetUtcNow()) is not { } content) return;
-        foreach (var target in facts.Targets) await SendAsync(target, content, messageId, ct);
+        content = content with { Data = new Dictionary<string, string>(content.Data) { ["message_id"] = messageId } };
+        foreach (var target in facts.Targets) await SendAsync(target, content, messageId, recipientId, ct);
     }
 
-    private async Task SendAsync(PushTarget target, PushContent content, string messageId, CancellationToken ct)
+    private async Task SendAsync(PushTarget target, PushContent content, string messageId, string recipientId, CancellationToken ct)
     {
         string token;
         try { token = identityProtector.Unprotect(target.DeviceId, target.Provider, target.TokenCiphertext); }
@@ -90,6 +91,8 @@ public sealed class ChatPushDispatcher(IChatPushStore store, IPushSender sender,
             logger.LogWarning("Push token {PushTokenId} could not be decrypted; skipped", target.PushTokenId);
             return;
         }
+        // Commit before contacting the provider. A retry after an ambiguous provider result must not alert again.
+        if (!await store.TryClaimDeliveryAsync(messageId, recipientId, target.DeviceId, ct)) return;
         var result = await sender.SendAsync(target.Provider, token, content, ct);
         if (result == PushResult.Failed) logger.LogWarning("Push for message {MessageId} to token {PushTokenId} failed", messageId, target.PushTokenId);
         else await store.RecordResultAsync(target.PushTokenId, result == PushResult.Delivered, ct);
@@ -106,6 +109,10 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogge
     public async Task<PushResult> SendAsync(string provider, string token, PushContent content, CancellationToken ct)
     {
         var (channel, group) = Grouping(content.Data);
+        var appleHeaders = new Dictionary<string, string> { ["apns-push-type"] = "alert", ["apns-priority"] = "10" };
+        if (Type(content) == "chat_message" && content.Data.TryGetValue("message_id", out var messageId)
+            && messageId.Length > 0 && System.Text.Encoding.UTF8.GetByteCount(messageId) <= 64)
+            appleHeaders["apns-collapse-id"] = messageId;
         Notification? notification = provider switch
         {
             "FCM" => new FcmV1Notification(JsonSerializer.Serialize(new
@@ -128,7 +135,7 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogge
                         ["sound"] = Sound(channel),
                         ["thread-id"] = group
                     }
-                }), new Dictionary<string, string> { ["apns-push-type"] = "alert", ["apns-priority"] = "10" }),
+                }), appleHeaders),
             _ => null
         };
         if (notification is null) return PushResult.Failed;

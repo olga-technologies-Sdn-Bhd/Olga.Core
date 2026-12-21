@@ -75,6 +75,20 @@ public sealed class NpgsqlChatPushStore(NpgsqlDataSource dataSource) : IChatPush
         return new(messageType, deleted, mediaType, mutedUntil, chatPushEnabled, blocked, open, senderName, targets);
     }
 
+    public async Task<bool> TryClaimDeliveryAsync(string messageId, string recipientMemberId, string deviceId, CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO notification.chat_push_delivery (message_id, recipient_member_id, device_id)
+            VALUES (@message_id, @recipient_member_id, @device_id)
+            ON CONFLICT (message_id, recipient_member_id, device_id) DO NOTHING
+            """, connection) { CommandTimeout = CommandTimeoutSeconds };
+        command.Parameters.Add("message_id", NpgsqlDbType.Varchar).Value = messageId;
+        command.Parameters.Add("recipient_member_id", NpgsqlDbType.Varchar).Value = recipientMemberId;
+        command.Parameters.Add("device_id", NpgsqlDbType.Varchar).Value = deviceId;
+        return await command.ExecuteNonQueryAsync(ct) == 1;
+    }
+
     public async Task RecordResultAsync(long pushTokenId, bool delivered, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
