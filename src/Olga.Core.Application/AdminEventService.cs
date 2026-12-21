@@ -119,25 +119,38 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
     {
         ct.ThrowIfCancellationRequested();
         status = string.IsNullOrEmpty(status) ? null : status;
-        if (status is not null && !EventStatuses.Contains(status)) throw new DomainException("EVENT_STATUS_INVALID");
+        if (status is not null && status is not ("UPCOMING" or "LIVE") && !EventStatuses.Contains(status)) throw new DomainException("EVENT_STATUS_INVALID");
         var term = search?.Trim().ToLowerInvariant() ?? "";
         if (term.Length > 250) throw new DomainException("SEARCH_INVALID");
-        var scope = AdminService.PageScope("events", communityId, status, term);
+        var scope = AdminService.PageScope(status is "UPCOMING" or "LIVE" or "DRAFT" or "COMPLETED" or "CANCELLED"
+            ? "events-lifecycle" : "events", communityId, status, term);
         var after = AdminService.ParseCursor(cursor, scope);
         var size = AdminService.PageSize(limit);
         var now = DateTimeOffset.UtcNow;
         var query = store.Events.Where(x => x.CommunityId == communityId);
-        if (status == "COMPLETED") query = query.Where(x => x.Status == "COMPLETED" ||
+        if (status == "UPCOMING") query = query.Where(x => (x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.StartsAt > now);
+        else if (status == "LIVE") query = query.Where(x => (x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.StartsAt <= now && x.EndsAt > now);
+        else if (status == "COMPLETED") query = query.Where(x => x.Status == "COMPLETED" ||
             ((x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.EndsAt <= now));
         else if (status is "PUBLISHED" or "ACTIVE") query = query.Where(x => x.Status == status && x.EndsAt > now);
         else if (status is not null) query = query.Where(x => x.Status == status);
         if (term.Length != 0) query = query.Where(x => x.Name.ToLower().Contains(term) || store.Venues.Any(v =>
             v.VenueId == x.VenueId && v.Name.ToLower().Contains(term)));
-        if (after is not null) query = query.Where(x => x.StartsAt < after.Time ||
-            (x.StartsAt == after.Time && string.Compare(x.EventId, after.Id) < 0));
-        var rows = query.OrderByDescending(x => x.StartsAt).ThenByDescending(x => x.EventId).Take(size + 1).ToArray();
-        var mapped = MapAll(rows.Take(size).ToArray()).ToDictionary(x => x.EventId);
-        return Task.FromResult(AdminService.BuildPage(rows, size, scope, x => x.StartsAt, x => x.EventId, x => mapped[x.EventId]));
+        var timeline = query.Select(x => new
+        {
+            Event = x,
+            Time = status == "COMPLETED" ? x.EndsAt : status == "CANCELLED" ? x.UpdatedAt : status == "DRAFT" ? x.CreatedAt : x.StartsAt
+        });
+        var ascending = status == "UPCOMING";
+        if (after is not null)
+            timeline = timeline.Where(x => ascending
+                ? x.Time > after.Time || (x.Time == after.Time && string.Compare(x.Event.EventId, after.Id) > 0)
+                : x.Time < after.Time || (x.Time == after.Time && string.Compare(x.Event.EventId, after.Id) < 0));
+        var ordered = ascending ? timeline.OrderBy(x => x.Time).ThenBy(x => x.Event.EventId)
+            : timeline.OrderByDescending(x => x.Time).ThenByDescending(x => x.Event.EventId);
+        var rows = ordered.Take(size + 1).ToArray();
+        var mapped = MapAll(rows.Take(size).Select(x => x.Event).ToArray()).ToDictionary(x => x.EventId);
+        return Task.FromResult(AdminService.BuildPage(rows, size, scope, x => x.Time, x => x.Event.EventId, x => mapped[x.Event.EventId]));
     }
 
     public Task<AdminEventResponse> GetEventAsync(string communityId, string eventId, CancellationToken ct)

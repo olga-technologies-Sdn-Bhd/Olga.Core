@@ -1933,6 +1933,56 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Member_event_history_includes_only_the_members_relevant_completed_and_cancelled_events()
+    {
+        await using var db = Db();
+        SeedMembersAndEvent(db);
+        SeedCommunityAccounts(db, "A", "B");
+        var now = DateTimeOffset.UtcNow;
+        db.EventRecords.AddRange(
+            new EventRecord { EventId = "completed", Name = "Completed", Status = "COMPLETED", StartsAt = now.AddDays(-2), EndsAt = now.AddDays(-1) },
+            new EventRecord { EventId = "ended", Name = "Awaiting completion", Status = "PUBLISHED", StartsAt = now.AddDays(-2), EndsAt = now.AddDays(-1) },
+            new EventRecord { EventId = "cancelled", Name = "Cancelled", Status = "CANCELLED", StartsAt = now.AddDays(1), EndsAt = now.AddDays(2), CancellationReason = "Venue closed" },
+            new EventRecord { EventId = "other", Name = "Other member's event", Status = "COMPLETED", StartsAt = now.AddDays(-2), EndsAt = now.AddDays(-1) },
+            new EventRecord { EventId = "private", CommunityId = "other", Name = "Other community", Status = "COMPLETED", StartsAt = now.AddDays(-2), EndsAt = now.AddDays(-1) });
+        db.EventRegistrations.AddRange(
+            new EventRegistration { EventId = "completed", MemberId = "A", Status = "REGISTERED" },
+            new EventRegistration { EventId = "ended", MemberId = "A", Status = "CHECKED_IN" },
+            new EventRegistration { EventId = "cancelled", MemberId = "A", Status = "INVITED" },
+            new EventRegistration { EventId = "other", MemberId = "B", Status = "CHECKED_IN" },
+            new EventRegistration { EventId = "private", MemberId = "A", Status = "CHECKED_IN" });
+        await db.SaveChangesAsync();
+        var service = Service(db);
+
+        var first = await service.PageEventHistoryAsync("A", null, 1, default);
+        Assert.Equal("cancelled", Assert.Single(first.Items).EventId);
+        Assert.NotNull(first.NextCursor);
+        var next = await service.PageEventHistoryAsync("A", first.NextCursor, 10, default);
+        Assert.Null(next.NextCursor);
+        var history = first.Items.Concat(next.Items).ToDictionary(x => x.EventId);
+        Assert.Equal(3, history.Count);
+        Assert.DoesNotContain("E", history.Keys);
+        Assert.Equal("REGISTERED", history["completed"].RegistrationStatus);
+        Assert.Equal("COMPLETED", history["ended"].Status);
+        Assert.Equal("CHECKED_IN", history["ended"].RegistrationStatus);
+        Assert.Equal("CANCELLED", history["cancelled"].Status);
+        Assert.Equal("Venue closed", history["cancelled"].CancellationReason);
+        Assert.DoesNotContain("other", history.Keys);
+        Assert.DoesNotContain("private", history.Keys);
+        Assert.Equal("CANCELLED", (await service.GetEventHistoryAsync("A", "cancelled", default)).Status);
+        var denied = await Assert.ThrowsAsync<DomainException>(() => service.GetEventHistoryAsync("B", "cancelled", default));
+        Assert.Equal("EVENT_NOT_FOUND", denied.Code);
+        var invalidCursor = await Assert.ThrowsAsync<DomainException>(() => service.PageEventHistoryAsync("B", first.NextCursor, 10, default));
+        Assert.Equal("CURSOR_INVALID", invalidCursor.Code);
+        Assert.DoesNotContain(await service.GetEventsAsync("A", default), x => x.EventId == "completed" || x.EventId == "cancelled");
+
+        db.MemberAccounts.Single(x => x.MemberId == "A").DeletedAt = now;
+        await db.SaveChangesAsync();
+        var deleted = await Assert.ThrowsAsync<DomainException>(() => service.PageEventHistoryAsync("A", null, 10, default));
+        Assert.Equal("MEMBER_NOT_FOUND", deleted.Code);
+    }
+
+    [Fact]
     public async Task Going_live_activates_a_started_published_event_and_adds_one_default_matching_policy()
     {
         await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
