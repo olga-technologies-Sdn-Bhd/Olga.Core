@@ -9,6 +9,31 @@ namespace Olga.Core.Tests;
 public sealed class AdminEventServiceTests
 {
     [Fact]
+    public async Task Lifecycle_pages_filter_by_schedule_and_keep_upcoming_cursor_order()
+    {
+        await using var db = Db();
+        var now = DateTimeOffset.UtcNow;
+        db.EventRecords.AddRange(
+            new EventRecord { EventId = "soon", Name = "Soon", StartsAt = now.AddDays(1), EndsAt = now.AddDays(2) },
+            new EventRecord { EventId = "later", Name = "Later", StartsAt = now.AddDays(3), EndsAt = now.AddDays(4) },
+            new EventRecord { EventId = "live", Name = "Live", StartsAt = now.AddHours(-1), EndsAt = now.AddHours(1) },
+            new EventRecord { EventId = "ended", Name = "Ended", StartsAt = now.AddDays(-2), EndsAt = now.AddDays(-1) },
+            new EventRecord { EventId = "cancelled", Name = "Cancelled", Status = "CANCELLED", StartsAt = now.AddDays(1), EndsAt = now.AddDays(2) });
+        await db.SaveChangesAsync();
+        var admin = new AdminEventService(db);
+
+        var first = await admin.PageEventsAsync("olga", "UPCOMING", null, null, 1, default);
+        Assert.Equal("soon", Assert.Single(first.Items).EventId);
+        Assert.NotNull(first.NextCursor);
+        var second = await admin.PageEventsAsync("olga", "UPCOMING", null, first.NextCursor, 1, default);
+        Assert.Equal("later", Assert.Single(second.Items).EventId);
+        Assert.Null(second.NextCursor);
+        Assert.Equal("live", Assert.Single((await admin.PageEventsAsync("olga", "LIVE", null, null, null, default)).Items).EventId);
+        Assert.Equal("ended", Assert.Single((await admin.PageEventsAsync("olga", "COMPLETED", null, null, null, default)).Items).EventId);
+        Assert.Equal("cancelled", Assert.Single((await admin.PageEventsAsync("olga", "CANCELLED", null, null, null, default)).Items).EventId);
+    }
+
+    [Fact]
     public async Task Admin_cancellation_requires_a_reason_and_queues_notices_for_confirmed_attendees()
     {
         await using var db = Db();

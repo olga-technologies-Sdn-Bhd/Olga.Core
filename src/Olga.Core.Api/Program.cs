@@ -126,7 +126,9 @@ builder.Services.AddOpenApi(options =>
     options.AddOperationTransformer((operation, context, _) =>
     {
         var metadata = context.Description.ActionDescriptor.EndpointMetadata;
-        if (metadata.OfType<MemberContextMetadata>().Any())
+        if (metadata.OfType<RequiredMemberContextMetadata>().Any())
+            AddHeaderParameter(operation, memberIdHeader, true, "Required MVP caller member ID.", 64);
+        else if (metadata.OfType<MemberContextMetadata>().Any())
             AddHeaderParameter(operation, memberIdHeader, false, $"MVP caller member ID. Defaults to {defaultMemberId} when omitted.", 64);
 
         if (metadata.OfType<OptionalMemberContextMetadata>().Any())
@@ -588,6 +590,18 @@ memberV1.MapGet("/consent-policies/{purposeCode}", async (HttpContext c, string 
 v1.MapGet("/events", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetEventsAsync(OptionalMember(c), ct)))
     .WithMetadata(new OptionalMemberContextMetadata())
     .WithName("ListEvents").WithTags("Events").Produces<IReadOnlyList<EventResponse>>(200);
+memberV1.MapGet("/me/events/history", async (HttpContext c, string? cursor, int? limit, ICoreService s, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "private, no-store";
+    var memberId = OptionalMember(c) ?? throw new DomainException("MEMBER_ID_REQUIRED", 403);
+    return Results.Ok(await s.PageEventHistoryAsync(memberId, cursor, limit, ct));
+}).WithMetadata(new RequiredMemberContextMetadata()).WithName("PageMemberEventHistory").WithTags("Events").Produces<EventHistoryPage>(200);
+memberV1.MapGet("/me/events/history/{eventId}", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "private, no-store";
+    var memberId = OptionalMember(c) ?? throw new DomainException("MEMBER_ID_REQUIRED", 403);
+    return Results.Ok(await s.GetEventHistoryAsync(memberId, eventId, ct));
+}).WithMetadata(new RequiredMemberContextMetadata()).WithName("GetMemberEventHistory").WithTags("Events").Produces<EventResponse>(200);
 memberV1.MapGet("/me/updates", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetUpdatesAsync(Member(c), ct)))
     .WithName("ListMemberUpdates").WithTags("Updates").Produces<IReadOnlyList<MemberUpdateResponse>>(200);
 memberV1.MapGet("/venues", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetVenuesAsync(Member(c), ct)))
@@ -1468,6 +1482,7 @@ static bool IsTwilioSid(string value, string prefix) =>
 
 public partial class Program { }
 internal sealed class MemberContextMetadata { }
+internal sealed class RequiredMemberContextMetadata { }
 internal sealed class OptionalMemberContextMetadata { }
 internal sealed class IfMatchMetadata { }
 // A replay-safe POST that intentionally does not require an Idempotency-Key.

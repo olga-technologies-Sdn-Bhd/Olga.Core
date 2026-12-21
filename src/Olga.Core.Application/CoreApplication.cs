@@ -115,6 +115,8 @@ public interface ICoreService
     Task<ActiveConsentPolicyResponse> GetActiveConsentPolicyAsync(string memberId, string purposeCode, CancellationToken ct);
     // memberId is optional: when supplied, each event carries registration state for that member.
     Task<IReadOnlyList<EventResponse>> GetEventsAsync(string? memberId, CancellationToken ct);
+    Task<EventHistoryPage> PageEventHistoryAsync(string memberId, string? cursor, int? limit, CancellationToken ct);
+    Task<EventResponse> GetEventHistoryAsync(string memberId, string eventId, CancellationToken ct);
     Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct);
     Task<VenueDetailResponse> GetVenueAsync(string memberId, string venueId, CancellationToken ct);
     Task<IReadOnlyList<MemberUpdateResponse>> GetUpdatesAsync(string memberId, CancellationToken ct);
@@ -1088,11 +1090,61 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         ct.ThrowIfCancellationRequested();
         var community = memberId is null ? null : MemberCommunity(memberId);
-        var events = store.Events.Where(x => (x.Status == "PUBLISHED" || x.Status == "ACTIVE") && (community == null || x.CommunityId == community)).OrderBy(x => x.StartsAt).ToArray();
-        var eventIds = events.Select(x => x.EventId).ToArray();
-        var now = DateTimeOffset.UtcNow;
+        var events = store.Events.Where(x => (x.Status == "PUBLISHED" || x.Status == "ACTIVE") &&
+            (community == null || x.CommunityId == community)).OrderBy(x => x.StartsAt).ToArray();
+        return Task.FromResult(MapMemberEvents(events, memberId, DateTimeOffset.UtcNow));
+    }
 
-        var liveCounts = store.LiveSessions
+    public Task<EventHistoryPage> PageEventHistoryAsync(string memberId, string? cursor, int? limit, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var community = EventHistoryCommunity(memberId);
+        var now = DateTimeOffset.UtcNow;
+        var scope = AdminService.PageScope("member-event-history", community, memberId);
+        var after = AdminService.ParseCursor(cursor, scope);
+        var size = AdminService.PageSize(limit);
+        var query = MemberEventHistory(memberId, community, now).Select(x => new
+        {
+            Event = x,
+            HistoryAt = x.Status == "CANCELLED" ? x.UpdatedAt : x.EndsAt
+        });
+        if (after is not null)
+            query = query.Where(x => x.HistoryAt < after.Time ||
+                (x.HistoryAt == after.Time && string.Compare(x.Event.EventId, after.Id) < 0));
+        var rows = query.OrderByDescending(x => x.HistoryAt).ThenByDescending(x => x.Event.EventId).Take(size + 1).ToArray();
+        var mapped = MapMemberEvents(rows.Take(size).Select(x => x.Event).ToArray(), memberId, now, history: true).ToDictionary(x => x.EventId);
+        var page = AdminService.BuildPage(rows, size, scope, x => x.HistoryAt, x => x.Event.EventId, x => mapped[x.Event.EventId]);
+        return Task.FromResult(new EventHistoryPage(page.Items, page.NextCursor));
+    }
+
+    public Task<EventResponse> GetEventHistoryAsync(string memberId, string eventId, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var community = EventHistoryCommunity(memberId);
+        var now = DateTimeOffset.UtcNow;
+        var row = MemberEventHistory(memberId, community, now).SingleOrDefault(x => x.EventId == eventId)
+            ?? throw new DomainException("EVENT_NOT_FOUND", 404);
+        return Task.FromResult(MapMemberEvents([row], memberId, now, history: true)[0]);
+    }
+
+    private string EventHistoryCommunity(string memberId) => store.Accounts
+        .Where(x => x.MemberId == memberId && x.Status == "ACTIVE" && x.DeletedAt == null)
+        .Select(x => x.CommunityId).SingleOrDefault() ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
+
+    private IQueryable<EventRecord> MemberEventHistory(string memberId, string community, DateTimeOffset now) =>
+        store.Events.Where(x => x.CommunityId == community &&
+            (x.Status == "COMPLETED" || x.Status == "CANCELLED" ||
+                ((x.Status == "PUBLISHED" || x.Status == "ACTIVE") && x.EndsAt <= now)) &&
+            store.Registrations.Any(r => r.EventId == x.EventId && r.MemberId == memberId &&
+                (r.Status == "REGISTERED" || r.Status == "CHECKED_IN" ||
+                    (x.Status == "CANCELLED" && r.Status == "INVITED"))));
+
+    private IReadOnlyList<EventResponse> MapMemberEvents(EventRecord[] events, string? memberId, DateTimeOffset now, bool history = false)
+    {
+        if (events.Length == 0) return [];
+        var eventIds = events.Select(x => x.EventId).ToArray();
+
+        var liveCounts = history ? new Dictionary<string, int>() : store.LiveSessions
             .Where(x => eventIds.Contains(x.EventId) && x.Status == "ACTIVE" && x.ActiveUntil > now)
             .Select(x => x.EventId)
             .ToList()
@@ -1126,7 +1178,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .Select(x =>
             {
                 var registration = registrationStatuses is null ? default : registrationStatuses.GetValueOrDefault(x.EventId);
-                return Map(
+                var response = Map(
                     x,
                     matchingPolicies.GetValueOrDefault(x.EventId)?.CheckInRequired ?? false,
                     x.VenueId is not null ? venueNames.GetValueOrDefault(x.VenueId) : null,
@@ -1136,9 +1188,18 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
                     registration.Status,
                     registration.Status is null ? null : $"\"{registration.Version}\"",
                     x.VenuePackageId is null ? null : packageNames.GetValueOrDefault(x.VenuePackageId));
+                return history ? response with
+                {
+                    Status = x.Status == "CANCELLED" ? "CANCELLED" : "COMPLETED",
+                    CancellationReason = x.Status == "CANCELLED" ? x.CancellationReason : null,
+                    HistoryAt = x.Status == "CANCELLED" ? x.UpdatedAt : x.EndsAt,
+                    LiveCount = 0,
+                    RemainingSeats = null,
+                    RegistrationETag = null
+                } : response;
             })
             .ToArray();
-        return Task.FromResult(result);
+        return result;
     }
 
     public async Task<IReadOnlyList<VenueResponse>> GetVenuesAsync(string memberId, CancellationToken ct)
