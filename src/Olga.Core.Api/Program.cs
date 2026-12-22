@@ -262,9 +262,13 @@ if (provisioningOptions is not null)
     builder.Services.AddScoped<IAdminProvisioningRepository, AdminProvisioningRepository>();
     builder.Services.AddScoped<AdminProvisioningService>();
 }
-builder.Services.AddScoped<ISocialCapitalRepository, NpgsqlSocialCapitalRepository>();
+// PostgreSQL-only features resolve their data source on demand so the in-memory host can start.
+builder.Services.AddScoped<ISocialCapitalRepository>(sp => new NpgsqlSocialCapitalRepository(
+    sp.GetService<NpgsqlDataSource>() ?? throw new DomainException("DATABASE_UNAVAILABLE", 503),
+    sp.GetRequiredService<IIdentityProtector>()));
 builder.Services.AddScoped<ISocialCapitalService, SocialCapitalService>();
-builder.Services.AddScoped<ISciAdminRepository, NpgsqlSciAdminRepository>();
+builder.Services.AddScoped<ISciAdminRepository>(sp => new NpgsqlSciAdminRepository(
+    sp.GetService<NpgsqlDataSource>() ?? throw new DomainException("DATABASE_UNAVAILABLE", 503)));
 builder.Services.AddScoped<ISciAdminService, SciAdminService>();
 builder.Services.Configure<InviteLinkOptions>(builder.Configuration.GetSection(InviteLinkOptions.SectionName));
 
@@ -311,10 +315,20 @@ app.Use(async (context, next) =>
 app.UseRateLimiter();
 app.Use(async (context, next) =>
 {
-    await next();
+    try { await next(); }
+    catch (DomainException ex) when (ex.StatusCode is StatusCodes.Status403Forbidden or StatusCodes.Status404NotFound)
+    {
+        await AuditDeniedAdminOperationAsync(context);
+        throw;
+    }
+    if (context.Response.StatusCode is StatusCodes.Status403Forbidden or StatusCodes.Status404NotFound)
+        await AuditDeniedAdminOperationAsync(context);
+});
+
+async Task AuditDeniedAdminOperationAsync(HttpContext context)
+{
     var adminPath = context.Request.Path.StartsWithSegments("/v1/admin") || context.Request.Path.StartsWithSegments("/v1/platform-admin");
-    var authorizationDenied = context.Response.StatusCode is StatusCodes.Status403Forbidden or StatusCodes.Status404NotFound;
-    if (!authorizationDenied || !adminPath || context.User.Identity?.IsAuthenticated != true) return;
+    if (!adminPath || context.User.Identity?.IsAuthenticated != true) return;
     try
     {
         var subject = context.User.FindFirst("oid")?.Value ?? context.User.FindFirst("sub")?.Value;
@@ -340,7 +354,7 @@ app.Use(async (context, next) =>
     {
         app.Logger.LogWarning(ex, "Could not append denied admin-operation audit event for {Path}", context.Request.Path);
     }
-});
+}
 app.UseAuthorization();
 app.Use(async (context, next) =>
 {

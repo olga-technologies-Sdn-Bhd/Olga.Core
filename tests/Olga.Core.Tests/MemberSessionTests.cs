@@ -27,6 +27,20 @@ public sealed class MemberSessionTests(WebApplicationFactory<Program> factory) :
     }
 
     [Fact]
+    public async Task PostgreSql_only_features_report_unavailable_without_a_database()
+    {
+        using var app = factory.WithMemberSessions();
+        using var client = app.CreateClient();
+        client.AuthorizeMember();
+
+        using var response = await client.GetAsync("/v1/ventures");
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        Assert.Equal("DATABASE_UNAVAILABLE", body.RootElement.GetProperty("code").GetString());
+    }
+
+    [Fact]
     public async Task Verified_session_controls_identity_and_logout_revokes_it()
     {
         using var app = factory.WithMemberSessions();
