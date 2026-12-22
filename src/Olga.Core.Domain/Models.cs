@@ -528,6 +528,8 @@ public sealed class PrivacyRequest
     public DateTimeOffset? DueAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public string? ResultFileAssetId { get; set; }
+    public DateTimeOffset? DeletionPreparedAt { get; set; }
+    public DateTimeOffset? AttentionRequiredAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
     public long RowVersion { get; set; } = 1;
 }
@@ -543,6 +545,9 @@ public sealed class PrivacyRequestTask
     public string Status { get; set; } = "PENDING";
     public short AttemptCount { get; set; }
     public string? EvidenceCode { get; set; }
+    public string? LastErrorCode { get; set; }
+    public DateTimeOffset? NextAttemptAt { get; set; }
+    public long RowVersion { get; set; } = 1;
     public DateTimeOffset? StartedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;

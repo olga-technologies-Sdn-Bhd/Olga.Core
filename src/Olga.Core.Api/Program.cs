@@ -773,7 +773,13 @@ memberV1.MapPut("/me/devices/{deviceId}", async (HttpContext c, string deviceId,
     .WithName("RegisterDevice").WithTags("Devices").Produces<DeviceResponse>(200);
 memberV1.MapDelete("/me/devices/{deviceId}", async (HttpContext c, string deviceId, ICoreService s, CancellationToken ct) => { await s.RevokeDeviceAsync(Member(c), deviceId, ct); return Results.NoContent(); })
     .WithName("RevokeDevice").WithTags("Devices").Produces(204);
-memberV1.MapPost("/me/privacy-requests", async (HttpContext c, PrivacyRequestCreate body, ICoreService s, CancellationToken ct) => Results.Accepted("/v1/me/privacy-requests", await s.CreatePrivacyRequestAsync(Member(c), body, ct)))
+memberV1.MapPost("/me/privacy-requests", async (HttpContext c, PrivacyRequestCreate body, ICoreService s, CancellationToken ct) =>
+    Results.Accepted("/v1/me/privacy-requests", await MemberEventWrite(c, "privacy.create", "privacy:" + Member(c), body, 202, async member =>
+    {
+        if (body.RequestType == "DELETE" && body.Proof is { Provider: "EMAIL" } proof)
+            await RequireFreshContactEmailAsync(c, proof, ct);
+        return await s.CreatePrivacyRequestAsync(member, body, ct);
+    }, ct)))
     .WithName("CreatePrivacyRequest").WithTags("Preferences and privacy").Produces<PrivacyRequestResponse>(202);
 memberV1.MapGet("/me/privacy-requests", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetPrivacyRequestsAsync(Member(c), ct)))
     .WithName("ListPrivacyRequests").WithTags("Preferences and privacy").Produces<IReadOnlyList<PrivacyRequestResponse>>(200);

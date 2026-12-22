@@ -11,6 +11,7 @@ public sealed class ChatAttachmentProcessor(CoreDbContext db, IChatFileStorage s
         var row = await db.FileAssets.SingleOrDefaultAsync(
             x => x.FileAssetId == uploaded.FileAssetId && x.PurposeCode == ChatFiles.Purpose,
             ct) ?? throw new InvalidOperationException("Chat attachment event references a missing database row.");
+        if (row.DeletedAt != null || row.LifecycleStatus == "DELETED") return true;
         if (!string.Equals(row.ContainerName, uploaded.ContainerName, StringComparison.Ordinal)
             || !string.Equals(row.MediaType, uploaded.MediaType, StringComparison.Ordinal)
             || !string.Equals(row.OwnerMemberId, uploaded.OwnerMemberId, StringComparison.Ordinal)

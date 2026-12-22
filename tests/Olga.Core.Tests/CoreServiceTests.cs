@@ -1361,7 +1361,7 @@ public sealed class CoreServiceTests
         await AssertCode("LIVE_MODE_NOT_ACTIVE", 409, () => service.ExtendLiveModeAsync("A", "E", new(30), "x-6", default));
 
         await service.StartLiveModeAsync("A", "E", new(30), default);
-        await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
+        await service.CreatePrivacyRequestAsync("A", ConfirmedDeletion(db, "A"), default);
         await AssertCode("MEMBER_NOT_ACTIVE", 403, () => service.ExtendLiveModeAsync("A", "E", new(30), "x-7", default));
     }
 
@@ -1372,9 +1372,13 @@ public sealed class CoreServiceTests
         var service = await CommitSetupAsync(db);
         var commit = await service.CreateConnectionRequestAsync("A", Commit("B"), "commit-1", default);
 
-        var request = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
+        await AssertCode("PRIVACY_DELETION_CONFIRMATION_REQUIRED", 400, () => service.CreatePrivacyRequestAsync("A", new("DELETE"), default));
+        await AssertCode("CONTACT_ACCOUNT_MISMATCH", 403, () => service.CreatePrivacyRequestAsync("A",
+            new("DELETE", true, new("EMAIL", "somebody-else@example.com", "fresh-email-test-proof")), default));
 
-        Assert.Equal(("DELETE", "OPEN"), (request.RequestType, request.Status));
+        var request = await service.CreatePrivacyRequestAsync("A", ConfirmedDeletion(db, "A"), default);
+
+        Assert.Equal(("DELETE", "PROCESSING"), (request.RequestType, request.Status));
         Assert.NotNull(db.MemberAccounts.Single(x => x.MemberId == "A").DeletedAt);
         Assert.Equal("DISABLED", db.LiveModeSessions.Single(x => x.MemberId == "A").Status);
         await AssertCode("PROFILE_NOT_FOUND", 404, () => service.GetVisibleProfileAsync("B", "A", default));
@@ -1395,7 +1399,7 @@ public sealed class CoreServiceTests
         await using var db = Db();
         var service = Service(db);
         var member = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Asha", "asha@example.com", "+60123456789", PhoneVerificationToken: "verified"), "register-del", default);
-        var request = await service.CreatePrivacyRequestAsync(member.MemberId, new("DELETE"), default);
+        var request = await service.CreatePrivacyRequestAsync(member.MemberId, ConfirmedDeletion(db, member.MemberId), default);
 
         var lookup = await Assert.ThrowsAsync<DomainException>(() => service.LookupMemberByEmailAsync(new(" ASHA@example.com"), default));
         var byEmail = await Assert.ThrowsAsync<DomainException>(() => service.RegisterMemberAsync("olga", new MemberCreateRequest("Again", "asha@example.com"), "register-del-2", default));
@@ -1417,14 +1421,14 @@ public sealed class CoreServiceTests
         await using var db = Db();
         var service = Service(db);
         var member = await service.RegisterMemberAsync("olga", new MemberCreateRequest("Asha", "asha@example.com"), "register-del", default);
-        var request = await service.CreatePrivacyRequestAsync(member.MemberId, new("DELETE"), default);
+        var request = await LegacyDeletionAsync(db, member.MemberId);
 
         await new AdminService(db).SetPrivacyRequestStatusAsync(request.PrivacyRequestId, new("REJECTED"), default);
         Assert.Equal(member.MemberId, (await service.LookupMemberByEmailAsync(new("asha@example.com"), default)).MemberId);
         Assert.Equal(member.MemberId, (await service.GetOwnProfileAsync(member.MemberId, default)).MemberId);
 
-        // Erasure (not built yet) removes the identity rows, since the database's unique index covers revoked ones too.
-        await service.CreatePrivacyRequestAsync(member.MemberId, new("DELETE"), default);
+        // Simulate worker erasure: identity rows must be removed because the unique index covers revoked rows too.
+        await service.CreatePrivacyRequestAsync(member.MemberId, ConfirmedDeletion(db, member.MemberId), default);
         db.MemberIdentities.RemoveRange(db.MemberIdentities.Where(x => x.MemberId == member.MemberId));
         db.MemberAccounts.Single(x => x.MemberId == member.MemberId).Status = "DELETED";
         await db.SaveChangesAsync();
@@ -1440,9 +1444,9 @@ public sealed class CoreServiceTests
     {
         await using var db = Db();
         var service = await CommitSetupAsync(db);
-        var first = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
+        var first = await service.CreatePrivacyRequestAsync("A", ConfirmedDeletion(db, "A"), default);
 
-        await AssertCode("PRIVACY_REQUEST_ALREADY_OPEN", 409, () => service.CreatePrivacyRequestAsync("A", new("DELETE"), default));
+        Assert.Equal(first.PrivacyRequestId, (await service.CreatePrivacyRequestAsync("A", ConfirmedDeletion(db, "A"), default)).PrivacyRequestId);
         var listed = await service.GetPrivacyRequestsAsync("A", default);
 
         Assert.Equal(first.PrivacyRequestId, Assert.Single(listed).PrivacyRequestId);
@@ -1454,13 +1458,13 @@ public sealed class CoreServiceTests
     {
         await using var db = Db();
         var service = await CommitSetupAsync(db);
-        var request = await service.CreatePrivacyRequestAsync("A", new("DELETE"), default);
+        var request = await LegacyDeletionAsync(db, "A");
 
         await new AdminService(db).SetPrivacyRequestStatusAsync(request.PrivacyRequestId, new("REJECTED"), default);
 
         Assert.Null(db.MemberAccounts.Single(x => x.MemberId == "A").DeletedAt);
         Assert.Equal("A", (await service.GetVisibleProfileAsync("B", "A", default)).MemberId);
-        Assert.Equal("OPEN", (await service.CreatePrivacyRequestAsync("A", new("DELETE"), default)).Status);
+        Assert.Equal("PROCESSING", (await service.CreatePrivacyRequestAsync("A", ConfirmedDeletion(db, "A"), default)).Status);
     }
 
     [Fact]
@@ -1508,6 +1512,29 @@ public sealed class CoreServiceTests
         await using var db = Db();
         await AssertCode("MEMBER_NOT_REGISTERED", 404, () => Service(db).ExportMyDataAsync("nobody", default));
         Assert.Empty(db.MemberPrivacyRequests);
+    }
+
+    private static PrivacyRequestCreate ConfirmedDeletion(CoreDbContext db, string memberId)
+    {
+        var identity = db.MemberIdentities.FirstOrDefault(x => x.MemberId == memberId && x.Provider == "EMAIL" && x.Status == "ACTIVE");
+        var email = identity is null ? memberId + "@example.com" : IdentityProtector.Unprotect(memberId, "EMAIL", identity.ProviderSubjectCiphertext);
+        if (identity is null)
+        {
+            var protectedEmail = IdentityProtector.ProtectEmail(memberId, email, false);
+            db.MemberIdentities.Add(new MemberIdentity { MemberId = memberId, Provider = "EMAIL",
+                ProviderSubjectHash = protectedEmail.SubjectHash, ProviderSubjectCiphertext = protectedEmail.SubjectCiphertext });
+            db.SaveChanges();
+        }
+        return new("DELETE", true, new("EMAIL", email, "fresh-email-test-proof"));
+    }
+
+    private static async Task<PrivacyRequest> LegacyDeletionAsync(CoreDbContext db, string memberId)
+    {
+        var request = new PrivacyRequest { MemberId = memberId, RequestType = "DELETE", Status = "OPEN", DueAt = DateTimeOffset.UtcNow.AddDays(30) };
+        db.MemberPrivacyRequests.Add(request);
+        db.MemberAccounts.Single(x => x.MemberId == memberId).DeletedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync();
+        return request;
     }
 
     private static async Task<CoreService> CommitSetupAsync(CoreDbContext db, params string[] others)

@@ -23,7 +23,9 @@ The repository is independent from `Olga.Nlp` and can be versioned, built, teste
 
 ## What is intentionally not implemented yet
 
-This foundation is not the full product backlog. Entra token validation and external-identity linking, fine-grained permissions, general private-file lifecycle, provider notification delivery, privacy task orchestration, retention execution, database migrations, OpenTelemetry, and remaining production assets remain delivery work. See [Senior architecture review](docs/SENIOR_ARCHITECT_REVIEW.md).
+This foundation is not the full product backlog. Entra token validation and external-identity linking, fine-grained permissions, general private-file lifecycle, provider notification delivery, non-deletion privacy task orchestration, retention execution, database migrations, OpenTelemetry, and remaining production assets remain delivery work. See [Senior architecture review](docs/SENIOR_ARCHITECT_REVIEW.md).
+
+Account deletion processing and completion evidence, including existing `PROCESSING` requests, are described in [Privacy deletion processing](docs/PRIVACY_DELETION.md).
 
 Before deploying the Core API and worker, bring PostgreSQL to schema v3.1 with the event change,
 venue image, and moderation case ownership updates. For an existing v3.0 database, apply
