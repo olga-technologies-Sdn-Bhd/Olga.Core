@@ -206,12 +206,13 @@ public sealed class ProfileImageTests
 public sealed class ProfileImageApiTests : IClassFixture<WebApplicationFactory<Program>>
 {
     private readonly WebApplicationFactory<Program> factory;
-    public ProfileImageApiTests(WebApplicationFactory<Program> factory) => this.factory = factory.WithWebHostBuilder(builder => builder.UseEnvironment("Testing"));
+    public ProfileImageApiTests(WebApplicationFactory<Program> factory) => this.factory = factory.WithMemberSessions();
 
     [Fact]
     public async Task Upload_requires_an_idempotency_key()
     {
         using var client = factory.CreateClient();
+        client.AuthorizeMember();
         using var content = new MultipartFormDataContent { { new ByteArrayContent([1, 2, 3]), "file", "ignored.png" } };
 
         using var response = await client.PutAsync("/v1/me/profile-picture", content);

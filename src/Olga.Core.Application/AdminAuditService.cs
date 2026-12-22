@@ -11,6 +11,7 @@ public sealed class AdminAuditService(ICoreStore store) : IAdminAuditService
 {
     public async Task AppendAsync(string actorId, string? communityId, string action, string? resourceType, string? resourceId, string correlationId, CancellationToken ct, string outcome = "SUCCESS", string? reason = null)
     {
+        using var actor = CurrentActor.Use(actorId);
         store.Add(new AuditEvent
         {
             ActorId = actorId,

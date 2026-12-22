@@ -30,12 +30,12 @@ public sealed class AdminAuthorizationTests(WebApplicationFactory<Program> facto
     }
 
     [Fact]
-    public async Task Existing_mobile_routes_keep_member_header_and_response_contracts()
+    public async Task Member_sessions_preserve_profile_response_contracts()
     {
-        using var client = factory.WithWebHostBuilder(builder => builder.UseEnvironment("Testing")).CreateClient();
+        using var client = factory.WithMemberSessions().CreateClient();
         using var events = await client.GetAsync("/v1/events");
         using var profileRequest = new HttpRequestMessage(HttpMethod.Get, "/v1/me/profile");
-        profileRequest.Headers.Add("X-Member-Id", "A123");
+        profileRequest.AuthorizeMember();
         using var profile = await client.SendAsync(profileRequest);
 
         Assert.Equal(HttpStatusCode.OK, events.StatusCode);

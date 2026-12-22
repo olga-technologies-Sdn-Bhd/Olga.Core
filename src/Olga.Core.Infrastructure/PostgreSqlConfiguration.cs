@@ -16,7 +16,7 @@ public static class PostgreSqlConfiguration
                 postgres.CommandTimeout(commandTimeoutSeconds);
                 if (enableRetryOnFailure) postgres.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null);
             });
-        return options.UseSnakeCaseNamingConvention();
+        return options.AddInterceptors(new AuditTransactionInterceptor()).UseSnakeCaseNamingConvention();
     }
 
     public static DbContextOptionsBuilder UseOlgaPostgreSql(
@@ -25,7 +25,7 @@ public static class PostgreSqlConfiguration
         int commandTimeoutSeconds = 15)
     {
         options.UseNpgsql(dataSource, postgres => postgres.CommandTimeout(commandTimeoutSeconds));
-        return options.UseSnakeCaseNamingConvention();
+        return options.AddInterceptors(new AuditTransactionInterceptor()).UseSnakeCaseNamingConvention();
     }
 
     public static bool IsUniqueViolation(DbUpdateException exception) =>

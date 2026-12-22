@@ -21,10 +21,10 @@ public sealed record MemberCreateRequest(
     string Locale = "en",
     string Visibility = "MEMBERS",
     string? PhoneVerificationToken = null);
-public sealed record MemberRegistrationResponse(string MemberId, string? EmailHint, string? PhoneHint, string ProfileStatus, string ETag);
+public sealed record MemberRegistrationResponse(string MemberId, string? EmailHint, string? PhoneHint, string ProfileStatus, string ETag, string? SessionToken = null, DateTimeOffset? SessionExpiresAt = null);
 public sealed record MemberLookupRequest(string? Email);
 public sealed record PhoneMemberLookupRequest(string? Phone, string? VerificationToken);
-public sealed record MemberLookupResponse(string MemberId, string DisplayName, string ProfileStatus, string ETag, bool? EmailVerified = null, bool? PhoneVerified = null);
+public sealed record MemberLookupResponse(string MemberId, string DisplayName, string ProfileStatus, string ETag, bool? EmailVerified = null, bool? PhoneVerified = null, string? SessionToken = null, DateTimeOffset? SessionExpiresAt = null);
 public sealed record LinkVerifiedEmailRequest(string Email, string Phone, string PhoneVerificationToken);
 public sealed record MemberContactProof(string Provider, string Value, string VerificationToken);
 public sealed record MemberContactUpdateRequest(MemberContactProof Current, MemberContactProof Contact);

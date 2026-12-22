@@ -8,6 +8,7 @@ namespace Olga.Core.Application;
 
 public interface IAdminContextService
 {
+    string ResolveActorId(ClaimsPrincipal user);
     Task<AdminContextResponse> ResolveAsync(ClaimsPrincipal user, CancellationToken ct);
     Task<AdminContextResponse> RequireCommunityAsync(ClaimsPrincipal user, string communityId, CancellationToken ct);
     EventStaffContext RequireEventStaff(ClaimsPrincipal user, string eventId, string permission, CancellationToken ct);
@@ -84,6 +85,8 @@ public sealed class AdminContextService(ICoreStore store) : IAdminContextService
             ? throw new DomainException("EVENT_NOT_FOUND", 404)
             : new EventStaffContext(principal.AdminPrincipalId, communityId);
     }
+
+    public string ResolveActorId(ClaimsPrincipal user) => ResolvePrincipal(user).AdminPrincipalId;
 
     private AdminPrincipal ResolvePrincipal(ClaimsPrincipal user)
     {
