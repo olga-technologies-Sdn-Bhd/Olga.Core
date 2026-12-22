@@ -144,8 +144,8 @@ Core does not proxy client requests to NLP and does not expose internal NLP proj
 ## Security invariants
 
 - No client connects directly to Azure Database for PostgreSQL, Blob Storage, or messaging infrastructure.
-- During the initial MVP, member context comes from optional `X-Member-Id` and otherwise uses `Mvp__DefaultMemberId`; it is not an authenticated identity and must not be exposed to public or sensitive member data.
-- The worker uses managed identity for Service Bus access; the HTTP API intentionally has no caller authentication in this open MVP configuration.
+- Member routes require the opaque bearer session issued by Core after verified sign-in. Core and NLP validate the same session database. Missing, expired, or revoked sessions return 401; `X-Member-Id` is ignored. Admin routes use separate workforce Entra tokens, scopes, roles, and database access checks.
+- Workers use managed identity for Azure services; member HTTP routes require verified sessions in every environment.
 - Identity registration owns and creates `iam.member`. Profile onboarding never creates an identity row. `GET` or `PATCH /v1/me/profile` idempotently provisions a private `DRAFT` profile only after its parent member exists; an unknown identity fails with `MEMBER_NOT_REGISTERED`. PostgreSQL uses `ON CONFLICT DO NOTHING` so concurrent onboarding requests converge on one row. Drafts cannot be discovered or initiate connections. Existing lifecycle states are never overwritten or reactivated by profile updates, and only profile completion promotes a draft to `ACTIVE`.
 - Every `/v1` mutation requires a client-generated `Idempotency-Key`; retries of one logical action reuse the key. Concurrency-controlled updates use the last returned ETag in `If-Match`. Swagger documents these headers on applicable operations.
 - Consent and authorization fail closed.
@@ -156,7 +156,7 @@ Core does not proxy client requests to NLP and does not expose internal NLP proj
 
 ## Delivery status
 
-The implemented slice demonstrates the solution boundary and the highest-risk interaction invariants. It is not yet production complete. The prioritized gaps and acceptance gates are maintained in [Senior architecture review](docs/SENIOR_ARCHITECT_REVIEW.md).
+Core is deployed with the product APIs, worker processing, member sessions, and administration described above. Validate each candidate against the current production baseline; this document does not certify a particular deployment or test run. Delivery configuration is maintained in [CI/CD](docs/CI_CD.md).
 
 ## PostgreSQL v2.6 integration
 

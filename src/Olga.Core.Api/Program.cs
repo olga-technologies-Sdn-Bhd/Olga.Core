@@ -158,15 +158,17 @@ builder.Services.AddOpenApi(options =>
     });
 });
 builder.Services.AddHealthChecks();
+builder.Services.AddSingleton<PhoneVerificationRateLimiter>();
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    // Wider connection limits protect the gateway; endpoint filters enforce per-phone allowances.
     options.AddPolicy(phoneSendRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 5, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
+        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
     options.AddPolicy(phoneCheckRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
+        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 1200, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
     // Enough to check a large address book in batches, too slow to try every phone number.
     // Per member: behind the Azure ingress every caller shares one address.
     options.AddPolicy(contactMatchRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
@@ -558,10 +560,12 @@ v1.MapPost("/members/lookup/phone", async (HttpContext c, PhoneMemberLookupReque
 v1.MapPost("/auth/phone/verifications", async (HttpContext c, PhoneVerificationStartRequest body, ICoreService s, CancellationToken ct) =>
     Results.Accepted(value: await s.StartPhoneVerificationAsync(body, Idempotency(c), ct)))
     .RequireRateLimiting(phoneSendRateLimit)
+    .AddEndpointFilter<PhoneVerificationRateLimitFilter>()
     .AllowAnonymous().WithName("StartPhoneVerification").WithTags("Phone authentication").Produces<PhoneVerificationStartResponse>(202).Produces(422).Produces(429).Produces(503);
 v1.MapPost("/auth/phone/verification-checks", async (HttpContext c, PhoneVerificationCheckRequest body, ICoreService s, CancellationToken ct) =>
     Results.Ok(await s.CheckPhoneVerificationAsync(body, Idempotency(c), ct)))
     .RequireRateLimiting(phoneCheckRateLimit)
+    .AddEndpointFilter<PhoneVerificationRateLimitFilter>()
     .AllowAnonymous().WithName("CheckPhoneVerification").WithTags("Phone authentication").Produces<PhoneVerificationCheckResponse>(200).Produces(429).Produces(503);
 memberV1.MapDelete("/auth/session", async (HttpContext c, MemberSessionService sessions, CancellationToken ct) =>
 {

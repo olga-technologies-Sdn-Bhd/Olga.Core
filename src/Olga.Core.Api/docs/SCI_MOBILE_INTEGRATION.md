@@ -34,7 +34,7 @@ NLP:  {NLP_API_BASE_URL}/openapi/v1.json
 - JSON property names use `snake_case`.
 - Dates are ISO-8601 timestamps with an offset; send UTC where possible.
 - Always send `Accept: application/json` and, for JSON bodies, `Content-Type: application/json`.
-- Until the consolidated security implementation is delivered, always send the actual signed-in member as `X-Member-Id`. Do not rely on the development default member.
+- Member routes require the opaque bearer session issued by Core after verified sign-in. Core and NLP validate the same session database. Missing, expired, or revoked sessions return 401; `X-Member-Id` is ignored. Admin routes use separate workforce Entra tokens, scopes, roles, and database access checks.
 - Generate a new `Idempotency-Key` for each logical mutation. Reuse it only when retrying the identical request. Maximum length is 128 characters.
 - Preserve opaque cursors exactly. Never decode or construct them in mobile.
 - Persist returned ETags and send `If-Match` when updating the same resource.
@@ -74,7 +74,7 @@ One primary intent is required. A semantic tag change is allowed at most once ev
 
 ```http
 POST /v1/ventures
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 ```
 
@@ -104,7 +104,7 @@ This endpoint is replay-safe and does not require an idempotency key.
 
 ```http
 POST /v1/primary-intents/preview
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 ```
 
 ```json
@@ -136,7 +136,7 @@ The `intent_set_id` must be identical to the `Idempotency-Key`. This one request
 
 ```http
 POST /v1/venture-intent-sets
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: intentset_<client-generated-id>
 ```
 
@@ -243,7 +243,7 @@ Show the first three results. Show “See more” only when `next_cursor` is pre
 
 ```http
 POST /v1/contacts/imports
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 ```
 
@@ -280,7 +280,7 @@ DELETE /v1/contacts/{link_id}
 
 ```http
 POST /v1/invite-batches
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 ```
 
@@ -329,7 +329,7 @@ Create an outcome only for a Connected member:
 
 ```http
 POST /v1/relationship-outcomes
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 ```
 
@@ -349,7 +349,7 @@ Decision:
 
 ```http
 POST /v1/relationship-outcomes/{outcome_id}/decisions
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 ```
 
@@ -391,7 +391,7 @@ Update a notification preference:
 
 ```http
 PATCH /v1/me/notification-preferences
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 ```
 
@@ -420,7 +420,7 @@ Update using the ETag returned in the response/header:
 
 ```http
 PUT /v1/me/discovery-preference
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 If-Match: "<etag>"
 ```
@@ -438,7 +438,7 @@ Field `INTENT` controls who sees the member's intent on their profile. Audiences
 
 ```http
 GET /v1/me/field-visibility
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 ```
 
 ```json
@@ -454,7 +454,7 @@ Save with the item's ETag (`"0"` before the first save):
 
 ```http
 PUT /v1/me/field-visibility/INTENT
-X-Member-Id: <member_id>
+Authorization: Bearer <session_token>
 Idempotency-Key: <new_key>
 If-Match: "<etag>"
 ```
@@ -518,7 +518,7 @@ These are backend/API gaps, not mobile workarounds:
 3. Primary-intent history returns metadata only; there is no endpoint returning the full current intent set. Mobile cannot reconstruct the current edit form after reinstall/logout unless it retains the intent IDs and reads both underlying intents.
 4. `expires_at` is required from mobile although the approved business rules do not define a primary-intent expiry. Backend/product must define a server-managed value or an approved duration; mobile must not invent policy.
 5. Notification preferences support update but no read/list endpoint for all current preferences or supported purpose codes.
-6. Security is intentionally deferred. `X-Member-Id` is the current integration identity and must be replaced consistently when the consolidated authentication design is implemented.
+6. Security is enforced through Core-issued member sessions. Never substitute a caller-supplied member ID for authentication.
 
 Do not hide these gaps with client-only state. Complete the affected screens after the corresponding API contracts are agreed.
 
