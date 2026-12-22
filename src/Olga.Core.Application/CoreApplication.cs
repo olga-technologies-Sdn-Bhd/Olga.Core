@@ -2130,9 +2130,38 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         if (request.RequestType is not ("ACCESS" or "CORRECT" or "DELETE" or "EXPORT" or "CONSENT_SUPPORT")) throw new DomainException("PRIVACY_REQUEST_INVALID");
         var isDelete = request.RequestType == "DELETE";
-        if (isDelete && store.PrivacyRequests.Any(x => x.MemberId == memberId && x.RequestType == "DELETE" && OpenPrivacyStatuses.Contains(x.Status)))
-            throw new DomainException("PRIVACY_REQUEST_ALREADY_OPEN", 409);
+        if (isDelete)
+        {
+            if (!request.Confirmed) throw new DomainException("PRIVACY_DELETION_CONFIRMATION_REQUIRED");
+            var proof = request.Proof;
+            if (proof is null || string.IsNullOrWhiteSpace(proof.Value) || string.IsNullOrWhiteSpace(proof.VerificationToken))
+                throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
+            // The API validates fresh email tokens; phone proofs are checked here, as with contact updates.
+            var fingerprint = proof.Provider switch
+            {
+                "EMAIL" => identityProtector.EmailLookupHash(proof.Value),
+                "PHONE" when PhoneVerification().ValidateProof(proof.Value, proof.VerificationToken) => identityProtector.PhoneLookupHash(proof.Value),
+                _ => throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403)
+            };
+            if (!store.Identities.Any(x => x.MemberId == memberId && x.Provider == proof.Provider &&
+                x.ProviderSubjectHash == fingerprint && x.Status == "ACTIVE"))
+                throw new DomainException("CONTACT_ACCOUNT_MISMATCH", 403);
+        }
+        if (isDelete && store.PrivacyRequests.Where(x => x.MemberId == memberId && x.RequestType == "DELETE" && OpenPrivacyStatuses.Contains(x.Status))
+            .OrderBy(x => x.CreatedAt).FirstOrDefault() is { } existing)
+        {
+            // A fresh ownership confirmation also starts an old pending request instead of creating a second one.
+            if (existing.Status != "PROCESSING")
+            {
+                existing.Status = "PROCESSING"; existing.VerifiedAt ??= DateTimeOffset.UtcNow; existing.UpdatedAt = DateTimeOffset.UtcNow;
+                StartDeletion(memberId);
+                AddChange(memberId, "PRIVACY_REQUEST", existing.PrivacyRequestId, "UPSERT", new { existing.PrivacyRequestId, existing.RequestType, existing.Status });
+                await store.SaveAsync(ct);
+            }
+            return Map(existing);
+        }
         var row = new PrivacyRequest { MemberId = memberId, CommunityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404), RequestType = request.RequestType, DueAt = DateTimeOffset.UtcNow.AddDays(30) };
+        if (isDelete) { row.Status = "PROCESSING"; row.VerifiedAt = DateTimeOffset.UtcNow; }
         store.Add(row);
         if (isDelete) StartDeletion(memberId);
         AddChange(memberId, "PRIVACY_REQUEST", row.PrivacyRequestId, "UPSERT", new { row.PrivacyRequestId, row.RequestType, row.Status, row.CreatedAt, row.DueAt });
@@ -2248,12 +2277,13 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
     // A deletion request starts the erasure workflow (iam.member.deleted_at). From then on the member is out of
     // matching (NLP excludes deleted_at), profiles, attendee lists and Commits, and can't go live, send Commits or
-    // messages. The data itself is erased when the request is completed; rejecting the request restores the member.
+    // messages. The worker erases data during PROCESSING, then records completion evidence.
+    // Rejection before processing restores the member.
     private void StartDeletion(string memberId)
     {
         var now = DateTimeOffset.UtcNow;
         var account = store.Accounts.SingleOrDefault(x => x.MemberId == memberId);
-        if (account is not null) account.DeletedAt ??= now;
+        if (account is not null) { account.DeletedAt ??= now; account.Status = "DELETED"; }
         foreach (var session in store.LiveSessions.Where(x => x.MemberId == memberId && x.Status == "ACTIVE").ToArray())
         {
             session.Status = "DISABLED"; session.RevokedAt = now;
@@ -2618,5 +2648,6 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .GroupBy(x => x.ResourceId)
             .ToDictionary(g => g.Key, g => { var x = g.First(); return new MessageAttachment(x.FileAssetId, x.MediaType, x.SizeBytes, x.FileName); });
     }
-    private static PrivacyRequestResponse Map(PrivacyRequest x) => new(x.PrivacyRequestId, x.RequestType, x.Status, x.CreatedAt, x.DueAt);
+    private static PrivacyRequestResponse Map(PrivacyRequest x) => new(x.PrivacyRequestId, x.RequestType, x.Status, x.CreatedAt, x.DueAt,
+        x.RequestType == "DELETE" ? x.Status switch { "PROCESSING" or "VERIFIED" => "Deleting your data", "COMPLETED" => "Deleted", "REJECTED" => "Request declined", _ => "Deletion requested" } : null);
 }

@@ -75,15 +75,16 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     public Task<AdminPage<AdminPrivacyRequestResponse>> PagePrivacyAsync(string communityId, string? queue, string? cursor, int? limit, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (queue is not (null or "active" or "history")) throw new DomainException("ADMIN_QUEUE_INVALID");
+        if (queue is not (null or "active" or "history" or "needs_attention")) throw new DomainException("ADMIN_QUEUE_INVALID");
         var scope = PageScope("privacy", communityId, queue);
         var after = ParseCursor(cursor, scope);
         var size = PageSize(limit);
         var query = store.PrivacyRequests.Where(x => x.CommunityId == communityId);
         if (queue == "active") query = query.Where(x => x.Status != "COMPLETED" && x.Status != "REJECTED");
+        if (queue == "needs_attention") query = query.Where(x => x.Status == "PROCESSING" && x.AttentionRequiredAt != null);
         if (queue == "history") query = query.Where(x => x.Status == "COMPLETED" || x.Status == "REJECTED");
         // Active work is ordered by earliest deadline, then by stable ID.
-        if (queue == "active")
+        if (queue is "active" or "needs_attention")
         {
             var last = DateTimeOffset.MaxValue;
             if (after is not null) query = query.Where(x => (x.DueAt ?? last) > after.Time ||
@@ -351,7 +352,8 @@ public sealed class AdminService(ICoreStore store) : IAdminService
     {
         ct.ThrowIfCancellationRequested();
         if (status is not null && !PrivacyStatuses.Contains(status)) throw new DomainException("PRIVACY_REQUEST_STATUS_INVALID");
-        IReadOnlyList<AdminPrivacyRequestResponse> result = store.PrivacyRequests.Where(x => x.CommunityId == communityId && (status == null || x.Status == status)).OrderBy(x => x.DueAt).Take(500).AsEnumerable().Select(Map).ToArray();
+        var rows = store.PrivacyRequests.Where(x => x.CommunityId == communityId && (status == null || x.Status == status)).OrderBy(x => x.DueAt).Take(500).ToArray();
+        IReadOnlyList<AdminPrivacyRequestResponse> result = rows.Select(PrivacyReadMapper(communityId, rows)).ToArray();
         return Task.FromResult(result);
     }
 
@@ -375,12 +377,19 @@ public sealed class AdminService(ICoreStore store) : IAdminService
         if (!PrivacyStatuses.Contains(request.Status)) throw new DomainException("PRIVACY_REQUEST_STATUS_INVALID");
         var row = store.PrivacyRequests.SingleOrDefault(x => x.PrivacyRequestId == privacyRequestId && x.CommunityId == communityId) ?? throw new DomainException("PRIVACY_REQUEST_NOT_FOUND", 404);
         if (row.Status is "COMPLETED" or "REJECTED" && row.Status != request.Status) throw new DomainException("PRIVACY_REQUEST_CLOSED", 409);
+        if (row.RequestType == "DELETE" && row.Status == "PROCESSING" && request.Status == "REJECTED")
+            throw new DomainException("PRIVACY_DELETION_ALREADY_STARTED", 409);
+        if (row.RequestType == "DELETE" && row.Status == "PROCESSING" && request.Status is not ("PROCESSING" or "COMPLETED"))
+            throw new DomainException("PRIVACY_REQUEST_STATE_CONFLICT", 409);
+        if (row.RequestType == "DELETE" && row.Status != "COMPLETED" && request.Status == "COMPLETED" &&
+            !WithPrivacyEvidence([row])(row).CanComplete)
+            throw new DomainException("PRIVACY_COMPLETION_EVIDENCE_REQUIRED", 409);
         var now = DateTimeOffset.UtcNow;
-        row.Status = request.Status;
+        row.Status = row.RequestType == "DELETE" && request.Status == "VERIFIED" ? "PROCESSING" : request.Status;
         if (request.Status is "VERIFIED" or "PROCESSING" or "COMPLETED") row.VerifiedAt ??= now;
         if (request.Status is "COMPLETED" or "REJECTED") row.CompletedAt ??= now;
         row.UpdatedAt = now;
-        // Rejecting a deletion request restores the member; completing one keeps deleted_at for the erase step.
+        // Rejection is allowed before processing; the worker erases data before completion.
         if (row.RequestType == "DELETE" && request.Status == "REJECTED" &&
             !store.PrivacyRequests.Any(x => x.MemberId == row.MemberId && x.RequestType == "DELETE" && x.PrivacyRequestId != row.PrivacyRequestId && (x.Status == "OPEN" || x.Status == "VERIFIED" || x.Status == "PROCESSING")))
         {
@@ -389,7 +398,7 @@ public sealed class AdminService(ICoreStore store) : IAdminService
         }
         AddChange(communityId, row.MemberId, "PRIVACY_REQUEST", row.PrivacyRequestId, new { row.PrivacyRequestId, row.RequestType, row.Status, row.CreatedAt, row.DueAt });
         await store.SaveAsync(ct);
-        return Map(row);
+        return PrivacyReadMapper(communityId, [row])(row);
     }
 
     public Task<IReadOnlyList<AdminConsentPolicyResponse>> GetConsentPoliciesAsync(CancellationToken ct)
@@ -491,9 +500,21 @@ public sealed class AdminService(ICoreStore store) : IAdminService
             var evidence = tasks[row.PrivacyRequestId].ToArray();
             var complete = evidence.Length > 0 && evidence.All(x => x.Status is ("COMPLETED" or "EXEMPTED") &&
                 x.CompletedAt != null && !string.IsNullOrWhiteSpace(x.EvidenceCode));
+            if (row.RequestType == "DELETE") complete &= PrivacyDeletionEvidence.IsComplete(evidence);
             return Map(row) with
             {
                 CanComplete = complete && row.Status == "PROCESSING" && row.RequestType != "EXPORT",
+                NeedsAttention = row.Status == "PROCESSING" && row.AttentionRequiredAt != null,
+                AttentionRequiredAt = row.AttentionRequiredAt,
+                DisplayStatus = row.RequestType == "DELETE" ? row.Status switch
+                {
+                    "PROCESSING" when row.AttentionRequiredAt != null => "Needs attention",
+                    "PROCESSING" or "VERIFIED" => "Deleting data", "COMPLETED" => "Deleted",
+                    "OPEN" => "Identity verification needed", _ => row.Status
+                } : null,
+                Tasks = evidence.OrderBy(x => x.DomainCode).ThenBy(x => x.ActionType)
+                    .Select(x => new AdminPrivacyTaskResponse(x.DomainCode, x.ActionType, x.Status, x.AttemptCount,
+                        x.EvidenceCode, x.LastErrorCode, x.CompletedAt, x.NextAttemptAt)).ToArray(),
                 ExportGeneratedAt = row.RequestType == "EXPORT" && row.Status == "COMPLETED" && complete &&
                     evidence.All(x => x.EvidenceCode == "CORE_SELF_SERVICE_EXPORT") ? row.CompletedAt : null
             };

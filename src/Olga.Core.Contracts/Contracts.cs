@@ -150,8 +150,8 @@ public sealed record DeviceRegistrationRequest(string Platform, string AppVersio
 public sealed record DeviceResponse(string DeviceId, string Platform, string AppVersion, string Status, bool PushEnabled, DateTimeOffset LastSeenAt);
 public sealed record NotificationPreferenceRequest(string PurposeCode, bool PushEnabled, bool EmailEnabled, TimeOnly? QuietStartLocal = null, TimeOnly? QuietEndLocal = null, string? TimezoneId = null);
 public sealed record NotificationPreferenceResponse(string PurposeCode, bool PushEnabled, bool EmailEnabled, TimeOnly? QuietStartLocal, TimeOnly? QuietEndLocal, string? TimezoneId, string ETag, DateTimeOffset UpdatedAt);
-public sealed record PrivacyRequestCreate(string RequestType);
-public sealed record PrivacyRequestResponse(string PrivacyRequestId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt);
+public sealed record PrivacyRequestCreate(string RequestType, bool Confirmed = false, MemberContactProof? Proof = null);
+public sealed record PrivacyRequestResponse(string PrivacyRequestId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, string? DisplayStatus = null);
 // GET /v1/me/export: the member's own data only. Another member is named only while connected; contact details are masked hints.
 public sealed record DataExportResponse(
     DateTimeOffset ExportedAt,
@@ -216,7 +216,8 @@ public sealed record AdminStatusRequest(string Status, string? Reason = null);
 public sealed record AdminConsentPolicyCreateRequest(string PurposeCode, string Version, DateTimeOffset? EffectiveFrom = null, string Locale = "en", string? Text = null, string? ContentHash = null);
 public sealed record AdminConsentPolicyResponse(string PolicyId, string PurposeCode, string Version, string Locale, string ContentHash, DateTimeOffset EffectiveFrom, DateTimeOffset? RetiredAt, string Status);
 public sealed record ActiveConsentPolicyResponse(string PolicyId, string PurposeCode, string Version, string Locale, string ContentHash, DateTimeOffset EffectiveFrom, string? CurrentDecision, DateTimeOffset? DecisionCapturedAt);
-public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt, string ETag = "", bool CanComplete = false, DateTimeOffset? ExportGeneratedAt = null, string? MemberDisplayName = null);
+public sealed record AdminPrivacyTaskResponse(string DomainCode, string ActionType, string Status, short AttemptCount, string? EvidenceCode, string? LastErrorCode, DateTimeOffset? CompletedAt, DateTimeOffset? NextAttemptAt = null);
+public sealed record AdminPrivacyRequestResponse(string PrivacyRequestId, string MemberId, string RequestType, string Status, DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? VerifiedAt, DateTimeOffset? CompletedAt, string ETag = "", bool CanComplete = false, DateTimeOffset? ExportGeneratedAt = null, string? MemberDisplayName = null, IReadOnlyList<AdminPrivacyTaskResponse>? Tasks = null, bool NeedsAttention = false, DateTimeOffset? AttentionRequiredAt = null, string? DisplayStatus = null);
 public sealed record AdminCommunityResponse(string CommunityId, string Name, string Status, string DefaultLocale, string ETag = "");
 public sealed record AdminCommunityUpdateRequest(string? Name, string? DefaultLocale);
 public sealed record AdminPage<T>(IReadOnlyList<T> Items, string? NextCursor);

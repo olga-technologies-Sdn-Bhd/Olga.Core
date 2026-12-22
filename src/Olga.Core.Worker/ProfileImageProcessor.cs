@@ -4,16 +4,22 @@ using Olga.Core.Application;
 using Olga.Core.Domain;
 using Olga.Core.Infrastructure;
 using SkiaSharp;
+using Npgsql;
 
 namespace Olga.Core.Worker;
 
-public sealed class ProfileImageProcessor(CoreDbContext db, IProfileImageStorage storage, IImageModerationClient moderation)
+public sealed class ProfileImageProcessor(CoreDbContext db, IProfileImageStorage storage, IImageModerationClient moderation,
+    NpgsqlDataSource? deletionLocks = null)
 {
     private const int MaximumBytes = 5 * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
     public async Task<bool> ProcessAsync(ProfileImageUploaded uploaded, CancellationToken ct)
     {
+        await using var memberLock = db.Database.IsRelational()
+            ? await MemberProcessingLock.AcquireAsync(deletionLocks ?? throw new InvalidOperationException("PostgreSQL is required."), uploaded.MemberId, ct)
+            : null;
+        if (await db.MemberAccounts.AnyAsync(x => x.MemberId == uploaded.MemberId && x.DeletedAt != null, ct)) return true;
         var row = await db.MemberProfileImages.SingleOrDefaultAsync(x => x.ImageId == uploaded.ImageId && x.MemberId == uploaded.MemberId, ct)
             ?? throw new InvalidOperationException("Profile image event references a missing database row.");
         if (row.Status is "APPROVED" or "REJECTED" or "FAILED") return true;
