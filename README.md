@@ -21,9 +21,9 @@ The repository is independent from `Olga.Nlp` and can be versioned, built, teste
 - EF Core InMemory local development and PostgreSQL configuration through `ConnectionStrings__PostgreSql`.
 - Revocable member bearer sessions for Core/NLP; email and phone verification flows are unchanged.
 
-## What is intentionally not implemented yet
+## Scope and remaining work
 
-This foundation is not the full product backlog. Additional external-identity linking and fine-grained permissions, general private-file lifecycle, provider notification delivery, non-deletion privacy task orchestration, retention execution, database migrations, OpenTelemetry, and remaining production assets remain delivery work. See [Senior architecture review](docs/SENIOR_ARCHITECT_REVIEW.md).
+Core implements member sessions, realtime chat, push delivery, verified deletion, and scoped administration. General retention execution and non-deletion privacy task orchestration require separate operational coverage. Database migrations are owned by the database repository. See [Architecture](ARCHITECTURE.md) and [CI/CD](docs/CI_CD.md) for the maintained boundaries.
 
 Account deletion processing and completion evidence, including existing `PROCESSING` requests, are described in [Privacy deletion processing](docs/PRIVACY_DELETION.md).
 
@@ -77,7 +77,7 @@ All three calls require a distinct `Idempotency-Key`. Proofs are signed, bound t
 
 ### 1. Create the member
 
-Call `POST /v1/members` without `X-Member-Id`:
+Call `POST /v1/members` with the verified ownership proof required by the route; do not use a member-selector header:
 
 ```http
 POST /v1/members
@@ -195,7 +195,7 @@ Phone send and check retries reserve the existing `ops.idempotency_record` befor
 
 PostgreSQL deployments of the API and worker must set `Storage__BlobServiceEndpoint`. Optional settings are `Storage__ManagedIdentityClientId`, `Storage__PendingProfileImagesContainerName` (default `pending-profile-images`), `Storage__ProfileImagesContainerName` (default `profile-images`), and `Storage__ChatFilesContainerName` (default `chat-files`). Blob access uses `DefaultAzureCredential`; no account keys or SAS URLs are returned to clients. The worker consumes `ServiceBus__ContentScanQueueName` (default `content-scan`) for profile and chat uploads. With `MalwareScanning__Required=true`, it waits for the Defender for Storage blob-index malware verdict, then sends safely decoded and normalized images to `ContentSafety__Endpoint`. Images that meet a configured severity threshold and every malicious or failed malware scan are quarantined; an attachment is downloadable only after its aggregate scan status is `CLEAN`. Keep both scanning controls enabled for production. `MalwareScanning__Required=false` is honored only in the Development runtime and is an explicit bypass for Azure regions where Defender for Storage is unavailable; Content Safety remains enforced for images.
 
-## MVP request headers
+## Request headers
 
 Swagger displays each applicable header on the operation that consumes it:
 
