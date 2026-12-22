@@ -246,6 +246,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
         var memberHash = Hash("iam.register_member", communityId, idempotencyKey);
         var memberId = $"mem_{memberHash[..32]}";
+        using var actor = CurrentActor.Use(memberId);
         var identities = new List<ProtectedIdentity>(2);
         if (request.PhoneVerificationToken is not null && string.IsNullOrWhiteSpace(request.Phone)) throw new DomainException("MEMBER_PHONE_INVALID");
         var phoneVerified = false;
@@ -296,6 +297,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .Select(x => new { x.Id, x.MemberId, x.VerifiedAt })
             .FirstOrDefault() ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
         var memberId = identity.MemberId;
+        using var actor = CurrentActor.Use(memberId);
         if (IsDeletionPending(memberId)) throw DeletionPending(memberId);
         if (emailProofVerified && identity.VerifiedAt is null) await store.MarkIdentityVerifiedAsync(identity.Id, memberId, ct);
         var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
@@ -319,6 +321,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .Select(x => new { x.Id, x.MemberId, x.Status, x.VerifiedAt })
             .FirstOrDefault() ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
         var memberId = identity.MemberId;
+        using var actor = CurrentActor.Use(memberId);
         if (IsDeletionPending(memberId)) throw DeletionPending(memberId);
         if (identity.Status != "ACTIVE") throw new DomainException("MEMBER_IDENTITY_REVOKED", 409);
         // Phones registered before OTP was required have no verified_at; the token above proves the number now.
@@ -343,6 +346,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var memberId = store.Identities.Where(x => x.Provider == "PHONE" && x.ProviderSubjectHash == phoneHash).Select(x => x.MemberId).SingleOrDefault()
             ?? store.Identities.Where(x => x.Provider == "EMAIL" && x.ProviderSubjectHash == emailHash).Select(x => x.MemberId).SingleOrDefault()
             ?? throw new DomainException("MEMBER_NOT_REGISTERED", 404);
+        using var actor = CurrentActor.Use(memberId);
         return await store.RunEventWriteAsync($"member-contact:{memberId}", null, async () =>
         {
             var emailIdentity = store.Identities.SingleOrDefault(x => x.Provider == "EMAIL" && x.ProviderSubjectHash == emailHash);

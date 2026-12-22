@@ -211,12 +211,7 @@ public sealed class ChatRealtimeTests
 public sealed class ChatHubApiTests : IClassFixture<WebApplicationFactory<Program>>
 {
     private readonly WebApplicationFactory<Program> factory;
-    public ChatHubApiTests(WebApplicationFactory<Program> factory) => this.factory = factory.WithWebHostBuilder(b =>
-    {
-        b.UseEnvironment("Testing");
-        b.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
-            new Dictionary<string, string?> { ["Mvp:AllowInsecureMemberHeader"] = "true" }));
-    });
+    public ChatHubApiTests(WebApplicationFactory<Program> factory) => this.factory = factory.WithMemberSessions();
 
     [Fact]
     public async Task Negotiate_needs_a_member_but_no_idempotency_key()
@@ -225,14 +220,14 @@ public sealed class ChatHubApiTests : IClassFixture<WebApplicationFactory<Progra
 
         var anonymous = await client.PostAsync($"{ChatRealtime.HubPath}/negotiate?negotiateVersion=1", null);
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{ChatRealtime.HubPath}/negotiate?negotiateVersion=1");
-        request.Headers.Add("X-Member-Id", "A123");
+        request.AuthorizeMember();
         var member = await client.SendAsync(request);
         var byQuery = await client.PostAsync($"{ChatRealtime.HubPath}/negotiate?negotiateVersion=1&member_id=A123", null);
 
         Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
         Assert.Equal(HttpStatusCode.OK, member.StatusCode);
         Assert.Contains("connectionToken", await member.Content.ReadAsStringAsync());
-        Assert.Equal(HttpStatusCode.OK, byQuery.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, byQuery.StatusCode);
     }
 
     [Fact]
@@ -254,7 +249,7 @@ public sealed class ChatHubApiTests : IClassFixture<WebApplicationFactory<Progra
     public async Task Typing_needs_no_idempotency_key()
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/conversations/unknown/typing");
-        request.Headers.Add("X-Member-Id", "A123");
+        request.AuthorizeMember();
         var response = await factory.CreateClient().SendAsync(request);
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);

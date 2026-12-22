@@ -19,11 +19,11 @@ The repository is independent from `Olga.Nlp` and can be versioned, built, teste
 - Consumption of `NlpMatchRequestCompleted.v1` into authorization-scoped sync projections and policy-resolved match notifications.
 - Transactional integration events that allow NLP to refresh its read-only eligibility projections without proxying NLP requests through Core.
 - EF Core InMemory local development and PostgreSQL configuration through `ConnectionStrings__PostgreSql`.
-- Anonymous MVP access for all API operations, with an optional member selector header.
+- Revocable member bearer sessions for Core/NLP; email and phone verification flows are unchanged.
 
 ## What is intentionally not implemented yet
 
-This foundation is not the full product backlog. Entra token validation and external-identity linking, fine-grained permissions, general private-file lifecycle, provider notification delivery, non-deletion privacy task orchestration, retention execution, database migrations, OpenTelemetry, and remaining production assets remain delivery work. See [Senior architecture review](docs/SENIOR_ARCHITECT_REVIEW.md).
+This foundation is not the full product backlog. Additional external-identity linking and fine-grained permissions, general private-file lifecycle, provider notification delivery, non-deletion privacy task orchestration, retention execution, database migrations, OpenTelemetry, and remaining production assets remain delivery work. See [Senior architecture review](docs/SENIOR_ARCHITECT_REVIEW.md).
 
 Account deletion processing and completion evidence, including existing `PROCESSING` requests, are described in [Privacy deletion processing](docs/PRIVACY_DELETION.md).
 
@@ -59,7 +59,7 @@ dotnet test Olga.Core.slnx
 dotnet run --project src/Olga.Core.Api
 ```
 
-Existing member/mobile endpoints retain the initial MVP behavior: member-scoped endpoints use the optional `X-Member-Id` header and otherwise fall back to `Mvp__DefaultMemberId` (`A123` by default). `/v1/admin/*` and `/v1/platform-admin/*` are the only Entra-protected route groups; they never use `X-Member-Id`. Admin access requires the configured delegated scope and application role, then resolves the principal and allowed communities from the database. Do not enable a global fallback authorization policy until the mobile API client sends bearer tokens. Local development seeds members `A123`, `B456`, `D111` plus `event-001`.
+Member routes require the opaque bearer session issued after verified email or phone sign-in. Core and NLP validate the same session database; missing, expired or revoked sessions return HTTP 401. `X-Member-Id` is ignored. Admin routes retain their separate workforce Entra scope, role and database access checks. Apply database migration `024_member_sessions.sql` before deploying the matching APIs and mobile client.
 
 ## Member creation and onboarding
 
@@ -123,17 +123,17 @@ Reuse the same `Idempotency-Key` only when retrying the identical registration r
 
 ### 2. Read the draft profile
 
-Call `GET /v1/me/profile` with the returned member ID in `X-Member-Id`. This reads the existing draft; it does not create another member. It does not include email or phone, and no current endpoint returns decrypted contact values.
+Call `GET /v1/me/profile` with `Authorization: Bearer <session_token>` returned by registration or verified lookup. This reads the existing draft; it does not create another member. It does not include email or phone, and no current endpoint returns decrypted contact values.
 
 ### 3. Complete the profile
 
 Call `PATCH /v1/me/profile` with:
 
-- `X-Member-Id`: the returned member ID.
+- `Authorization`: `Bearer <session_token>`.
 - A new `Idempotency-Key`.
 - `If-Match`: the ETag returned by registration or the latest profile read.
 
-A successful update changes the profile from `DRAFT` to `ACTIVE`. Draft profiles are not visible through member lookup and cannot initiate connections. An unknown `X-Member-Id` returns `MEMBER_NOT_REGISTERED`; profile endpoints never create `iam.member`.
+A successful update changes the profile from `DRAFT` to `ACTIVE`. Draft profiles are not visible through member lookup and cannot initiate connections. A missing, expired or revoked member session returns HTTP 401; profile endpoints never create `iam.member`.
 
 ### 4. Continue product onboarding
 
@@ -143,7 +143,7 @@ After profile activation, the client can use the following operations:
 | --- | --- |
 | `GET /v1/consent-policies/{purposeCode}` | Read the active policy metadata and the selected member's current decision for that policy version. |
 | `POST /v1/me/consents` | Record a decision against an active consent-policy version. |
-| `GET /v1/events` | List published or active events. Supply `X-Member-Id` to include member registration state. |
+| `GET /v1/events` | List published or active events. Supply the member session to include member registration state. |
 | `POST /v1/events/{eventId}/register` | Register the selected member for an event. |
 | `POST /v1/events/{eventId}/live-mode` | Start Live Mode after event registration and Live Mode consent. |
 | `POST /v1/connection-requests` | Create a request from an active, visible profile. |
@@ -166,7 +166,7 @@ Record the member's decision through `POST /v1/me/consents` using the returned v
 }
 ```
 
-When `GET /v1/events` receives `X-Member-Id`, each event includes `is_registered` and, for an attending member, `registration_status` (`REGISTERED` or `CHECKED_IN`). Every event also includes `check_in_required` from its active matching-policy version:
+When `GET /v1/events` receives a valid member session, each event includes `is_registered` and, for an attending member, `registration_status` (`REGISTERED` or `CHECKED_IN`). Every event also includes `check_in_required` from its active matching-policy version:
 
 - `false`: an event registration can satisfy the registration portion of matching eligibility without physical check-in.
 - `true`: matching eligibility requires the registration to be `CHECKED_IN`.
@@ -201,7 +201,7 @@ Swagger displays each applicable header on the operation that consumes it:
 
 | Header | Applies to | Client behavior |
 | --- | --- | --- |
-| `X-Member-Id` | Member-scoped operations | Optional MVP member selector; defaults to `Mvp__DefaultMemberId` and is limited to 64 characters. The ID must already exist in `iam.member`. |
+| `Authorization` | Member-scoped operations | Required: `Bearer <session_token>` returned by verified registration or lookup. |
 | `Idempotency-Key` | Every `POST`, `PUT`, `PATCH`, and `DELETE` under `/v1` | Required, maximum 128 characters. Generate a UUID for each new logical action and reuse that same value for retries of that action. Never reuse it with a different payload. |
 | `If-Match` | `PATCH /v1/me/profile`, `PUT/DELETE /v1/me/profile-picture` | Send the ETag returned by `GET /v1/me/profile`. It may be omitted only while completing the initial empty draft. |
 

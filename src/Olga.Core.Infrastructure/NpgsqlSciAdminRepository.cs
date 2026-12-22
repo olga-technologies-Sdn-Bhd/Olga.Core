@@ -91,7 +91,7 @@ public sealed class NpgsqlSciAdminRepository(NpgsqlDataSource dataSource) : ISci
         SciAdminChangeProposalRequest request, string payloadHash, bool autoApproved, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(ct);
         await SetActorAsync(connection, transaction, actor.ActorId, ct);
         await using (var command = new NpgsqlCommand("""
             INSERT INTO ops.sci_change_approval (
@@ -118,7 +118,7 @@ public sealed class NpgsqlSciAdminRepository(NpgsqlDataSource dataSource) : ISci
     {
         var expectedVersion = ParseETag(expectedETag);
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(ct);
         await SetActorAsync(connection, transaction, actor.ActorId, ct);
         await using (var command = new NpgsqlCommand("""
             UPDATE ops.sci_change_approval
@@ -142,7 +142,7 @@ public sealed class NpgsqlSciAdminRepository(NpgsqlDataSource dataSource) : ISci
     {
         var expectedVersion = ParseETag(expectedETag);
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(ct);
         await SetActorAsync(connection, transaction, actor.ActorId, ct);
 
         string changeType; string resourceType; string resourceId; string payload;

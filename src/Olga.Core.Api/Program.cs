@@ -23,17 +23,13 @@ using Olga.Core.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.ConfigureHttpJsonOptions(o => { o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower; o.SerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull; });
-const string memberIdHeader = "X-Member-Id";
 const string idempotencyKeyHeader = "Idempotency-Key";
 const string ifMatchHeader = "If-Match";
 const string adminCorsPolicy = "AdminPortal";
 const string phoneSendRateLimit = "PhoneVerificationSend";
 const string phoneCheckRateLimit = "PhoneVerificationCheck";
 const string contactMatchRateLimit = "ContactMatch";
-var defaultMemberId = builder.Configuration["Mvp:DefaultMemberId"] ?? "A123";
 var defaultCommunityId = builder.Configuration["Mvp:DefaultCommunityId"] ?? "olga";
-var allowDevelopmentVenueImageMemberHeader = builder.Environment.IsDevelopment()
-    && builder.Configuration.GetValue<bool>("Mvp:AllowInsecureMemberHeader");
 var includeExceptionDetails = builder.Configuration.GetValue<bool>("Diagnostics:IncludeExceptionDetails");
 var adminIssuer = builder.Configuration["AdminAuthentication:Issuer"] ?? "";
 var adminAudience = builder.Configuration["AdminAuthentication:Audience"] ?? "";
@@ -87,7 +83,6 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJw
 });
 var memberEmailIssuer = builder.Configuration["AzureAd:Issuer"] ?? "";
 var memberEmailAudience = builder.Configuration["MemberIdentity:MobileClientId"] ?? "";
-var requireVerifiedEmail = builder.Configuration.GetValue<bool>("MemberIdentity:RequireVerifiedEmail");
 builder.Services.AddAuthentication().AddJwtBearer("MemberEmailProof", options =>
 {
     options.MapInboundClaims = false;
@@ -103,8 +98,10 @@ builder.Services.AddAuthentication().AddJwtBearer("MemberEmailProof", options =>
         options.MetadataAddress = $"{memberEmailIssuer.TrimEnd('/')}/.well-known/openid-configuration";
     else options.Configuration = new OpenIdConnectConfiguration();
 });
+builder.Services.AddAuthentication().AddScheme<AuthenticationSchemeOptions, MemberSessionHandler>(MemberSessionHandler.SchemeName, _ => { });
 builder.Services.AddAuthorization(options =>
 {
+    options.AddPolicy("MemberAccess", policy => policy.AddAuthenticationSchemes(MemberSessionHandler.SchemeName).RequireAuthenticatedUser());
     options.AddPolicy("AdminAccess", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
         HasScope(context.User, adminScope) && context.User.FindAll("roles").Any(claim => adminRoles.Contains(claim.Value, StringComparer.Ordinal))));
     options.AddPolicy("AdminProvisioner", policy => policy.RequireAuthenticatedUser().RequireAssertion(context =>
@@ -121,19 +118,25 @@ builder.Services.AddOpenApi(options =>
     {
         // Resolve API calls against the origin that served Swagger, never Kestrel's internal HTTP endpoint.
         document.Servers = [new OpenApiServer { Url = "/" }];
+        document.Components ??= new OpenApiComponents();
+        document.Components.SecuritySchemes ??= new Dictionary<string, IOpenApiSecurityScheme>();
+        document.Components.SecuritySchemes["MemberSession"] = new OpenApiSecurityScheme { Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "opaque" };
+        document.Components.SecuritySchemes["AdminBearer"] = new OpenApiSecurityScheme { Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "JWT" };
+        foreach (var (path, item) in document.Paths)
+        {
+            if (!path.StartsWith("/v1/", StringComparison.Ordinal)) continue;
+            if (path is "/v1/events" or "/v1/members" or "/v1/members/link-email" or "/v1/members/lookup" or "/v1/members/lookup/phone"
+                or "/v1/auth/phone/verifications" or "/v1/auth/phone/verification-checks") continue;
+            var scheme = path.StartsWith("/v1/admin", StringComparison.Ordinal) || path.StartsWith("/v1/platform-admin", StringComparison.Ordinal) ? "AdminBearer" : "MemberSession";
+            if (item.Operations is null) continue;
+            foreach (var operation in item.Operations.Values)
+                operation.Security = [new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference(scheme, document)] = [] }];
+        }
         return Task.CompletedTask;
     });
     options.AddOperationTransformer((operation, context, _) =>
     {
         var metadata = context.Description.ActionDescriptor.EndpointMetadata;
-        if (metadata.OfType<RequiredMemberContextMetadata>().Any())
-            AddHeaderParameter(operation, memberIdHeader, true, "Required MVP caller member ID.", 64);
-        else if (metadata.OfType<MemberContextMetadata>().Any())
-            AddHeaderParameter(operation, memberIdHeader, false, $"MVP caller member ID. Defaults to {defaultMemberId} when omitted.", 64);
-
-        if (metadata.OfType<OptionalMemberContextMetadata>().Any())
-            AddHeaderParameter(operation, memberIdHeader, false, "Optional MVP caller member ID. When supplied, each event includes is_registered for this member; no default member is applied.", 64);
-
         var method = context.Description.HttpMethod;
         if (context.Description.RelativePath?.StartsWith("v1/", StringComparison.OrdinalIgnoreCase) == true
             && method is "POST" or "PUT" or "PATCH" or "DELETE" && !metadata.OfType<NoIdempotencyMetadata>().Any())
@@ -167,7 +170,7 @@ builder.Services.AddRateLimiter(options =>
     // Enough to check a large address book in batches, too slow to try every phone number.
     // Per member: behind the Azure ingress every caller shares one address.
     options.AddPolicy(contactMatchRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
-        context.Request.Headers[memberIdHeader].ToString() is { Length: > 0 and <= 64 } id ? id : defaultMemberId,
+        context.User.FindFirst("member_id")?.Value ?? context.Connection.RemoteIpAddress?.ToString() ?? "anonymous",
         _ => new SlidingWindowRateLimiterOptions { PermitLimit = 30, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
     options.OnRejected = async (context, ct) =>
     {
@@ -233,6 +236,11 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<ChatTypingThrottle>();
 builder.Services.AddSingleton<IChatTypingPublisher, SignalRChatTypingPublisher>();
 builder.Services.AddScoped<ICoreService, CoreService>();
+builder.Services.AddScoped<IMemberSessionRepository, MemberSessionRepository>();
+builder.Services.AddScoped<MemberSessionService>();
+var sessionDays = builder.Configuration.GetValue("MemberSessions:LifetimeDays", 7);
+if (sessionDays is < 1 or > 30) throw new InvalidOperationException("MemberSessions:LifetimeDays must be between 1 and 30.");
+builder.Services.AddSingleton(new MemberSessionOptions(sessionDays));
 builder.Services.AddScoped<AdminEventService>();
 builder.Services.AddScoped<IAdminEventService>(sp => sp.GetRequiredService<AdminEventService>());
 builder.Services.AddScoped<VenueImageService>();
@@ -263,8 +271,44 @@ builder.Services.Configure<InviteLinkOptions>(builder.Configuration.GetSection(I
 var app = builder.Build();
 if (app.Environment.IsProduction()) app.UseMiddleware<AzureIngressHstsMiddleware>();
 app.UseCors(adminCorsPolicy);
-app.UseRateLimiter();
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Correlation-Id"] = context.TraceIdentifier;
+    try { await next(); }
+    catch (DomainException ex) { await Error(context, ex.StatusCode, ex.Code, details: ex.Details); }
+    catch (DbUpdateConcurrencyException) { await Error(context, 409, "RESOURCE_VERSION_CONFLICT"); }
+    catch (DbUpdateException ex) when (PostgreSqlConfiguration.IsUniqueViolation(ex)) { await Error(context, 409, "RESOURCE_CONFLICT"); }
+    catch (DbUpdateException ex) when (PostgreSqlConfiguration.IsForeignKeyViolation(ex)) { await Error(context, 409, "RESOURCE_REFERENCE_NOT_FOUND"); }
+    catch (DbUpdateException ex) when (PostgreSqlConfiguration.IsCheckViolation(ex))
+    {
+        app.Logger.LogWarning(ex, "Database rule rejected {Method} {Path}; correlation ID {CorrelationId}", context.Request.Method, context.Request.Path, context.TraceIdentifier);
+        await Error(context, 409, "RESOURCE_STATE_CONFLICT");
+    }
+    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation) { await Error(context, 409, "IDEMPOTENCY_KEY_REUSED"); }
+    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.ForeignKeyViolation) { await Error(context, 409, "RESOURCE_REFERENCE_NOT_FOUND"); }
+    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.CheckViolation) { await Error(context, 409, "RESOURCE_STATE_CONFLICT"); }
+    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege) { await Error(context, 403, "RESOURCE_FORBIDDEN"); }
+    catch (PostgresException ex) when (ex.SqlState == "P0002") { await Error(context, 404, "RESOURCE_NOT_FOUND"); }
+    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidParameterValue) { await Error(context, 400, "REQUEST_INVALID"); }
+    catch (Exception ex) when (PostgreSqlConfiguration.IsUnavailable(ex)) { await Error(context, 503, "DATABASE_UNAVAILABLE"); }
+    catch (Exception ex)
+    {
+        app.Logger.LogError(ex, "Unhandled exception for {Method} {Path}; correlation ID {CorrelationId}", context.Request.Method, context.Request.Path, context.TraceIdentifier);
+        await Error(context, 500, "INTERNAL_ERROR", ex, includeExceptionDetails);
+    }
+});
 app.UseAuthentication();
+// Public event listings can personalise only from a verified session.
+app.Use(async (context, next) =>
+{
+    if (context.Request.Headers.Authorization.ToString().StartsWith("Bearer olg_", StringComparison.OrdinalIgnoreCase))
+    {
+        var result = await context.AuthenticateAsync(MemberSessionHandler.SchemeName);
+        if (result.Succeeded) context.User = result.Principal!;
+    }
+    await next();
+});
+app.UseRateLimiter();
 app.Use(async (context, next) =>
 {
     await next();
@@ -300,47 +344,26 @@ app.Use(async (context, next) =>
 app.UseAuthorization();
 app.Use(async (context, next) =>
 {
-    context.Response.Headers["X-Correlation-Id"] = context.TraceIdentifier;
-    try
+    var venueImageUpload = context.Request.Method == "PUT" && context.Request.Path.StartsWithSegments("/v1/admin/communities")
+        && context.Request.Path.Value?.EndsWith("/image", StringComparison.OrdinalIgnoreCase) == true;
+    var requestLimit = context.Request.Path.StartsWithSegments("/v1/me/profile-picture") || venueImageUpload ? 5_500_000
+        : IsChatAttachmentUpload(context.Request.Path) ? chatFileOptions.MaxBytes + 512_000
+        : 256_000;
+    if (context.Request.ContentLength > requestLimit) { await Error(context, 413, "PAYLOAD_TOO_LARGE"); return; }
+    var idempotencyKey = context.Request.Headers[idempotencyKeyHeader].ToString();
+    // Endpoint metadata is the source of truth for replay-safe POST exceptions documented by OpenAPI.
+    if (context.Request.Path.StartsWithSegments("/v1") && !context.Request.Path.StartsWithSegments(ChatRealtime.HubPath) && !IsTypingSignal(context.Request.Path) && !IsInvitationOpen(context.Request.Path)
+        && context.GetEndpoint()?.Metadata.GetMetadata<NoIdempotencyMetadata>() is null
+        && context.Request.Method is not ("GET" or "HEAD" or "OPTIONS") && (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128))
     {
-        var venueImageUpload = context.Request.Method == "PUT" && context.Request.Path.StartsWithSegments("/v1/admin/communities")
-            && context.Request.Path.Value?.EndsWith("/image", StringComparison.OrdinalIgnoreCase) == true;
-        var requestLimit = context.Request.Path.StartsWithSegments("/v1/me/profile-picture") || venueImageUpload ? 5_500_000
-            : IsChatAttachmentUpload(context.Request.Path) ? chatFileOptions.MaxBytes + 512_000
-            : 256_000;
-        if (context.Request.ContentLength > requestLimit) { await Error(context, 413, "PAYLOAD_TOO_LARGE"); return; }
-        var idempotencyKey = context.Request.Headers[idempotencyKeyHeader].ToString();
-        // Endpoint metadata is the source of truth for replay-safe POST exceptions documented by OpenAPI.
-        if (context.Request.Path.StartsWithSegments("/v1") && !context.Request.Path.StartsWithSegments(ChatRealtime.HubPath) && !IsTypingSignal(context.Request.Path) && !IsInvitationOpen(context.Request.Path)
-            && context.GetEndpoint()?.Metadata.GetMetadata<NoIdempotencyMetadata>() is null
-            && context.Request.Method is not ("GET" or "HEAD" or "OPTIONS") && (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128))
-        {
-            await Error(context, 400, "IDEMPOTENCY_KEY_REQUIRED");
-            return;
-        }
-        await next();
+        await Error(context, 400, "IDEMPOTENCY_KEY_REQUIRED");
+        return;
     }
-    catch (DomainException ex) { await Error(context, ex.StatusCode, ex.Code, details: ex.Details); }
-    catch (DbUpdateConcurrencyException) { await Error(context, 409, "RESOURCE_VERSION_CONFLICT"); }
-    catch (DbUpdateException ex) when (PostgreSqlConfiguration.IsUniqueViolation(ex)) { await Error(context, 409, "RESOURCE_CONFLICT"); }
-    catch (DbUpdateException ex) when (PostgreSqlConfiguration.IsForeignKeyViolation(ex)) { await Error(context, 409, "RESOURCE_REFERENCE_NOT_FOUND"); }
-    catch (DbUpdateException ex) when (PostgreSqlConfiguration.IsCheckViolation(ex))
-    {
-        app.Logger.LogWarning(ex, "Database rule rejected {Method} {Path}; correlation ID {CorrelationId}", context.Request.Method, context.Request.Path, context.TraceIdentifier);
-        await Error(context, 409, "RESOURCE_STATE_CONFLICT");
-    }
-    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation) { await Error(context, 409, "IDEMPOTENCY_KEY_REUSED"); }
-    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.ForeignKeyViolation) { await Error(context, 409, "RESOURCE_REFERENCE_NOT_FOUND"); }
-    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.CheckViolation) { await Error(context, 409, "RESOURCE_STATE_CONFLICT"); }
-    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InsufficientPrivilege) { await Error(context, 403, "RESOURCE_FORBIDDEN"); }
-    catch (PostgresException ex) when (ex.SqlState == "P0002") { await Error(context, 404, "RESOURCE_NOT_FOUND"); }
-    catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.InvalidParameterValue) { await Error(context, 400, "REQUEST_INVALID"); }
-    catch (Exception ex) when (PostgreSqlConfiguration.IsUnavailable(ex)) { await Error(context, 503, "DATABASE_UNAVAILABLE"); }
-    catch (Exception ex)
-    {
-        app.Logger.LogError(ex, "Unhandled exception for {Method} {Path}; correlation ID {CorrelationId}", context.Request.Method, context.Request.Path, context.TraceIdentifier);
-        await Error(context, 500, "INTERNAL_ERROR", ex, includeExceptionDetails);
-    }
+    var actorId = OptionalMember(context);
+    if (actorId is null && context.User.Identity?.IsAuthenticated == true)
+        actorId = context.RequestServices.GetRequiredService<IAdminContextService>().ResolveActorId(context.User);
+    using var actor = CurrentActor.Use(actorId ?? "auth-bootstrap");
+    await next();
 });
 app.MapOpenApi("/swagger/{documentName}/swagger.json");
 app.UseSwaggerUI(options =>
@@ -350,13 +373,12 @@ app.UseSwaggerUI(options =>
 });
 app.MapHealthChecks("/health");
 app.MapInviteLinks();
-app.UseMiddleware<RealtimeMemberMiddleware>();
-app.MapHub<ChatHub>(ChatRealtime.HubPath);
+app.MapHub<ChatHub>(ChatRealtime.HubPath).RequireAuthorization("MemberAccess");
 app.MapGet("/ready", async (CoreDbContext db, CancellationToken ct) => await db.Database.CanConnectAsync(ct) ? Results.Ok(new { status = "ready" }) : Results.StatusCode(503))
     .WithName("GetReadiness").WithTags("Operations").Produces(200).Produces(503);
 
-var v1 = app.MapGroup("/v1");
-var memberV1 = app.MapGroup("/v1").WithMetadata(new MemberContextMetadata());
+var v1 = app.MapGroup("/v1").RequireAuthorization("MemberAccess");
+var memberV1 = app.MapGroup("/v1").RequireAuthorization("MemberAccess").WithMetadata(new MemberContextMetadata());
 memberV1.MapPost("/ventures", async (HttpContext c, VentureCreateRequest body, ISocialCapitalService s, CancellationToken ct) =>
 {
     var value = await s.CreateVentureAsync(Member(c), body, ct); c.Response.Headers.ETag = value.ETag;
@@ -476,43 +498,62 @@ memberV1.MapDelete("/contacts/{linkId}", async (HttpContext c, string linkId, IS
 }).WithName("DeleteImportedContact").WithTags("Social capital").Produces(204).Produces<ApiError>(409);
 v1.MapPost("/members", async (HttpContext c, MemberCreateRequest body, ICoreService s, CancellationToken ct) =>
 {
-    if (requireVerifiedEmail && !string.IsNullOrWhiteSpace(body.Email))
+    if (!string.IsNullOrWhiteSpace(body.Email))
         await RequireVerifiedEmailAsync(c, body.Email);
+    if (string.IsNullOrWhiteSpace(body.Email) && (string.IsNullOrWhiteSpace(body.Phone) || string.IsNullOrWhiteSpace(body.PhoneVerificationToken)))
+        throw new DomainException("MEMBER_VERIFICATION_REQUIRED", 403);
     var value = await s.RegisterMemberAsync(defaultCommunityId, body, Idempotency(c), ct);
+    var session = await c.RequestServices.GetRequiredService<MemberSessionService>().IssueAsync(value.MemberId, string.IsNullOrWhiteSpace(body.Email) ? "PHONE" : "ENTRA", ct);
+    value = value with { SessionToken = session.Token, SessionExpiresAt = session.ExpiresAt };
+    c.Response.Headers.CacheControl = "no-store";
     c.Response.Headers.ETag = value.ETag;
     return Results.Created("/v1/me/profile", value);
 })
-    .WithName("RegisterMember").WithTags("Members").Produces<MemberRegistrationResponse>(201).Produces<ApiError>(403);
+    .AllowAnonymous().WithName("RegisterMember").WithTags("Members").Produces<MemberRegistrationResponse>(201).Produces<ApiError>(403);
 v1.MapPost("/members/link-email", async (HttpContext c, LinkVerifiedEmailRequest body, ICoreService s, CancellationToken ct) =>
 {
     await RequireVerifiedEmailAsync(c, body.Email);
     var value = await s.LinkVerifiedEmailAsync(body, Idempotency(c), ct);
+    var session = await c.RequestServices.GetRequiredService<MemberSessionService>().IssueAsync(value.MemberId, "ENTRA", ct);
+    value = value with { SessionToken = session.Token, SessionExpiresAt = session.ExpiresAt };
+    c.Response.Headers.CacheControl = "no-store";
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
-}).WithName("LinkVerifiedMemberEmail").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
+}).AllowAnonymous().WithName("LinkVerifiedMemberEmail").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
 v1.MapPost("/members/lookup", async (HttpContext c, MemberLookupRequest body, ICoreService s, CancellationToken ct) =>
 {
-    if (requireVerifiedEmail) await RequireVerifiedEmailAsync(c, body.Email);
-    var value = await s.LookupMemberByEmailAsync(body, ct, requireVerifiedEmail);
+    await RequireVerifiedEmailAsync(c, body.Email);
+    var value = await s.LookupMemberByEmailAsync(body, ct, true);
+    var session = await c.RequestServices.GetRequiredService<MemberSessionService>().IssueAsync(value.MemberId, "ENTRA", ct);
+    value = value with { SessionToken = session.Token, SessionExpiresAt = session.ExpiresAt };
+    c.Response.Headers.CacheControl = "no-store";
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
-    .WithName("LookupMember").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
+    .AllowAnonymous().WithName("LookupMember").WithTags("Members").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
 v1.MapPost("/members/lookup/phone", async (HttpContext c, PhoneMemberLookupRequest body, ICoreService s, CancellationToken ct) =>
 {
     var value = await s.LookupMemberByPhoneAsync(body, ct);
+    var session = await c.RequestServices.GetRequiredService<MemberSessionService>().IssueAsync(value.MemberId, "PHONE", ct);
+    value = value with { SessionToken = session.Token, SessionExpiresAt = session.ExpiresAt };
+    c.Response.Headers.CacheControl = "no-store";
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 })
-    .WithName("LookupMemberByPhone").WithTags("Phone authentication").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
+    .AllowAnonymous().WithName("LookupMemberByPhone").WithTags("Phone authentication").Produces<MemberLookupResponse>(200).Produces<ApiError>(403).Produces<ApiError>(404);
 v1.MapPost("/auth/phone/verifications", async (HttpContext c, PhoneVerificationStartRequest body, ICoreService s, CancellationToken ct) =>
     Results.Accepted(value: await s.StartPhoneVerificationAsync(body, Idempotency(c), ct)))
     .RequireRateLimiting(phoneSendRateLimit)
-    .WithName("StartPhoneVerification").WithTags("Phone authentication").Produces<PhoneVerificationStartResponse>(202).Produces(422).Produces(429).Produces(503);
+    .AllowAnonymous().WithName("StartPhoneVerification").WithTags("Phone authentication").Produces<PhoneVerificationStartResponse>(202).Produces(422).Produces(429).Produces(503);
 v1.MapPost("/auth/phone/verification-checks", async (HttpContext c, PhoneVerificationCheckRequest body, ICoreService s, CancellationToken ct) =>
     Results.Ok(await s.CheckPhoneVerificationAsync(body, Idempotency(c), ct)))
     .RequireRateLimiting(phoneCheckRateLimit)
-    .WithName("CheckPhoneVerification").WithTags("Phone authentication").Produces<PhoneVerificationCheckResponse>(200).Produces(429).Produces(503);
+    .AllowAnonymous().WithName("CheckPhoneVerification").WithTags("Phone authentication").Produces<PhoneVerificationCheckResponse>(200).Produces(429).Produces(503);
+memberV1.MapDelete("/auth/session", async (HttpContext c, MemberSessionService sessions, CancellationToken ct) =>
+{
+    await sessions.RevokeAsync(Member(c), c.User.FindFirst("session_id")!.Value, ct);
+    return Results.NoContent();
+}).WithName("RevokeMemberSession").WithTags("Members").Produces(204);
 var profileV1 = memberV1.MapGroup("/me/profile");
 profileV1.AddEndpointFilter(async (invocationContext, next) =>
 {
@@ -589,7 +630,7 @@ memberV1.MapGet("/consent-policies/{purposeCode}", async (HttpContext c, string 
     .WithName("GetActiveConsentPolicy").WithTags("Members").Produces<ActiveConsentPolicyResponse>(200);
 v1.MapGet("/events", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetEventsAsync(OptionalMember(c), ct)))
     .WithMetadata(new OptionalMemberContextMetadata())
-    .WithName("ListEvents").WithTags("Events").Produces<IReadOnlyList<EventResponse>>(200);
+    .AllowAnonymous().WithName("ListEvents").WithTags("Events").Produces<IReadOnlyList<EventResponse>>(200);
 memberV1.MapGet("/me/events/history", async (HttpContext c, string? cursor, int? limit, ICoreService s, CancellationToken ct) =>
 {
     c.Response.Headers.CacheControl = "private, no-store";
@@ -613,13 +654,7 @@ v1.MapGet("/venues/{venueId}/image", async (HttpContext c, string venueId, Venue
     c.Response.Headers.CacheControl = "private, no-store";
     c.Response.Headers["X-Content-Type-Options"] = "nosniff";
 
-    var memberId = c.User.Identity?.IsAuthenticated == true
-        ? c.User.FindFirst("member_id")?.Value
-        : allowDevelopmentVenueImageMemberHeader && !c.Request.Headers.ContainsKey("Authorization")
-            ? c.Request.Headers[memberIdHeader].FirstOrDefault()
-            : null;
-    if (string.IsNullOrWhiteSpace(memberId) || memberId.Length > 64)
-        throw new DomainException("MEMBER_AUTHENTICATION_REQUIRED", 401);
+    var memberId = Member(c);
 
     try
     {
@@ -1351,22 +1386,10 @@ static async Task AuditAdminAsync(HttpContext httpContext, string communityId, s
     await audit.AppendAsync(context.ActorId, communityId, action, resourceType, resourceId, httpContext.TraceIdentifier, ct, reason: reason);
 }
 
-// For public routes that personalise the response only when the caller identifies itself.
-static string? OptionalMember(HttpContext context)
-{
-    var id = context.Request.Headers[memberIdHeader].FirstOrDefault();
-    if (string.IsNullOrWhiteSpace(id)) return null;
-    if (id.Length > 64) throw new DomainException("MEMBER_ID_INVALID");
-    return id;
-}
-
-string Member(HttpContext context)
-{
-    var id = context.Request.Headers[memberIdHeader].FirstOrDefault();
-    if (string.IsNullOrWhiteSpace(id)) return defaultMemberId;
-    if (id.Length > 64) throw new DomainException("MEMBER_ID_INVALID");
-    return id;
-}
+// Caller identity always comes from the validated application session.
+static string? OptionalMember(HttpContext context) => context.User.Identity?.AuthenticationType == MemberSessionHandler.SchemeName
+    ? context.User.FindFirst("member_id")?.Value : null;
+static string Member(HttpContext context) => OptionalMember(context) ?? throw new DomainException("MEMBER_AUTHENTICATION_REQUIRED", 401);
 
 // POST /v1/conversations/{id}/attachments carries a file, so it gets the chat file limit instead of the JSON one.
 static bool IsChatAttachmentUpload(PathString path) =>

@@ -171,7 +171,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         var close = await OpenIfNeededAsync(ct);
         try
         {
-            await using var transaction = await connection.BeginTransactionAsync(ct);
+            await using var transaction = await connection.BeginAuditedTransactionAsync(ct);
             await using (var remove = CreateCommand("DELETE FROM ops.idempotency_record WHERE scope = @scope AND actor_id = @actor_id AND idempotency_key = @idempotency_key AND expires_at <= @now", transaction))
             {
                 AddVarchar(remove, "scope", scope, 64); AddVarchar(remove, "actor_id", actorId, 64); AddVarchar(remove, "idempotency_key", idempotencyKey, 128); AddTimestamp(remove, "now", now);
@@ -209,7 +209,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         await using var command = CreateCommand("UPDATE ops.idempotency_record SET status_code = @status_code, response_ref = @response_ref, expires_at = @expires_at WHERE scope = @scope AND actor_id = @actor_id AND idempotency_key = @idempotency_key AND request_hash = @request_hash AND status_code IS NULL");
         command.Parameters.Add(new NpgsqlParameter("status_code", NpgsqlDbType.Smallint) { Value = statusCode }); AddNullableVarchar(command, "response_ref", responseRef, 128); AddTimestamp(command, "expires_at", expiresAt); AddVarchar(command, "scope", scope, 64); AddVarchar(command, "actor_id", actorId, 64); AddVarchar(command, "idempotency_key", idempotencyKey, 128); AddChar(command, "request_hash", requestHash);
         var close = await OpenIfNeededAsync(ct);
-        try { if (await command.ExecuteNonQueryAsync(ct) != 1) throw new InvalidOperationException("Idempotency claim is no longer active."); }
+        try { if (await command.ExecuteAuditedNonQueryAsync(ct) != 1) throw new InvalidOperationException("Idempotency claim is no longer active."); }
         finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
@@ -223,7 +223,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         }
         await using var command = CreateCommand("DELETE FROM ops.idempotency_record WHERE scope = @scope AND actor_id = @actor_id AND idempotency_key = @idempotency_key AND request_hash = @request_hash AND status_code IS NULL");
         AddVarchar(command, "scope", scope, 64); AddVarchar(command, "actor_id", actorId, 64); AddVarchar(command, "idempotency_key", idempotencyKey, 128); AddChar(command, "request_hash", requestHash);
-        var close = await OpenIfNeededAsync(ct); try { await command.ExecuteNonQueryAsync(ct); } finally { if (close) await Database.CloseConnectionAsync(); }
+        var close = await OpenIfNeededAsync(ct); try { await command.ExecuteAuditedNonQueryAsync(ct); } finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
     async Task ICoreStore.CreateMemberAsync(NewMemberRegistration member, CancellationToken ct)
@@ -268,7 +268,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         var close = await OpenIfNeededAsync(ct);
         try
         {
-            await using var transaction = await connection.BeginTransactionAsync(ct);
+            await using var transaction = await connection.BeginAuditedTransactionAsync(ct);
             await using (var audit = CreateCommand("SELECT ops.set_audit_context(@actor_id)", transaction))
             {
                 AddVarchar(audit, "actor_id", member.MemberId, 64);
@@ -352,7 +352,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         AddVarchar(command, "member_id", memberId, 64);
         AddTimestamp(command, "created_at", DateTimeOffset.UtcNow);
         var close = await OpenIfNeededAsync(ct);
-        try { await command.ExecuteNonQueryAsync(ct); }
+        try { await command.ExecuteAuditedNonQueryAsync(ct); }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.ForeignKeyViolation && ex.ConstraintName == "fk_member_profile_member_id")
         {
             throw new DomainException("MEMBER_NOT_REGISTERED", 404);
@@ -374,7 +374,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         var close = await OpenIfNeededAsync(ct);
         try
         {
-            await using var transaction = await connection.BeginTransactionAsync(ct);
+            await using var transaction = await connection.BeginAuditedTransactionAsync(ct);
             await using (var audit = CreateCommand("SELECT ops.set_audit_context(@actor_id)", transaction))
             {
                 AddVarchar(audit, "actor_id", memberId, 64);
@@ -410,7 +410,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         var close = await OpenIfNeededAsync(ct);
         try
         {
-            await using var transaction = await ((NpgsqlConnection)Database.GetDbConnection()).BeginTransactionAsync(ct);
+            await using var transaction = await ((NpgsqlConnection)Database.GetDbConnection()).BeginAuditedTransactionAsync(ct);
             await using var command = CreateCommand("SELECT * FROM social.accept_connection_request(@request_id, @recipient_id, @connection_id, @conversation_id, @idempotency_key, @request_hash, @idempotency_expires_at, @sync_expires_at)", transaction);
             AddVarchar(command, "request_id", requestId, 64); AddVarchar(command, "recipient_id", recipientId, 64);
             AddVarchar(command, "connection_id", connectionId, 64); AddVarchar(command, "conversation_id", conversationId, 64);
@@ -521,7 +521,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         var close = await OpenIfNeededAsync(ct);
         try
         {
-            await using var transaction = await ((NpgsqlConnection)Database.GetDbConnection()).BeginTransactionAsync(ct);
+            await using var transaction = await ((NpgsqlConnection)Database.GetDbConnection()).BeginAuditedTransactionAsync(ct);
             // A FILE message's upload is locked until commit, so it can only ever be attached to one message.
             if (request.FileAssetId is not null)
             {
@@ -677,14 +677,19 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         var close = await OpenIfNeededAsync(ct);
         try
         {
+            await using var transaction = await ((NpgsqlConnection)Database.GetDbConnection()).BeginAuditedTransactionAsync(ct);
+            command.Transaction = transaction;
             await using var reader = await command.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("save_message_receipt returned no result.");
-            return new MessageReceipt { MessageId = reader.GetString(reader.GetOrdinal("message_id")), MemberId = reader.GetString(reader.GetOrdinal("member_id")), DeliveredAt = GetNullableInstant(reader, "delivered_at"), ReadAt = GetNullableInstant(reader, "read_at"), UpdatedAt = GetInstant(reader, "updated_at") };
+            var result = new MessageReceipt { MessageId = reader.GetString(reader.GetOrdinal("message_id")), MemberId = reader.GetString(reader.GetOrdinal("member_id")), DeliveredAt = GetNullableInstant(reader, "delivered_at"), ReadAt = GetNullableInstant(reader, "read_at"), UpdatedAt = GetInstant(reader, "updated_at") };
+            await reader.DisposeAsync();
+            await transaction.CommitAsync(ct);
+            return result;
         }
         finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
-    private NpgsqlCommand CreateCommand(string sql, NpgsqlTransaction? transaction = null) => new(sql, (NpgsqlConnection)Database.GetDbConnection(), transaction);
+    private NpgsqlCommand CreateCommand(string sql, NpgsqlTransaction? transaction = null) => new(sql, (NpgsqlConnection)Database.GetDbConnection(), transaction ?? (NpgsqlTransaction?)Database.CurrentTransaction?.GetDbTransaction());
     private async Task<bool> OpenIfNeededAsync(CancellationToken ct) { var close = Database.GetDbConnection().State != ConnectionState.Open; if (close) await Database.OpenConnectionAsync(ct); return close; }
     private static void AddVarchar(NpgsqlCommand command, string name, string value, int size) => command.Parameters.Add(new NpgsqlParameter(name, NpgsqlDbType.Varchar) { Size = size, Value = value });
     private static void AddNullableVarchar(NpgsqlCommand command, string name, string? value, int size) => command.Parameters.Add(new NpgsqlParameter(name, NpgsqlDbType.Varchar) { Size = size, Value = value is null ? DBNull.Value : value });
@@ -694,6 +699,18 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
     private static string? GetNullableString(DbDataReader reader, string name) { var i = reader.GetOrdinal(name); return reader.IsDBNull(i) ? null : reader.GetString(i); }
     private static DateTimeOffset GetInstant(DbDataReader reader, string name) => new(DateTime.SpecifyKind(reader.GetDateTime(reader.GetOrdinal(name)), DateTimeKind.Utc));
     private static DateTimeOffset? GetNullableInstant(DbDataReader reader, string name) { var i = reader.GetOrdinal(name); return reader.IsDBNull(i) ? null : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(i), DateTimeKind.Utc)); }
+
+    // Ensure even a single EF write has a transaction for SET LOCAL attribution.
+    public override int SaveChanges(bool acceptAllChangesOnSuccess)
+    {
+        if (CurrentActor.Id is not null && Database.IsRelational()) Database.AutoTransactionBehavior = AutoTransactionBehavior.Always;
+        return base.SaveChanges(acceptAllChangesOnSuccess);
+    }
+    public override Task<int> SaveChangesAsync(bool acceptAllChangesOnSuccess, CancellationToken cancellationToken = default)
+    {
+        if (CurrentActor.Id is not null && Database.IsRelational()) Database.AutoTransactionBehavior = AutoTransactionBehavior.Always;
+        return base.SaveChangesAsync(acceptAllChangesOnSuccess, cancellationToken);
+    }
 
     protected override void ConfigureConventions(ModelConfigurationBuilder conventions)
     {

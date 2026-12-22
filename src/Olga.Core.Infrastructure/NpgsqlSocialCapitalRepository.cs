@@ -24,7 +24,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<VentureResponse> CreateVentureAsync(string ownerMemberId, VentureCreateRequest request, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         await using (var actor = new NpgsqlCommand("SELECT set_config('app.actor_id', @actor, true)", connection, transaction))
         {
             Add(actor, "actor", ownerMemberId); await actor.ExecuteNonQueryAsync(ct);
@@ -88,7 +88,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, IReadOnlyList<ProtectedContactImport> contacts, int retentionDays, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         var importedLinkIds = new List<string>(contacts.Count);
         foreach (var item in contacts)
         {
@@ -200,7 +200,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         var expiresAt = DateTimeOffset.UtcNow.AddDays(request.ExpiresInDays);
         await using (var batch = new NpgsqlCommand("""
             INSERT INTO social.invite_batch (batch_id, owner_member_id, venture_pk, status, approved_at, expires_at)
@@ -270,7 +270,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     {
         _ = idempotencyKey; // Validated by the application service; the invitation-derived request ID makes retries stable.
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         string invitationId, senderMemberId, linkId;
         await using (var read = new NpgsqlCommand($"""
             SELECT i.invitation_id, i.owner_member_id, l.link_id
@@ -560,7 +560,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     {
         _ = idempotencyKey; // The API idempotency middleware owns request replay; outcome_id is also unique.
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         await using (var command = new NpgsqlCommand("""
             INSERT INTO social.relationship_outcome (
                 outcome_id, outcome_type, status, initiated_by_member_id,
@@ -624,7 +624,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         var response = await DecideOutcomeAsync(connection, transaction, memberId, outcomeId, request, idempotencyKey, null, ct);
         await transaction.CommitAsync(ct);
         return response;
@@ -799,7 +799,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, int expiresInDays, string idempotencyKey, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         long invitationPk, batchPk; string batchId, linkId, status, batchStatus, currentHash; DateTimeOffset currentExpiry;
         await using (var read = new NpgsqlCommand("""
             SELECT i.invitation_pk, b.invite_batch_pk, b.batch_id, l.link_id, i.status, b.status, i.token_hash, LEAST(i.expires_at, b.expires_at)
@@ -845,7 +845,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<InvitationPreviewResponse> OpenInvitationAsync(string viewerMemberId, string token, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         InvitationPreviewResponse preview;
         await using (var read = new NpgsqlCommand($"""
             SELECT inv.invitation_id, inv.owner_member_id, COALESCE(p.display_name, ''), v.name, {EffectiveInvitationStatus("inv")}, inv.effective_expires_at
@@ -934,7 +934,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         string? origin;
         await using (var read = new NpgsqlCommand("""
             SELECT l.origin_type FROM social.contact_link l
@@ -964,7 +964,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task RemoveConnectionAsync(string memberId, string connectionId, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         string? otherMemberId;
         await using (var disconnect = new NpgsqlCommand("""
             UPDATE social.connection SET status='DISCONNECTED',disconnected_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP

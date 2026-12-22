@@ -15,7 +15,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
     private readonly WebApplicationFactory<Program> factory;
 
     // Non-Development environment so a developer's user-secrets (real DB connection) never leak into these InMemory tests.
-    public OpenApiContractTests(WebApplicationFactory<Program> factory) => this.factory = factory.WithWebHostBuilder(b => b.UseEnvironment("Testing"));
+    public OpenApiContractTests(WebApplicationFactory<Program> factory) => this.factory = factory.WithMemberSessions();
 
     [Fact]
     public async Task Generated_document_uses_only_the_browser_https_origin_behind_a_proxy()
@@ -54,34 +54,34 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         Assert.False(paths.TryGetProperty("/.well-known/apple-app-site-association", out _));
 
         var memberLookup = Operation(document, "/v1/members/{memberId}", "get");
-        AssertHeader(memberLookup, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(memberLookup, "X-Member-Id");
         AssertNoHeader(memberLookup, "Idempotency-Key");
 
         var consent = Operation(document, "/v1/me/consents", "post");
-        AssertHeader(consent, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(consent, "X-Member-Id");
         AssertHeader(consent, "Idempotency-Key", required: true, maxLength: 128);
 
         var consentPolicy = Operation(document, "/v1/consent-policies/{purposeCode}", "get");
-        AssertHeader(consentPolicy, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(consentPolicy, "X-Member-Id");
 
         var profileUpdate = Operation(document, "/v1/me/profile", "patch");
-        AssertHeader(profileUpdate, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(profileUpdate, "X-Member-Id");
         AssertHeader(profileUpdate, "Idempotency-Key", required: true, maxLength: 128);
         AssertHeader(profileUpdate, "If-Match", required: false);
 
         var fieldVisibilityGet = Operation(document, "/v1/me/field-visibility", "get");
-        AssertHeader(fieldVisibilityGet, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(fieldVisibilityGet, "X-Member-Id");
         AssertNoHeader(fieldVisibilityGet, "Idempotency-Key");
         AssertNoHeader(fieldVisibilityGet, "If-Match");
 
         var fieldVisibilityPut = Operation(document, "/v1/me/field-visibility/{fieldCode}", "put");
-        AssertHeader(fieldVisibilityPut, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(fieldVisibilityPut, "X-Member-Id");
         AssertHeader(fieldVisibilityPut, "Idempotency-Key", required: true, maxLength: 128);
         AssertHeader(fieldVisibilityPut, "If-Match", required: true);
         Assert.Equal("SetFieldVisibility", fieldVisibilityPut.GetProperty("operationId").GetString());
 
         var industryQuestionnaire = Operation(document, "/v1/me/profile/industry-questionnaire", "put");
-        AssertHeader(industryQuestionnaire, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(industryQuestionnaire, "X-Member-Id");
         AssertHeader(industryQuestionnaire, "Idempotency-Key", required: true, maxLength: 128);
         AssertHeader(industryQuestionnaire, "If-Match", required: false);
 
@@ -115,7 +115,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         AssertNoHeader(lookupByPhone, "X-Member-Id");
 
         var publicEvents = Operation(document, "/v1/events", "get");
-        AssertHeader(publicEvents, "X-Member-Id", required: false, maxLength: 64);
+        AssertNoHeader(publicEvents, "X-Member-Id");
 
         var adminCreateEvent = Operation(document, "/v1/admin/communities/{communityId}/events", "post");
         AssertNoHeader(adminCreateEvent, "X-Admin-Key");
@@ -140,6 +140,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
             services.AddSingleton<ISocialCapitalService>(new OpenInvitationServiceStub(invitation));
         })).CreateClient();
 
+        client.AuthorizeMember();
         // Opened twice with no key: both succeed with the same invitation.
         foreach (var _ in new[] { 1, 2 })
         {
@@ -235,7 +236,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
 
         using var anonymous = JsonDocument.Parse(await client.GetStringAsync("/v1/events"));
         using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/events");
-        request.Headers.Add("X-Member-Id", $"events-{Guid.NewGuid():N}");
+        request.AuthorizeMember($"events-{Guid.NewGuid():N}");
         using var response = await client.SendAsync(request);
         response.EnsureSuccessStatusCode();
         using var personalised = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
@@ -251,7 +252,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         var callerId = $"lookup-{Guid.NewGuid():N}";
         using var client = factory.CreateClient();
         using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/members/A123");
-        request.Headers.Add("X-Member-Id", callerId);
+        request.AuthorizeMember(callerId);
 
         using var response = await client.SendAsync(request);
         response.EnsureSuccessStatusCode();
@@ -262,7 +263,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
     }
 
     [Fact]
-    public async Task Member_routes_reject_an_oversized_member_header_before_data_access()
+    public async Task Member_headers_cannot_replace_a_session()
     {
         using var client = factory.CreateClient();
         using var request = new HttpRequestMessage(HttpMethod.Get, "/v1/members/A123");
@@ -270,9 +271,9 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
 
         using var response = await client.SendAsync(request);
 
-        Assert.Equal(System.Net.HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, response.StatusCode);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStreamAsync());
-        Assert.Equal("MEMBER_ID_INVALID", body.RootElement.GetProperty("code").GetString());
+        Assert.Equal("MEMBER_AUTHENTICATION_REQUIRED", body.RootElement.GetProperty("code").GetString());
     }
 
     private async Task<JsonDocument> GetDocumentAsync(string? forwardedProto = null)

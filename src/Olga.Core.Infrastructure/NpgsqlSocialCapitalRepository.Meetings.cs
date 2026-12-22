@@ -62,7 +62,7 @@ public sealed partial class NpgsqlSocialCapitalRepository
         MeetingResponseRequest request, string idempotencyKey, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
-        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted,ct);
+        await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted,ct);
 
         // Both participants serialize on the accepted Commit before looking up or creating its one outcome.
         await using (var claim = new NpgsqlCommand("""
