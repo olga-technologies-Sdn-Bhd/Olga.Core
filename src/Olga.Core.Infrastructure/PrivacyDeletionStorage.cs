@@ -38,7 +38,7 @@ public sealed class AzurePrivacyDeletionStorage : IPrivacyDeletionStorage
         // Remove snapshots/current first; a versioned account may turn the current object into a previous version.
         await container.GetBlobClient(blob.BlobPath).DeleteIfExistsAsync(DeleteSnapshotsOption.IncludeSnapshots, cancellationToken: ct);
         // Include versions: deleting only the current object can leave previous content accessible.
-        await foreach (var item in container.GetBlobsAsync(states: BlobStates.Version, prefix: blob.BlobPath, cancellationToken: ct))
+        await foreach (var item in container.GetBlobsAsync(traits: BlobTraits.None, states: BlobStates.Version, prefix: blob.BlobPath, cancellationToken: ct))
         {
             if (item.Name != blob.BlobPath || item.VersionId is null) continue;
             await container.GetBlobClient(item.Name).WithVersion(item.VersionId)
@@ -54,7 +54,7 @@ public sealed class AzurePrivacyDeletionStorage : IPrivacyDeletionStorage
             var container = service.GetBlobContainerClient(name);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             // Delete as we enumerate; Azure continuation tokens are independent of removed objects.
-            await foreach (var item in container.GetBlobsAsync(states: BlobStates.Version, prefix: prefix, cancellationToken: ct))
+            await foreach (var item in container.GetBlobsAsync(traits: BlobTraits.None, states: BlobStates.Version, prefix: prefix, cancellationToken: ct))
             {
                 if (seen.Add(item.Name)) await DeleteAsync(new(name, item.Name), ct);
             }
