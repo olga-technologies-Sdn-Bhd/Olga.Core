@@ -282,6 +282,10 @@ builder.Services.AddScoped<IMemberEntraIdentityRepository>(sp => new NpgsqlMembe
 builder.Services.AddScoped<MemberEntraIdentityService>();
 builder.Services.Configure<InviteLinkOptions>(builder.Configuration.GetSection(InviteLinkOptions.SectionName));
 
+builder.Services.AddScoped<ErrorMonitorService>();
+builder.Services.AddHttpClient<IErrorMonitorRepository, AzureErrorMonitorRepository>(client =>
+    client.Timeout = TimeSpan.FromSeconds(12));
+
 var app = builder.Build();
 if (app.Environment.IsProduction()) app.UseMiddleware<AzureIngressHstsMiddleware>();
 app.UseCors(adminCorsPolicy);
@@ -1388,6 +1392,12 @@ communityAdminV1.MapDelete("/venues/{venueId}/image", async (HttpContext c, stri
 }).WithMetadata(new IfMatchMetadata()).WithName("AdminRemoveVenueImage").WithTags("Admin venues").Produces<VenueImageStatus>(200);
 
 var platformAdminV1 = app.MapGroup("/v1/platform-admin").RequireAuthorization("PlatformAdmin");
+platformAdminV1.MapGet("/errors", async (HttpContext context, ErrorMonitorService monitor,
+    int? minutes, DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    return Results.Ok(await monitor.ReadAsync(context.User, minutes, from, to, ct));
+}).WithName("PlatformErrorMonitor").WithTags("Platform operations").Produces<ErrorSnapshot>();
 platformAdminV1.MapPut("/communities/{communityId}", async (HttpContext c, string communityId, AdminCommunityUpdateRequest body,
     CommunityAdminService service, IAdminContextService contexts, IAdminAuditService audit, CancellationToken ct) =>
 {
