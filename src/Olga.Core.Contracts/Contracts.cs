@@ -106,8 +106,9 @@ public sealed record CommitPlanResponse(string Where, string When, string? SpotI
 public sealed record CommitEventSummary(string EventId, string Name);
 // Before Accept the sender is described only by role: never name, photo, contact details or member ID.
 public sealed record CommitSenderSummary(string? Headline, string? RoleCategory, string? Want = null, decimal? Score = null);
-// A general request (sent without an event) has context_id, event and plan null, and carries the sender's note instead.
+public sealed record NearbyDeliveryResponse(bool Allowed);
 public sealed record NearbyDecisionResponse(string RequestId, string? NearbyId, string Status, string? DisplayName);
+// A general request (sent without an event) has context_id, event and plan null, and carries the sender's note instead.
 public sealed record IncomingCommitResponse(string RequestId, string? ContextId, CommitEventSummary? Event, CommitPlanResponse? Plan, CommitSenderSummary Sender, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? Note = null, string? NearbyId = null);
 // display_name and conversation_id are present only once ACCEPTED.
 public sealed record CommitRecipientSummary(string? Headline, string? RoleCategory, string? DisplayName = null);

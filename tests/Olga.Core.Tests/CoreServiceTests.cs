@@ -1958,7 +1958,7 @@ public sealed class CoreServiceTests
 
     private static async Task<string> ConnectAsync(CoreService service, string sender, string recipient)
     {
-        var request = await service.CreateConnectionRequestAsync(sender, new(recipient), "request-key", default);
+        var request = await service.CreateConnectionRequestAsync(sender, new(recipient), $"request-{sender}-{recipient}", default);
         return (await service.DecideConnectionRequestAsync(recipient, request.RequestId, new("ACCEPT"), $"accept-{sender}-{recipient}", default))!.ConversationId;
     }
 

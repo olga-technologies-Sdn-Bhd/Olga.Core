@@ -728,21 +728,21 @@ memberV1.MapGet("/me/live-status", (HttpContext c, ICoreService s) =>
     c.Response.Headers.CacheControl = "no-store";
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
-}).WithName("GetLiveStatus").WithTags("Events");
+}).WithName("GetLiveStatus").WithTags("Events").Produces<LiveStatusResponse>(200);
 memberV1.MapPut("/me/live-preferences", async (HttpContext c, LivePreferenceUpdate body, ICoreService s, CancellationToken ct) =>
 {
     var value = await MemberEventWrite(c, "live-preferences", "live:" + Member(c), body, 200,
         member => s.SetLivePreferenceAsync(member, body, c.Request.Headers.IfMatch.ToString(), ct), ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
-}).WithMetadata(new IfMatchMetadata()).WithName("SetLivePreferences").WithTags("Events");
+}).WithMetadata(new IfMatchMetadata()).WithName("SetLivePreferences").WithTags("Events").Produces<LiveStatusResponse>(200);
 memberV1.MapPost("/me/share-intent", async (HttpContext c, ShareIntentRequest body, ICoreService s, CancellationToken ct) =>
 {
     var value = await MemberEventWrite(c, "share-intent", "live:" + Member(c), body, 200,
         member => s.ShareIntentAsync(member, body, c.Request.Headers.IfMatch.ToString(), ct), ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
-}).WithMetadata(new IfMatchMetadata()).WithName("ShareIntent").WithTags("Events");
+}).WithMetadata(new IfMatchMetadata()).WithName("ShareIntent").WithTags("Events").Produces<LiveStatusResponse>(200);
 memberV1.MapPost("/events/{eventId}/live-mode", async (HttpContext c, string eventId, LiveModeRequest body, ICoreService s, CancellationToken ct) =>
 {
     var value = await MemberEventWrite(c, "start-live", "live:" + Member(c), new { eventId, body }, 200,
@@ -828,8 +828,8 @@ memberV1.MapGet("/connection-requests/{requestId}/nearby-delivery", async (HttpC
     string kind, ICoreService s, CancellationToken ct) =>
 {
     c.Response.Headers.CacheControl = "no-store";
-    return Results.Ok(new { allowed = await s.CanDeliverNearbyAsync(Member(c), requestId, nearbyId, peerId, kind, ct) });
-}).WithName("CheckNearbyDelivery").WithTags("Social");
+    return Results.Ok(new NearbyDeliveryResponse(await s.CanDeliverNearbyAsync(Member(c), requestId, nearbyId, peerId, kind, ct)));
+}).WithName("CheckNearbyDelivery").WithTags("Social").Produces<NearbyDeliveryResponse>(200);
 memberV1.MapPatch("/connection-requests/{requestId}", async (HttpContext c, string requestId, ConnectionDecisionRequest body, ICoreService s, CancellationToken ct) => await s.DecideConnectionRequestAsync(Member(c), requestId, body, Idempotency(c), ct) is { } value ? Results.Ok(value) : Results.NoContent())
     .WithName("DecideConnectionRequest").WithTags("Social").Produces<ConnectionResponse>(200).Produces(204);
 memberV1.MapGet("/events/{eventId}/commits/quota", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetCommitQuotaAsync(Member(c), eventId, ct)))
