@@ -55,15 +55,6 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
                 if (!await BeginAttemptAsync(connection, requestId, memberId, domain, ct)) continue;
                 try
                 {
-                    if (domain == "ANALYTICS")
-                    {
-                        await using var coverage = Command(connection, null, """
-                            SELECT EXISTS (SELECT 1 FROM analytics.member_privacy_state
-                                WHERE member_id = @member_id AND legacy_verified_at IS NOT NULL)
-                            """, requestId, memberId);
-                        if (await coverage.ExecuteScalarAsync(ct) is not true)
-                            throw new InvalidOperationException("PRIVACY_ANALYTICS_MAPPING_REQUIRED");
-                    }
                     if (domain == "IAM") await directory.DeleteAsync(memberId, ct);
                     if (domain == "STORAGE")
                     {
@@ -77,6 +68,20 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
                         await deleteBlobs(memberId, blobs, ct);
                     }
                     await using var transaction = await BeginTransactionAsync(connection, ct);
+                    if (domain == "ANALYTICS")
+                    {
+                        // Older installations left coverage unset even after all legacy events were cleared.
+                        await using var coverage = Command(connection, transaction, """
+                            SELECT legacy_verified_at IS NOT NULL OR NOT EXISTS (
+                                SELECT 1 FROM analytics.product_event e
+                                WHERE e.member_pseudonym IS NOT NULL AND NOT EXISTS (
+                                    SELECT 1 FROM analytics.member_pseudonym p
+                                    WHERE p.community_id = e.community_id AND p.member_pseudonym = e.member_pseudonym))
+                            FROM analytics.member_privacy_state WHERE member_id = @member_id FOR UPDATE
+                            """, requestId, memberId);
+                        if (await coverage.ExecuteScalarAsync(ct) is not true)
+                            throw new InvalidOperationException("PRIVACY_ANALYTICS_MAPPING_REQUIRED");
+                    }
                     await ExecuteAsync(connection, transaction, PrivacyDeletionSql.ForDomain(domain), requestId, memberId, ct);
                     await using var evidence = Command(connection, transaction, """
                         UPDATE consent.privacy_request_task SET status = 'COMPLETED', evidence_code = CASE WHEN @domain = 'IAM' THEN 'CORE_DELETE_V3' ELSE 'CORE_DELETE_V2' END,

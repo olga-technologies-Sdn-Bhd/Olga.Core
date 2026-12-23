@@ -519,6 +519,41 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Requests_replace_expired_rows_and_never_report_reverse_invites_as_sent()
+    {
+        await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
+        var service = Service(db);
+        var first = await service.CreateConnectionRequestAsync("A", new("B"), "first", default);
+        await AssertCode("INCOMING_REQUEST_EXISTS", 409, () => service.CreateConnectionRequestAsync("B", new("A"), "reverse", default));
+        var old = db.SocialConnectionRequests.Single();
+        old.CreatedAt = DateTimeOffset.UtcNow.AddDays(-2);
+        old.ExpiresAt = DateTimeOffset.UtcNow.AddDays(-1);
+        await db.SaveChangesAsync();
+        var fresh = await service.CreateConnectionRequestAsync("A", new("B"), "fresh", default);
+        Assert.NotEqual(first.RequestId, fresh.RequestId);
+        Assert.Equal("EXPIRED", old.Status);
+        Assert.Equal(fresh.RequestId, Assert.Single(await service.GetIncomingCommitsAsync("B", null, default)).RequestId);
+    }
+
+    [Fact]
+    public async Task Hidden_senders_cannot_displace_a_visible_commit_from_the_inbox()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var sent = await service.CreateConnectionRequestAsync("A", Commit("B"), "visible", default);
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < 100; i++)
+        {
+            var sender = $"hidden-{i}";
+            db.MemberBlocks.Add(new MemberBlock { BlockerMemberId = "B", BlockedMemberId = sender });
+            db.SocialConnectionRequests.Add(new ConnectionRequest { SenderMemberId = sender, RecipientMemberId = "B",
+                CreatedAt = now.AddSeconds(1), ExpiresAt = now.AddDays(1) });
+        }
+        await db.SaveChangesAsync();
+        Assert.Equal(sent.RequestId, Assert.Single(await service.GetIncomingCommitsAsync("B", null, default)).RequestId);
+    }
+
+    [Fact]
     public async Task Accepting_request_creates_one_connection_and_conversation()
     {
         await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();

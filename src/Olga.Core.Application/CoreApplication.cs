@@ -1445,18 +1445,36 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         await store.SaveAsync(ct);
     }
 
-    public async Task<ConnectionRequestResponse> CreateConnectionRequestAsync(string senderId, ConnectionRequestCreate request, string idempotencyKey, CancellationToken ct)
+    public Task<ConnectionRequestResponse> CreateConnectionRequestAsync(string senderId, ConnectionRequestCreate request, string idempotencyKey, CancellationToken ct)
     {
         if (senderId == request.RecipientMemberId) throw new DomainException("SELF_CONNECTION_INVALID");
+        return store.RunEventWriteAsync($"connection-request:{PairKey(senderId, request.RecipientMemberId)}", null,
+            () => CreateRequestLockedAsync(senderId, request, idempotencyKey, ct), ct);
+    }
+
+    private async Task<ConnectionRequestResponse> CreateRequestLockedAsync(string senderId, ConnectionRequestCreate request, string idempotencyKey, CancellationToken ct)
+    {
         EnsureNotDeletionPending(senderId);
         if (request.ContextId is not null) return await CreateCommitAsync(senderId, request, idempotencyKey, ct);
         _ = FindProfile(senderId);
         _ = FindProfile(request.RecipientMemberId);
         if (IsBlocked(senderId, request.RecipientMemberId)) throw new DomainException("CONNECTION_NOT_ALLOWED", 403);
         if (IsConnected(senderId, request.RecipientMemberId)) throw new DomainException("CONNECTION_EXISTS", 409);
-        var existing = store.ConnectionRequests.SingleOrDefault(x => x.Status == "PENDING" && ((x.SenderMemberId == senderId && x.RecipientMemberId == request.RecipientMemberId) || (x.SenderMemberId == request.RecipientMemberId && x.RecipientMemberId == senderId)));
-        if (existing is not null) return Map(existing);
+        var now = DateTimeOffset.UtcNow;
+        var existing = store.ConnectionRequests.SingleOrDefault(x => x.Status == "PENDING" &&
+            x.SenderMemberId == senderId && x.RecipientMemberId == request.RecipientMemberId);
+        if (existing is not null && existing.ExpiresAt > now) return Map(existing);
+        if (store.ConnectionRequests.Any(x => x.Status == "PENDING" && x.ExpiresAt > now &&
+            x.SenderMemberId == request.RecipientMemberId && x.RecipientMemberId == senderId))
+            throw new DomainException("INCOMING_REQUEST_EXISTS", 409);
         if (request.Note?.Length > 500) throw new DomainException("CONNECTION_NOTE_INVALID");
+        // Release the pending-pair index before the insert, inside the same transaction.
+        if (existing is not null)
+        {
+            existing.Status = "EXPIRED";
+            existing.UpdatedAt = now;
+            await store.SaveAsync(ct);
+        }
         var row = new ConnectionRequest { SenderMemberId = senderId, RecipientMemberId = request.RecipientMemberId, ContextId = request.ContextId, MatchResultId = request.MatchResultId, Note = request.Note?.Trim(), ExpiresAt = DateTimeOffset.UtcNow.AddDays(Math.Clamp(request.ExpiresInDays, 1, 30)) };
         store.Add(row);
         AddChange(request.RecipientMemberId, "CONNECTION_REQUEST", row.RequestId, "UPSERT", new { row.RequestId, row.SenderMemberId, row.Status, row.ExpiresAt });
@@ -1500,8 +1518,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var note = CommitPlans.Encode(plan, request.Note);
         if (note.Length > 500) throw new DomainException("CONNECTION_NOTE_INVALID");
 
-        // Expired requests are only filtered at read time; mark them so the open-pair index frees up.
-        foreach (var stale in toRecipient.Where(x => x.Status == "PENDING" && x.ExpiresAt <= now)) { stale.Status = "EXPIRED"; stale.UpdatedAt = now; }
+        var stale = toRecipient.Where(x => x.Status == "PENDING" && x.ExpiresAt <= now).ToArray();
+        foreach (var expired in stale) { expired.Status = "EXPIRED"; expired.UpdatedAt = now; }
+        if (stale.Length > 0) await store.SaveAsync(ct);
         var row = new ConnectionRequest { RequestId = requestId, SenderMemberId = senderId, RecipientMemberId = request.RecipientMemberId, ContextId = evt.EventId, MatchResultId = request.MatchResultId, Note = note, ExpiresAt = evt.EndsAt };
         store.Add(row);
         AddChange(request.RecipientMemberId, "CONNECTION_REQUEST", row.RequestId, "UPSERT", new { request_id = row.RequestId, event_id = evt.EventId, row.Status, row.ExpiresAt });
@@ -1529,13 +1548,16 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     public async Task<IReadOnlyList<IncomingCommitResponse>> GetIncomingCommitsAsync(string memberId, string? eventId, CancellationToken ct)
     {
         var now = DateTimeOffset.UtcNow;
+        ct.ThrowIfCancellationRequested();
+        var blocked = store.Blocks.Where(b => b.RemovedAt == null &&
+            (b.BlockerMemberId == memberId || b.BlockedMemberId == memberId))
+            .Select(b => b.BlockerMemberId == memberId ? b.BlockedMemberId : b.BlockerMemberId);
+        var deleted = store.Accounts.Where(a => a.DeletedAt != null).Select(a => a.MemberId);
+        // Exclude invisible senders before limiting the inbox so they cannot crowd out visible requests.
         var rows = store.ConnectionRequests
             .Where(x => x.RecipientMemberId == memberId && x.Status == "PENDING" && x.ExpiresAt > now && (eventId == null || x.ContextId == eventId))
-            .OrderByDescending(x => x.CreatedAt).Take(100).ToArray();
-        var senders = rows.Select(x => x.SenderMemberId).Distinct().ToArray();
-        var blocked = BlockedAmong(memberId, senders);
-        blocked.UnionWith(store.Accounts.Where(x => senders.Contains(x.MemberId) && x.DeletedAt != null).Select(x => x.MemberId));
-        rows = rows.Where(x => !blocked.Contains(x.SenderMemberId)).ToArray();
+            .Where(x => !blocked.Contains(x.SenderMemberId) && !deleted.Contains(x.SenderMemberId))
+            .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.RequestId).Take(100).ToArray();
         var events = CommitEvents(rows);
         var profiles = ActiveProfiles(rows.Select(x => x.SenderMemberId));
         var matchIds = rows.Where(x => x.MatchResultId != null).Select(x => x.MatchResultId!.Value).Distinct().ToArray();

@@ -24,11 +24,16 @@ public sealed class ProductNotificationOutboxEventPublisher(
 
     private async Task ProjectAsync(ClaimedOutboxEvent value, CancellationToken ct)
     {
+        if (value.EventType == "ConnectionRequestCreated.v1")
+        {
+            await using var db = await dataSource.OpenConnectionAsync(ct);
+            await NotificationQueue.EnqueueRequestAsync(db, value.OutboxEventId, value.AggregateId, ct);
+            return;
+        }
         using var payload=JsonDocument.Parse(value.PayloadJson);
         var root=payload.RootElement;
         var purpose=value.EventType switch
         {
-            "ConnectionRequestCreated.v1" => "CONNECTION_REQUEST",
             "ConnectionAccepted.v1" or "CommitAccepted.v1" => "CONNECTION_ACCEPTED",
             "HostedEventInvited.v1" => "HOSTED_EVENT_INVITATION",
             "EventCancelled.v1" => "EVENT_CANCELLED",
@@ -37,7 +42,6 @@ public sealed class ProductNotificationOutboxEventPublisher(
         };
         var memberId=value.EventType switch
         {
-            "ConnectionRequestCreated.v1" => Text(root,"recipient_member_id"),
             "CommitAccepted.v1" => Text(root,"sender_member_id"),
             "RelationshipIntroductionRequested.v1" => Text(root,"recipient_member_id"),
             "HostedEventInvited.v1" or "EventCancelled.v1" or "EventDetailsChanged.v1" => Text(root,"member_id"),
@@ -117,6 +121,32 @@ internal static class NotificationQueue
 {
     public static string StableId(string prefix,string value) => $"{prefix}_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)))[..32]}";
 
+    // Resolve the recipient from the current request. A delayed retry must not announce
+    // a request that was answered, expired, blocked or removed from the inbox.
+    public static async Task EnqueueRequestAsync(NpgsqlConnection connection, string eventId, string requestId, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT notification.try_enqueue(
+                @notification_id, r.recipient_member_id, 'CONNECTION_REQUEST'::varchar, 'PUSH'::varchar,
+                'CONNECTION_REQUEST'::varchar, r.connection_request_id, 'CONNECTION_REQUEST'::varchar,
+                @dedupe_key, 'GENERAL'::varchar, NULL::numeric)
+            FROM social.connection_request r
+            JOIN iam.member recipient ON recipient.member_id = r.recipient_member_id
+            JOIN iam.member sender ON sender.member_id = r.sender_member_id
+            WHERE r.connection_request_id = @request_id AND r.status = 'PENDING'
+              AND r.expires_at > CURRENT_TIMESTAMP AND recipient.status = 'ACTIVE'
+              AND recipient.deleted_at IS NULL AND sender.deleted_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+                  AND ((b.blocker_member_id = r.sender_member_id AND b.blocked_member_id = r.recipient_member_id)
+                    OR (b.blocker_member_id = r.recipient_member_id AND b.blocked_member_id = r.sender_member_id)))
+              AND NOT EXISTS (SELECT 1 FROM notification.notification n WHERE n.notification_id = @notification_id)
+            """, connection);
+        Add(command, "notification_id", StableId("not", eventId));
+        Add(command, "request_id", requestId);
+        Add(command, "dedupe_key", $"connection_request:{requestId}");
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
     // requirePolicy: skip quietly when the purpose has no ACTIVE policy on that channel
     // (try_enqueue would raise), so new push types switch on when the database adds them.
     public static async Task EnqueueAsync(NpgsqlConnection connection,string notificationId,string memberId,string purpose,string channel,
@@ -161,10 +191,42 @@ public sealed class ScheduledPushWorker(NpgsqlDataSource dataSource,TimeProvider
                 await QueueDueAsync(stoppingToken);
                 await QueueMeetingTimeAsync(stoppingToken);
                 await QueueMorningConfirmAsync(stoppingToken);
+                await RecoverRequestAlertsAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception exception) { logger.LogError(exception,"Scheduled push pass failed; the next pass retries."); }
             await Task.Delay(TimeSpan.FromMinutes(1),timeProvider,stoppingToken);
+        }
+    }
+
+    // Repair missing alerts only. Do not republish the original integration event.
+    private async Task RecoverRequestAlertsAsync(CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        var missing = new List<(string EventId, string RequestId)>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT o.outbox_event_id, o.aggregate_id
+            FROM ops.outbox_event o
+            JOIN social.connection_request r ON r.connection_request_id = o.aggregate_id
+            WHERE o.event_type = 'ConnectionRequestCreated.v1' AND o.exhausted_at IS NOT NULL
+              AND o.occurred_at > CURRENT_TIMESTAMP - interval '24 hours'
+              AND r.status = 'PENDING' AND r.expires_at > CURRENT_TIMESTAMP
+              AND NOT EXISTS (SELECT 1 FROM notification.notification n
+                  WHERE n.member_id = r.recipient_member_id AND n.purpose_code = 'CONNECTION_REQUEST'
+                    AND n.resource_id = r.connection_request_id AND n.channel = 'PUSH')
+            ORDER BY o.occurred_at DESC LIMIT 50
+            """, connection))
+        {
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) missing.Add((reader.GetString(0), reader.GetString(1)));
+        }
+        foreach (var (eventId, requestId) in missing)
+        {
+            try { await NotificationQueue.EnqueueRequestAsync(connection, eventId, requestId, ct); }
+            catch (PostgresException ex)
+            {
+                logger.LogWarning("Request alert recovery failed with SQLSTATE {SqlState}.", ex.SqlState);
+            }
         }
     }
 

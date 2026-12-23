@@ -147,6 +147,15 @@ public sealed class OutboxFailureHandlingTests
     }
 
     [Fact]
+    public void Publication_database_errors_expose_only_the_sqlstate()
+    {
+        var failure = classifier.Classify(new Npgsql.PostgresException("private payload", "ERROR", "ERROR", "23514"), 512);
+        Assert.Equal("POSTGRES_23514", failure.ErrorCode);
+        Assert.True(failure.IsRetryable);
+        Assert.DoesNotContain("private payload", failure.SafeSummary);
+    }
+
+    [Fact]
     public void Unexpected_exception_details_are_not_persisted()
     {
         var failure = classifier.Classify(

@@ -42,7 +42,10 @@ internal static class PrivacyDeletionSql
             DELETE FROM chat.message_receipt WHERE member_id = @member_id;
             UPDATE chat.conversation SET status = 'CLOSED', updated_at = CURRENT_TIMESTAMP
             WHERE conversation_id IN (SELECT conversation_id FROM chat.conversation_participant WHERE member_id = @member_id);
-            DELETE FROM chat.conversation_participant WHERE member_id = @member_id;
+            -- A conversation must retain both participants and its immutable read cursors.
+            UPDATE chat.conversation_participant
+            SET left_at = COALESCE(left_at, GREATEST(joined_at, CURRENT_TIMESTAMP)), muted_until = NULL
+            WHERE member_id = @member_id AND (left_at IS NULL OR muted_until IS NOT NULL);
             """,
         "NLP" => """
             DELETE FROM nlp.nlp_embedding WHERE intent_id IN (SELECT intent_id FROM nlp.nlp_intent WHERE member_id = @member_id);

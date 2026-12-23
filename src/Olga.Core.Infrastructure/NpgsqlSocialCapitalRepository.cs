@@ -430,6 +430,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var snapshot = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
         string? goalId = null; int sciCount = 0, goalValue = 0, goalSequence = 0; string? goalOwnerType = null;
         DateTimeOffset? goalTargetAt = null;
         SciSummaryResponse summary;
@@ -440,12 +441,13 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
                    summary.goal_id, summary.goal_value, summary.goal_sequence,
                    summary.goal_source, summary.goal_owner_type, summary.goal_target_at, summary.primary_context_changed_at,
                    COALESCE(state.projection_status,'RECALCULATING'),COALESCE(state.current_projection_version,0),summary.scorer_version,
-                   summary.scoring_config_id,COALESCE(summary.as_of,CURRENT_TIMESTAMP),COALESCE(summary.row_version,0),COALESCE(state.row_version,0),u.total
+                   summary.scoring_config_id,COALESCE(summary.as_of,CURRENT_TIMESTAMP),COALESCE(summary.row_version,0),COALESCE(state.row_version,0),u.total,
+                   CASE WHEN state.published_job_pk IS NOT NULL THEN summary.projection_version END
             FROM (SELECT @owner_member_id AS member_id) owner
             LEFT JOIN social.vw_sci_summary_v2 summary ON summary.owner_member_id=owner.member_id
             LEFT JOIN social.sci_member_state state ON state.owner_member_id=owner.member_id
             CROSS JOIN (SELECT count(*)::int AS total {UnscoredSciLinks}) u
-            """, connection))
+            """, connection, snapshot))
         {
             Add(command, "owner_member_id", ownerMemberId);
             await using var reader = await command.ExecuteReaderAsync(ct);
@@ -458,7 +460,8 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             goalTargetAt = reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14);
             summary = new(sciCount, reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6),
                 reader.GetInt32(7), reader.GetInt32(8), reader.GetString(16), reader.GetInt64(17), NullableString(reader, 18),
-                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}-{reader.GetInt32(23):x}\"");
+                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}-{reader.GetInt32(23):x}\"",
+                reader.IsDBNull(24) ? null : reader.GetInt64(24));
         }
         if (goalId is null) return summary;
         var milestones = new List<SciGoalMilestoneResponse>();
@@ -466,7 +469,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             SELECT m.milestone_percent, m.reached_at
             FROM social.sci_goal_milestone m JOIN social.sci_goal g ON g.sci_goal_pk=m.sci_goal_pk
             WHERE g.goal_id=@goal_id ORDER BY m.milestone_percent
-            """, connection))
+            """, connection, snapshot))
         {
             Add(command, "goal_id", goalId);
             await using var reader = await command.ExecuteReaderAsync(ct);
@@ -566,10 +569,13 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
                    recommendation.rank, recommendation.projection_version, recommendation.generated_at,
                    recommendation.expires_at
             FROM social.sci_reach_out_projection recommendation
-            JOIN social.sci_member_state state ON state.owner_member_id=recommendation.owner_member_id
-              AND state.current_projection_version=recommendation.projection_version
+            JOIN social.sci_summary_projection summary ON summary.owner_member_id=recommendation.owner_member_id
+              AND summary.projection_version=recommendation.projection_version
             JOIN social.contact_link link ON link.contact_link_pk=recommendation.contact_link_pk
-              AND link.owner_member_id=recommendation.owner_member_id
+              AND link.owner_member_id=recommendation.owner_member_id AND link.lifecycle_state='CONNECTED'
+            JOIN social.sci_contact_projection contact ON contact.contact_link_pk=link.contact_link_pk
+              AND contact.owner_member_id=link.owner_member_id AND contact.projection_state='ACTIVE'
+              AND contact.lifecycle_state='CONNECTED' AND contact.projection_version=summary.projection_version
             WHERE recommendation.owner_member_id=@owner_member_id
               AND recommendation.status='ACTIVE' AND recommendation.expires_at>CURRENT_TIMESTAMP
               AND (@after_rank=0 OR recommendation.rank>@after_rank)
