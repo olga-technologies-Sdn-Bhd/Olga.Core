@@ -42,7 +42,10 @@ internal static class PrivacyDeletionSql
             DELETE FROM chat.message_receipt WHERE member_id = @member_id;
             UPDATE chat.conversation SET status = 'CLOSED', updated_at = CURRENT_TIMESTAMP
             WHERE conversation_id IN (SELECT conversation_id FROM chat.conversation_participant WHERE member_id = @member_id);
-            DELETE FROM chat.conversation_participant WHERE member_id = @member_id;
+            -- A conversation must retain both participants and its immutable read cursors.
+            UPDATE chat.conversation_participant
+            SET left_at = COALESCE(left_at, GREATEST(joined_at, CURRENT_TIMESTAMP)), muted_until = NULL
+            WHERE member_id = @member_id AND (left_at IS NULL OR muted_until IS NOT NULL);
             """,
         "NLP" => """
             DELETE FROM nlp.nlp_embedding WHERE intent_id IN (SELECT intent_id FROM nlp.nlp_intent WHERE member_id = @member_id);
@@ -53,7 +56,9 @@ internal static class PrivacyDeletionSql
             WHERE member_id = @member_id;
             UPDATE nlp.venture_intent_set SET raw_text = '[deleted]', structured_intent_json = '{}'::jsonb,
                 status = 'EXPIRED', valid_until = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE owner_member_id = @member_id;
-            DELETE FROM nlp.sci_scoring_job WHERE owner_member_id = @member_id OR trigger_member_id = @member_id;
+            UPDATE nlp.sci_scoring_job SET trigger_member_id=NULL
+            WHERE trigger_member_id=@member_id AND owner_member_id<>@member_id;
+            DELETE FROM nlp.sci_scoring_job WHERE owner_member_id=@member_id;
             DELETE FROM nlp.sci_link_score WHERE owner_member_id = @member_id
                 OR contact_venture_pk IN (SELECT venture_pk FROM core.venture WHERE owner_member_id = @member_id);
             DELETE FROM nlp.sci_link_score_history WHERE owner_member_id = @member_id

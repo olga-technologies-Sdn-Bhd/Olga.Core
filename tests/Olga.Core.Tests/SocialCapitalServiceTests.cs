@@ -197,14 +197,14 @@ public sealed class SocialCapitalServiceTests
         public Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, IReadOnlyList<ProtectedContactImport> contacts, int retentionDays, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null) => throw new NotSupportedException();
+        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null) => throw new NotSupportedException();
         public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct)
         { Calls.Add(("SciHistory", ownerMemberId, from.ToString("yyyy-MM-dd"))); return Task.FromResult<IReadOnlyList<SciHistoryPoint>>([new(from, 1, 2)]); }
         public Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
         public Task<RelationshipOutcomeResponse> CreateOutcomeAsync(string memberId, RelationshipOutcomeCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<RelationshipOutcomeResponse> DecideOutcomeAsync(string memberId, string outcomeId, RelationshipOutcomeDecisionRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
         public Task RevokeInvitationAsync(string ownerMemberId, string invitationId, CancellationToken ct)
         { Calls.Add(("RevokeInvitation", ownerMemberId, invitationId)); return Task.CompletedTask; }
         public Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct)

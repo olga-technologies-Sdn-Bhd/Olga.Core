@@ -65,8 +65,17 @@ public sealed class PrivacyDeletionTests
             await using (var seed = source.CreateCommand("""
                 INSERT INTO iam.member (member_id, community_id, status) VALUES (@member, 'olga', 'ACTIVE'), (@peer, 'olga', 'ACTIVE');
                 INSERT INTO core.member_profile (member_id, display_name) VALUES (@member, 'Erase my name');
-                INSERT INTO consent.privacy_request (privacy_request_id, member_id, request_type, status, created_at)
-                VALUES (@request, @member, 'DELETE', 'PROCESSING', CURRENT_TIMESTAMP - interval '90 days');
+                INSERT INTO social.connection_request (connection_request_id, sender_member_id, recipient_member_id, status, expires_at, responded_at)
+                VALUES (@request, @member, @peer, 'ACCEPTED', CURRENT_TIMESTAMP + interval '1 hour', CURRENT_TIMESTAMP);
+                INSERT INTO social.connection (connection_id, member_low_id, member_high_id, accepted_request_id)
+                VALUES (@request, LEAST(@member, @peer), GREATEST(@member, @peer), @request);
+                INSERT INTO chat.conversation (conversation_id, connection_id) VALUES (@request, @request);
+                INSERT INTO chat.conversation_participant (conversation_id, member_id, muted_until)
+                VALUES (@request, @member, CURRENT_TIMESTAMP + interval '1 hour'), (@request, @peer, NULL);
+                INSERT INTO consent.privacy_request (privacy_request_id, member_id, community_id, request_type, status, created_at)
+                VALUES (@request, @member, 'olga', 'DELETE', 'PROCESSING', CURRENT_TIMESTAMP - interval '90 days');
+                -- Legacy coverage was unset before alias backfill.
+                UPDATE analytics.member_privacy_state SET legacy_verified_at = NULL WHERE member_id = @member;
                 INSERT INTO analytics.member_pseudonym (member_id, community_id, member_pseudonym, source_code)
                 VALUES (@member, 'olga', @request || @request, 'TEST_KEY_V1'), (@peer, 'olga', @asset || @asset, 'TEST_KEY_V1');
                 INSERT INTO analytics.product_event (product_event_id, event_name, member_pseudonym, community_id, occurred_at)
@@ -143,7 +152,11 @@ public sealed class PrivacyDeletionTests
                     (SELECT attempt_count FROM consent.privacy_request_task WHERE privacy_request_id = @request AND domain_code = 'NLP'),
                     EXISTS (SELECT 1 FROM analytics.product_event WHERE product_event_id = @request),
                     EXISTS (SELECT 1 FROM analytics.product_event WHERE product_event_id = @asset),
-                    (SELECT count(*) FROM ops.outbox_event WHERE aggregate_id = @request AND event_type = 'PrivacyDeletionAttentionRequired.v1')
+                    (SELECT count(*) FROM ops.outbox_event WHERE aggregate_id = @request AND event_type = 'PrivacyDeletionAttentionRequired.v1'),
+                    (SELECT count(*) FROM chat.conversation_participant WHERE conversation_id = @request),
+                    EXISTS (SELECT 1 FROM chat.conversation_participant p JOIN chat.conversation c USING (conversation_id)
+                        WHERE p.conversation_id = @request AND p.member_id = @member AND p.left_at IS NOT NULL
+                          AND p.muted_until IS NULL AND c.status = 'CLOSED')
                 FROM consent.privacy_request r WHERE privacy_request_id = @request
                 """);
             verify.Parameters.AddWithValue("request", requestId);
@@ -159,6 +172,8 @@ public sealed class PrivacyDeletionTests
             Assert.False(result.GetBoolean(6));
             Assert.True(result.GetBoolean(7)); // Another member's analytics is untouched and does not block completion.
             Assert.Equal(1L, result.GetInt64(8));
+            Assert.Equal(2L, result.GetInt64(9));
+            Assert.True(result.GetBoolean(10));
         }
         finally
         {
@@ -180,6 +195,10 @@ public sealed class PrivacyDeletionTests
                     DELETE FROM analytics.member_privacy_state WHERE member_id = @member;
                     DELETE FROM storage.file_asset WHERE file_asset_id = @asset;
                     DELETE FROM core.member_profile WHERE member_id = @member;
+                    DELETE FROM chat.conversation_participant WHERE conversation_id = @request;
+                    DELETE FROM chat.conversation WHERE conversation_id = @request;
+                    DELETE FROM social.connection WHERE connection_id = @request;
+                    DELETE FROM social.connection_request WHERE connection_request_id = @request;
                     DELETE FROM iam.member WHERE member_id = @member;
                     """);
                 cleanup.Parameters.AddWithValue("member", memberId);

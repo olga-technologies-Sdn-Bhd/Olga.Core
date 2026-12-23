@@ -131,6 +131,24 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
     }
 
     [Fact]
+    public async Task Invitation_inbox_preserves_legacy_array_and_accepts_opaque_cursors()
+    {
+        var invitation = new InvitationPreviewResponse("inv_test", "mem_owner", "Owner", null, "OPENED", DateTimeOffset.UtcNow);
+        using var client = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<ISocialCapitalService>();
+            services.AddSingleton<ISocialCapitalService>(new OpenInvitationServiceStub(invitation));
+        })).CreateClient();
+        client.AuthorizeMember();
+        using var legacy = JsonDocument.Parse(await client.GetStringAsync("/v1/me/invitations"));
+        Assert.Equal(JsonValueKind.Array, legacy.RootElement.ValueKind);
+        using var page = JsonDocument.Parse(await client.GetStringAsync("/v1/me/invitations?limit=50"));
+        Assert.Equal("a+b/c=", page.RootElement.GetProperty("next_cursor").GetString());
+        using var next = JsonDocument.Parse(await client.GetStringAsync("/v1/me/invitations?limit=50&cursor=a%2Bb%2Fc%3D"));
+        Assert.Equal("next", next.RootElement.GetProperty("items")[0].GetProperty("invitation_id").GetString());
+    }
+
+    [Fact]
     public async Task Invitation_open_does_not_require_an_idempotency_key_at_runtime()
     {
         var invitation = new InvitationPreviewResponse("inv_test", "mem_owner", "Owner", null, "OPENED", DateTimeOffset.UtcNow);
@@ -321,7 +339,7 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         public Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null) => throw new NotSupportedException();
+        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null) => throw new NotSupportedException();
         public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) => throw new NotSupportedException();
         public Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct) => throw new NotSupportedException();
         public Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
@@ -330,7 +348,11 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
         public Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchDetailResponse> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, InvitationResendRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct) => throw new NotSupportedException();
+        public Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct) =>
+            Task.FromResult(new PendingInvitationPage(
+                [new PendingInvitationResponse(cursor == "a+b/c=" ? "next" : "first", "owner", "Owner", null, null,
+                    DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1))],
+                cursor is null ? "a+b/c=" : null));
         public Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task RevokeInvitationAsync(string ownerMemberId, string invitationId, CancellationToken ct) => throw new NotSupportedException();
         public Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct) => throw new NotSupportedException();

@@ -12,7 +12,11 @@ using Olga.Core.Worker;
 var builder = Host.CreateApplicationBuilder(args);
 var connection = builder.Configuration.GetConnectionString("PostgreSql");
 if (string.IsNullOrWhiteSpace(connection)) throw new InvalidOperationException("ConnectionStrings:PostgreSql is required by the Core worker.");
-builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connection));
+builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection)
+    {
+        MaxPoolSize = builder.Configuration.GetValue<int?>("Database:MaxPoolSize")
+            ?? new NpgsqlConnectionStringBuilder(connection).MaxPoolSize
+    }.ConnectionString));
 builder.Services.AddDbContextPool<CoreDbContext>((services, options) =>
     options.UseOlgaPostgreSql(services.GetRequiredService<NpgsqlDataSource>()));
 builder.Services.AddSingleton<IProfileImageStorage, AzureProfileImageStorage>();

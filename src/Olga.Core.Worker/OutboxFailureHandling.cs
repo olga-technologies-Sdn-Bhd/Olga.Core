@@ -14,6 +14,10 @@ public sealed class OutboxFailureClassifier : IOutboxFailureClassifier
     {
         var failure = exception switch
         {
+            Npgsql.PostgresException db =>
+                Create($"POSTGRES_{db.SqlState}", true, "Database operation failed during event publication."),
+            Npgsql.NpgsqlOperationInProgressException =>
+                Create("DATABASE_COMMAND_BUSY", true, "A previous database command is still running."),
             ServiceBusException { Reason: ServiceBusFailureReason.MessageSizeExceeded } =>
                 Create("PAYLOAD_TOO_LARGE", false, "The broker rejected the event because it exceeds the allowed message size."),
             ServiceBusException { Reason: ServiceBusFailureReason.MessagingEntityNotFound } =>

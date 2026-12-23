@@ -9,7 +9,15 @@ public sealed record SciAdminOverviewResponse(
     long TotalSciCount,
     int PendingApprovalCount,
     int FailedScoringJobCount,
-    DateTimeOffset AsOf);
+    DateTimeOffset AsOf,
+    int PendingScoringJobCount = 0,
+    int AwaitingPublicationCount = 0,
+    long SkippedCandidateCount = 0,
+    int StalledProjectionCount = 0,
+    long EstimatedContributionCount = 0,
+    long ConfirmedContributionCount = 0,
+    long EstimatedMembershipMismatchCount = 0,
+    long MembershipMismatchCount = 0);
 
 public sealed record SciAdminConfigurationResponse(
     string ScoringConfigId,

@@ -104,7 +104,8 @@ public sealed record SciSummaryResponse(
     string? ScoringConfigId,
     DateTimeOffset AsOf,
     SciGoalResponse? Goal,
-    string ETag);
+    string ETag,
+    long? PublishedProjectionVersion = null);
 
 // One point per UTC day that has data: the last snapshot of that day, and today's live summary.
 public sealed record SciHistoryPoint(DateOnly Date, int SciCount, int PotentialCount);
@@ -210,4 +211,5 @@ public sealed record InviteBatchDetailResponse(string BatchId, string? VentureId
 public sealed record InvitationResendRequest(int ExpiresInDays = 14);
 
 public sealed record InvitationPreviewResponse(string InvitationId, string InviterMemberId, string InviterDisplayName, string? VentureName, string Status, DateTimeOffset ExpiresAt);
+public sealed record PendingInvitationPage(IReadOnlyList<PendingInvitationResponse> Items, string? NextCursor);
 public sealed record PendingInvitationResponse(string InvitationId, string InviterMemberId, string InviterDisplayName, string? InviterHeadline, string? VentureName, DateTimeOffset InvitedAt, DateTimeOffset ExpiresAt);

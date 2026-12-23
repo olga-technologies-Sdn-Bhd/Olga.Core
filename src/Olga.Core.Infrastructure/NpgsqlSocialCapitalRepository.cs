@@ -272,32 +272,111 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var transaction = await connection.BeginAuditedTransactionAsync(IsolationLevel.ReadCommitted, ct);
         string invitationId, senderMemberId, linkId;
+        string? resolvedId;
+        bool accepted;
         await using (var read = new NpgsqlCommand($"""
-            SELECT i.invitation_id, i.owner_member_id, l.link_id
+            SELECT i.invitation_id, i.owner_member_id, l.link_id, i.resolved_request_id, i.status
             FROM social.invitation i
             JOIN social.invite_batch b ON b.invite_batch_pk=i.invite_batch_pk
             JOIN social.contact_link l ON l.contact_link_pk=i.contact_link_pk
             WHERE {lookupFilter} AND i.status IN ('APPROVED','OPENED','ACCEPTED')
-              AND i.expires_at>CURRENT_TIMESTAMP AND b.expires_at>CURRENT_TIMESTAMP
+              AND b.status='APPROVED' AND i.expires_at>CURRENT_TIMESTAMP AND b.expires_at>CURRENT_TIMESTAMP
+              AND l.lifecycle_state<>'REMOVED' AND {InvitationPartiesEligible}
               AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id)
-            FOR UPDATE OF i,l
+            FOR UPDATE OF i FOR SHARE OF b
             """, connection, transaction))
         {
             Add(read, "lookup", lookup); Add(read, "recipient_member_id", recipientMemberId);
             await using var reader = await read.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct)) throw new DomainException("INVITATION_NOT_FOUND", 404);
             invitationId=reader.GetString(0); senderMemberId=reader.GetString(1); linkId=reader.GetString(2);
+            resolvedId = reader.IsDBNull(3) ? null : reader.GetString(3);
+            accepted = reader.GetString(4) == "ACCEPTED";
         }
         if (senderMemberId == recipientMemberId) throw new DomainException("INVITATION_SELF_ACCEPT_INVALID", 409);
         var requestId = StableId("ireq", $"{invitationId}:{recipientMemberId}");
-        await using (var request = new NpgsqlCommand("""
-            INSERT INTO social.connection_request (connection_request_id,sender_member_id,recipient_member_id,context_id,status,expires_at)
-            VALUES (@request_id,@sender_member_id,@recipient_member_id,'SCI_INVITATION','PENDING',CURRENT_TIMESTAMP + interval '1 day')
-            ON CONFLICT (connection_request_id) DO NOTHING
+        // Older accepted invitations always used their deterministic request ID.
+        if (accepted)
+        {
+            await transaction.CommitAsync(ct);
+            return new(invitationId, resolvedId ?? requestId, "REQUEST_PENDING", linkId);
+        }
+
+        // Match CoreService.CreateConnectionRequestAsync's ordinal unordered pair lock.
+        // Take the request lock before the contact link, as connection acceptance does.
+        var pair = string.CompareOrdinal(recipientMemberId, senderMemberId) < 0
+            ? $"{recipientMemberId}:{senderMemberId}" : $"{senderMemberId}:{recipientMemberId}";
+        await using (var gate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@key,0))", connection, transaction))
+        {
+            Add(gate, "key", "connection-request:" + pair);
+            await gate.ExecuteNonQueryAsync(ct);
+        }
+        await using (var pending = new NpgsqlCommand("""
+            UPDATE social.connection_request r SET status='EXPIRED',updated_at=CURRENT_TIMESTAMP
+            WHERE r.sender_member_id=@from_id AND r.recipient_member_id=@to_id AND r.status='PENDING'
+              AND (r.expires_at<=CURRENT_TIMESTAMP OR
+                  (r.context_id IS NOT NULL AND r.context_id<>'SCI_INVITATION' AND NOT EXISTS (
+                      SELECT 1 FROM event.event e WHERE e.event_id=r.context_id
+                        AND e.status IN ('ACTIVE','PUBLISHED') AND e.ends_at>CURRENT_TIMESTAMP)));
+            SELECT connection_request_id,sender_member_id
+            FROM social.connection_request
+            WHERE status='PENDING' AND expires_at>CURRENT_TIMESTAMP
+              AND ((sender_member_id=@from_id AND recipient_member_id=@to_id)
+                OR (sender_member_id=@to_id AND recipient_member_id=@from_id))
+            ORDER BY sender_member_id FOR UPDATE
             """, connection, transaction))
-        { Add(request,"request_id",requestId); Add(request,"sender_member_id",recipientMemberId); Add(request,"recipient_member_id",senderMemberId); await request.ExecuteNonQueryAsync(ct); }
+        {
+            Add(pending,"from_id",recipientMemberId); Add(pending,"to_id",senderMemberId);
+            await using var reader = await pending.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                if (reader.GetString(1) != recipientMemberId) throw new DomainException("INCOMING_REQUEST_EXISTS",409);
+                resolvedId = reader.GetString(0);
+            }
+        }
+        await using (var eligible = new NpgsqlCommand("""
+            SELECT l.lifecycle_state FROM social.contact_link l
+            WHERE l.link_id=@link_id AND l.owner_member_id=@to_id
+              AND (l.contact_member_id IS NULL OR l.contact_member_id=@from_id)
+              AND l.lifecycle_state IN ('INVITED','JOINED','REQUEST_PENDING')
+              AND NOT EXISTS (SELECT 1 FROM social.contact_link other_link
+                  WHERE other_link.owner_member_id=@to_id AND other_link.contact_member_id=@from_id
+                    AND other_link.link_id<>l.link_id AND other_link.lifecycle_state<>'REMOVED')
+              AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL AND
+                  ((b.blocker_member_id=@from_id AND b.blocked_member_id=@to_id)
+                  OR (b.blocker_member_id=@to_id AND b.blocked_member_id=@from_id)))
+              AND NOT EXISTS (SELECT 1 FROM social.connection c WHERE
+                  (c.member_low_id=@from_id AND c.member_high_id=@to_id)
+                  OR (c.member_low_id=@to_id AND c.member_high_id=@from_id))
+            FOR UPDATE OF l
+            """, connection, transaction))
+        {
+            Add(eligible,"link_id",linkId); Add(eligible,"from_id",recipientMemberId); Add(eligible,"to_id",senderMemberId);
+            if (await eligible.ExecuteScalarAsync(ct) is null) throw new DomainException("CONNECTION_NOT_ALLOWED",403);
+        }
+
+        // Preserve the original plan, Nearby ID, expiry and single notification.
+        if (resolvedId is not null) requestId = resolvedId;
+        else
+        {
+            await using var request = new NpgsqlCommand("""
+            WITH created AS (
+                INSERT INTO social.connection_request (connection_request_id,sender_member_id,recipient_member_id,context_id,status,expires_at)
+                VALUES (@request_id,@sender_member_id,@recipient_member_id,'SCI_INVITATION','PENDING',CURRENT_TIMESTAMP + interval '1 day')
+                ON CONFLICT (connection_request_id) DO NOTHING
+                RETURNING connection_request_id,sender_member_id,recipient_member_id
+            )
+            INSERT INTO ops.outbox_event(outbox_event_id,aggregate_type,aggregate_id,event_type,payload_json)
+            SELECT gen_random_uuid()::text,'CONNECTION_REQUEST',connection_request_id,'ConnectionRequestCreated.v1',
+                   jsonb_build_object('request_id',connection_request_id,'sender_member_id',sender_member_id,
+                                      'recipient_member_id',recipient_member_id,'context_id','SCI_INVITATION')
+            FROM created
+            """, connection, transaction);
+            Add(request,"request_id",requestId); Add(request,"sender_member_id",recipientMemberId); Add(request,"recipient_member_id",senderMemberId);
+            await request.ExecuteNonQueryAsync(ct);
+        }
         await using (var update = new NpgsqlCommand("""
-            UPDATE social.invitation i SET status='ACCEPTED', accepted_at=COALESCE(i.accepted_at,CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP
+            UPDATE social.invitation i SET status='ACCEPTED', resolved_request_id=@request_id, accepted_at=COALESCE(i.accepted_at,CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP
             FROM social.contact_link l
             WHERE i.invitation_id=@invitation_id AND l.contact_link_pk=i.contact_link_pk
               AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id);
@@ -312,7 +391,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             FROM social.invitation i WHERE i.invitation_id=@invitation_id AND i.contact_link_pk=l.contact_link_pk
               AND l.contact_member_id=@recipient_member_id AND l.lifecycle_state='JOINED';
             """, connection, transaction))
-        { Add(update,"invitation_id",invitationId); Add(update,"recipient_member_id",recipientMemberId); await update.ExecuteNonQueryAsync(ct); }
+        { Add(update,"invitation_id",invitationId); Add(update,"recipient_member_id",recipientMemberId); Add(update,"request_id",requestId); await update.ExecuteNonQueryAsync(ct); }
         await transaction.CommitAsync(ct);
         return new(invitationId,requestId,"REQUEST_PENDING",linkId);
     }
@@ -331,13 +410,14 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
         JOIN social.contact_record r ON r.contact_record_pk=l.contact_record_pk
         WHERE l.owner_member_id=@owner_member_id AND l.lifecycle_state<>'REMOVED' AND r.status='ACTIVE'
           AND (l.lifecycle_state='CONNECTED' OR r.expires_at IS NULL OR r.expires_at>CURRENT_TIMESTAMP)
-          AND NOT EXISTS (SELECT 1 FROM social.sci_contact_projection p WHERE p.contact_link_pk=l.contact_link_pk AND p.owner_member_id=l.owner_member_id)
+          AND NOT EXISTS (SELECT 1 FROM social.sci_contact_projection p WHERE p.contact_link_pk=l.contact_link_pk AND p.owner_member_id=l.owner_member_id
+              AND coalesce(p.freeze_reason,'') NOT IN ('CONTEXT_CHANGED','PROFILE_HIDDEN'))
           AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
               AND ((b.blocker_member_id=l.owner_member_id AND b.blocked_member_id=l.contact_member_id)
                 OR (b.blocker_member_id=l.contact_member_id AND b.blocked_member_id=l.owner_member_id)))
         """;
 
-    public async Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null)
+    public async Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null)
     {
         var (afterScore, afterProjectionId) = DecodeSciCursor(cursor);
         await using var command = dataSource.CreateCommand($"""
@@ -347,6 +427,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
                        frozen_at,freeze_reason,layer_code,layer_ordinal,outcome_points,tie_strength,reason_code,
                        scorer_version,scoring_config_id,score_calculated_at,last_activity_at,projection_version,as_of,row_version
                 FROM social.vw_sci_contact_v2 WHERE owner_member_id=@owner_member_id
+                  AND coalesce(freeze_reason,'') NOT IN ('CONTEXT_CHANGED','PROFILE_HIDDEN')
                 UNION ALL
                 SELECT l.owner_member_id,'scp_'||substr(md5(l.owner_member_id||':'||l.link_id),1,32),l.link_id,l.contact_member_id,
                        r.contact_record_id,r.label_ciphertext,l.lifecycle_state,NULL::smallint,'REPOSITORY',
@@ -372,12 +453,19 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             ) i ON true
             WHERE v.owner_member_id=@owner_member_id
               AND (@band IS NULL OR (v.band=@band AND v.projection_state='ACTIVE'))
+              AND (@contact_member_id IS NULL OR (v.contact_member_id=@contact_member_id
+                  AND v.projection_state='ACTIVE' AND EXISTS (
+                      SELECT 1 FROM social.contact_link l JOIN social.sci_active_connection a
+                          ON a.contact_link_pk=l.contact_link_pk
+                      WHERE l.owner_member_id=@owner_member_id AND l.link_id=v.link_id
+                        AND l.contact_member_id=@contact_member_id)))
               AND (@after_score IS NULL OR (COALESCE(v.match_score,-1), v.projection_id) < (@after_score, @after_projection_id))
             ORDER BY COALESCE(v.match_score,-1) DESC, v.projection_id DESC
             LIMIT @take
             """);
         Add(command, "owner_member_id", ownerMemberId);
         Add(command, "band", band);
+        Add(command, "contact_member_id", contactMemberId);
         command.Parameters.Add("after_score", NpgsqlDbType.Integer).Value = afterScore is null ? DBNull.Value : afterScore.Value;
         Add(command, "after_projection_id", afterProjectionId);
         command.Parameters.AddWithValue("take", limit + 1);
@@ -430,6 +518,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
     public async Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var snapshot = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
         string? goalId = null; int sciCount = 0, goalValue = 0, goalSequence = 0; string? goalOwnerType = null;
         DateTimeOffset? goalTargetAt = null;
         SciSummaryResponse summary;
@@ -440,12 +529,13 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
                    summary.goal_id, summary.goal_value, summary.goal_sequence,
                    summary.goal_source, summary.goal_owner_type, summary.goal_target_at, summary.primary_context_changed_at,
                    COALESCE(state.projection_status,'RECALCULATING'),COALESCE(state.current_projection_version,0),summary.scorer_version,
-                   summary.scoring_config_id,COALESCE(summary.as_of,CURRENT_TIMESTAMP),COALESCE(summary.row_version,0),COALESCE(state.row_version,0),u.total
+                   summary.scoring_config_id,COALESCE(summary.as_of,CURRENT_TIMESTAMP),COALESCE(summary.row_version,0),COALESCE(state.row_version,0),u.total,
+                   CASE WHEN state.published_job_pk IS NOT NULL THEN summary.projection_version END
             FROM (SELECT @owner_member_id AS member_id) owner
             LEFT JOIN social.vw_sci_summary_v2 summary ON summary.owner_member_id=owner.member_id
             LEFT JOIN social.sci_member_state state ON state.owner_member_id=owner.member_id
             CROSS JOIN (SELECT count(*)::int AS total {UnscoredSciLinks}) u
-            """, connection))
+            """, connection, snapshot))
         {
             Add(command, "owner_member_id", ownerMemberId);
             await using var reader = await command.ExecuteReaderAsync(ct);
@@ -458,7 +548,8 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             goalTargetAt = reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14);
             summary = new(sciCount, reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6),
                 reader.GetInt32(7), reader.GetInt32(8), reader.GetString(16), reader.GetInt64(17), NullableString(reader, 18),
-                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}-{reader.GetInt32(23):x}\"");
+                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}-{reader.GetInt32(23):x}\"",
+                reader.IsDBNull(24) ? null : reader.GetInt64(24));
         }
         if (goalId is null) return summary;
         var milestones = new List<SciGoalMilestoneResponse>();
@@ -466,7 +557,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             SELECT m.milestone_percent, m.reached_at
             FROM social.sci_goal_milestone m JOIN social.sci_goal g ON g.sci_goal_pk=m.sci_goal_pk
             WHERE g.goal_id=@goal_id ORDER BY m.milestone_percent
-            """, connection))
+            """, connection, snapshot))
         {
             Add(command, "goal_id", goalId);
             await using var reader = await command.ExecuteReaderAsync(ct);
@@ -566,10 +657,14 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
                    recommendation.rank, recommendation.projection_version, recommendation.generated_at,
                    recommendation.expires_at
             FROM social.sci_reach_out_projection recommendation
-            JOIN social.sci_member_state state ON state.owner_member_id=recommendation.owner_member_id
-              AND state.current_projection_version=recommendation.projection_version
+            JOIN social.sci_summary_projection summary ON summary.owner_member_id=recommendation.owner_member_id
+              AND summary.projection_version=recommendation.projection_version
             JOIN social.contact_link link ON link.contact_link_pk=recommendation.contact_link_pk
-              AND link.owner_member_id=recommendation.owner_member_id
+              AND link.owner_member_id=recommendation.owner_member_id AND link.lifecycle_state='CONNECTED'
+            JOIN social.sci_contact_projection contact ON contact.contact_link_pk=link.contact_link_pk
+              AND contact.owner_member_id=link.owner_member_id AND contact.projection_state='ACTIVE'
+              AND contact.lifecycle_state='CONNECTED' AND contact.projection_version=summary.projection_version
+            JOIN social.sci_active_connection live ON live.contact_link_pk=link.contact_link_pk
             WHERE recommendation.owner_member_id=@owner_member_id
               AND recommendation.status='ACTIVE' AND recommendation.expires_at>CURRENT_TIMESTAMP
               AND (@after_rank=0 OR recommendation.rank>@after_rank)
@@ -884,14 +979,16 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             SELECT inv.invitation_id, inv.owner_member_id, COALESCE(p.display_name, ''), v.name, {EffectiveInvitationStatus("inv")}, inv.effective_expires_at
             FROM (SELECT i.*, b.venture_pk, LEAST(i.expires_at, b.expires_at) AS effective_expires_at
                   FROM social.invitation i JOIN social.invite_batch b ON b.invite_batch_pk=i.invite_batch_pk
-                  WHERE i.token_hash=@token_hash) inv
+                  WHERE i.token_hash=@token_hash AND b.status IN ('APPROVED','EXPIRED')
+                    AND {InvitationPartiesEligible}) inv
             JOIN social.contact_link l ON l.contact_link_pk=inv.contact_link_pk
             LEFT JOIN core.member_profile p ON p.member_id=inv.owner_member_id
             LEFT JOIN core.venture v ON v.venture_pk=inv.venture_pk
-            WHERE inv.status<>'REVOKED' AND (l.contact_member_id IS NULL OR l.contact_member_id=@viewer_member_id OR inv.owner_member_id=@viewer_member_id)
+            WHERE inv.status<>'REVOKED' AND l.lifecycle_state<>'REMOVED'
+              AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id OR inv.owner_member_id=@recipient_member_id)
             """, connection, transaction))
         {
-            Add(read, "token_hash", TokenHash(token)); Add(read, "viewer_member_id", viewerMemberId);
+            Add(read, "token_hash", TokenHash(token)); Add(read, "recipient_member_id", viewerMemberId);
             await using var reader = await read.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct)) throw new DomainException("INVITATION_NOT_FOUND", 404);
             preview = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), NullableString(reader, 3), reader.GetString(4), reader.GetFieldValue<DateTimeOffset>(5));
@@ -911,8 +1008,10 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
         return preview;
     }
 
-    public async Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct)
+    public async Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct)
     {
+        var (after, afterId) = DecodeNotificationCursor(cursor, "INVITATION_CURSOR_INVALID");
+        limit = Math.Clamp(limit, 1, 100);
         await using var command = dataSource.CreateCommand($"""
             SELECT i.invitation_id, i.owner_member_id, COALESCE(p.display_name, ''), p.headline, v.name, i.created_at, LEAST(i.expires_at, b.expires_at)
             FROM social.invitation i
@@ -924,20 +1023,24 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
               AND b.status='APPROVED' AND b.expires_at>CURRENT_TIMESTAMP
               AND i.owner_member_id<>@recipient_member_id
               AND (l.contact_member_id IS NULL OR l.contact_member_id=@recipient_member_id)
+              AND l.lifecycle_state IN ('INVITED','JOINED','REQUEST_PENDING')
               AND {MatchesRecipientIdentity}
-              AND NOT EXISTS (SELECT 1 FROM social.member_block mb WHERE mb.removed_at IS NULL
-                  AND ((mb.blocker_member_id=@recipient_member_id AND mb.blocked_member_id=i.owner_member_id)
-                    OR (mb.blocker_member_id=i.owner_member_id AND mb.blocked_member_id=@recipient_member_id)))
-            ORDER BY i.created_at DESC, i.invitation_pk DESC
-            LIMIT 50
+              AND {InvitationPartiesEligible}
+              AND (@after IS NULL OR (i.created_at,i.invitation_id)<(@after,@after_id))
+            ORDER BY i.created_at DESC,i.invitation_id DESC
+            LIMIT @take
             """);
+        command.Parameters.Add("after", NpgsqlDbType.TimestampTz).Value = after is null ? DBNull.Value : after.Value;
+        Add(command, "after_id", afterId);
+        command.Parameters.AddWithValue("take", limit + 1);
         Add(command, "recipient_member_id", memberId);
         var items = new List<PendingInvitationResponse>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
             items.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), NullableString(reader, 3), NullableString(reader, 4),
                 reader.GetFieldValue<DateTimeOffset>(5), reader.GetFieldValue<DateTimeOffset>(6)));
-        return items;
+        var page = items.Take(limit).ToArray();
+        return new(page, items.Count > limit ? EncodeNotificationCursor(page[^1].InvitedAt, page[^1].InvitationId) : null);
     }
 
     // Revoking again is a no-op, so a retried request succeeds. An accepted invitation has already
@@ -1154,6 +1257,19 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
 
     // The imported contact's phone/email hash equals the recipient's verified identity hash
     // (both come from IIdentityProtector's keyed lookup hash). Expects alias l (contact_link) and @recipient_member_id.
+    // The token and verified-identity inbox must enforce the same account and
+    // block checks. Caller supplies invitation alias i and @recipient_member_id.
+    private const string InvitationPartiesEligible = """
+        EXISTS (SELECT 1 FROM iam.member owner_member
+                JOIN iam.member recipient ON recipient.member_id=@recipient_member_id
+                  AND recipient.community_id=owner_member.community_id
+                WHERE owner_member.member_id=i.owner_member_id AND owner_member.status='ACTIVE'
+                  AND owner_member.deleted_at IS NULL AND recipient.status='ACTIVE' AND recipient.deleted_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM social.member_block mb WHERE mb.removed_at IS NULL
+            AND ((mb.blocker_member_id=@recipient_member_id AND mb.blocked_member_id=i.owner_member_id)
+              OR (mb.blocker_member_id=i.owner_member_id AND mb.blocked_member_id=@recipient_member_id)))
+        """;
+
     private const string MatchesRecipientIdentity = """
         EXISTS (SELECT 1 FROM social.contact_identifier ci
                 JOIN iam.member_identity mi ON mi.provider=ci.identifier_type AND mi.provider_subject_hash=ci.identifier_hash

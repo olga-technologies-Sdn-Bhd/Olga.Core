@@ -30,7 +30,7 @@ public interface ISocialCapitalRepository : IExportContactRepository
     Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -43,7 +43,7 @@ public interface ISocialCapitalRepository : IExportContactRepository
     Task<InviteBatchDetailResponse?> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct);
     Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, int expiresInDays, string idempotencyKey, CancellationToken ct);
     Task<InvitationPreviewResponse> OpenInvitationAsync(string viewerMemberId, string token, CancellationToken ct);
-    Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct);
+    Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct);
     Task RevokeInvitationAsync(string ownerMemberId, string invitationId, CancellationToken ct);
     Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct);
@@ -62,7 +62,7 @@ public interface ISocialCapitalService
     Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -75,7 +75,7 @@ public interface ISocialCapitalService
     Task<InviteBatchDetailResponse> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct);
     Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, InvitationResendRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationPreviewResponse> OpenInvitationAsync(string viewerMemberId, string token, CancellationToken ct);
-    Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct);
+    Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct);
     Task RevokeInvitationAsync(string ownerMemberId, string invitationId, CancellationToken ct);
     Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct);
@@ -181,10 +181,12 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
         return repository.AcceptInvitationAsync(recipientMemberId, token.ToLowerInvariant(), idempotencyKey, ct);
     }
 
-    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null)
+    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null)
     {
         if (limit is < 1 or > 100 || band is not (null or "NETWORK" or "WAITLIST" or "REPOSITORY")) throw new DomainException("SCI_QUERY_INVALID");
-        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct, band);
+        if (contactMemberId is not null && (string.IsNullOrWhiteSpace(contactMemberId) || contactMemberId.Length > 64))
+            throw new DomainException("SCI_QUERY_INVALID");
+        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct, band, contactMemberId);
     }
 
     public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) =>
@@ -277,8 +279,8 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
         return repository.OpenInvitationAsync(viewerMemberId, token.ToLowerInvariant(), ct);
     }
 
-    public Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct) =>
-        repository.ListPendingInvitationsAsync(memberId, ct);
+    public Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct) =>
+        repository.ListPendingInvitationsAsync(memberId, cursor, Math.Clamp(limit, 1, 100), ct);
 
     public Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct)
     {

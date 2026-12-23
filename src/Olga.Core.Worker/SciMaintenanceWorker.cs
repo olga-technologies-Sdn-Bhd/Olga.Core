@@ -1,20 +1,55 @@
 using System.Data;
+using System.Text.Json;
 using Npgsql;
 
 namespace Olga.Core.Worker;
 
 public sealed class SciMaintenanceWorker(
     NpgsqlDataSource dataSource,
+    IServiceScopeFactory scopes,
     TimeProvider timeProvider,
     ILogger<SciMaintenanceWorker> logger) : BackgroundService
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromHours(1);
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await MaintainAsync(stoppingToken);
-        using var timer = new PeriodicTimer(Interval, timeProvider);
-        while (await timer.WaitForNextTickAsync(stoppingToken)) await MaintainAsync(stoppingToken);
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5), timeProvider);
+        var nextMaintenance = DateTimeOffset.MinValue;
+        var nextRecovery = DateTimeOffset.MinValue;
+        do
+        {
+            await ReconcileInvitationsAsync(stoppingToken);
+            var now = timeProvider.GetUtcNow();
+            if (now >= nextRecovery)
+            {
+                nextRecovery = now.AddMinutes(10);
+                try { await RecoverPublicationsAsync(stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                catch (Exception exception) { logger.LogError(exception, "SCI_PUBLICATION_RECOVERY_FAILED"); }
+            }
+            if (now >= nextMaintenance)
+            {
+                nextMaintenance = now.AddHours(1);
+                await MaintainAsync(stoppingToken);
+            }
+        } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    private async Task ReconcileInvitationsAsync(CancellationToken ct)
+    {
+        try
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(ct);
+            await using var transaction = await connection.BeginTransactionAsync(ct);
+            await using var actor = new NpgsqlCommand("SELECT ops.set_audit_context('olga_sci_maintenance')", connection, transaction);
+            await actor.ExecuteNonQueryAsync(ct);
+            await using var command = new NpgsqlCommand("SELECT social.reconcile_pending_invitations(@take)", connection, transaction);
+            command.Parameters.AddWithValue("take", 500);
+            var changed = (int)(await command.ExecuteScalarAsync(ct))!;
+            await transaction.CommitAsync(ct);
+            if (changed > 0) logger.LogInformation("Reconciled {Count} pending SCI links", changed);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception exception) { logger.LogError(exception, "SCI_INVITATION_RECONCILIATION_FAILED"); }
     }
 
     private async Task MaintainAsync(CancellationToken ct)
@@ -32,6 +67,7 @@ public sealed class SciMaintenanceWorker(
             await using (var command = new NpgsqlCommand(MaintenanceSql, connection, transaction))
                 await command.ExecuteNonQueryAsync(ct);
             await transaction.CommitAsync(ct);
+            logger.LogInformation("SCI relationship maintenance completed.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception exception)
@@ -53,11 +89,72 @@ public sealed class SciMaintenanceWorker(
             await using (var command = new NpgsqlCommand(SnapshotSql, connection, transaction))
                 await command.ExecuteNonQueryAsync(ct);
             await transaction.CommitAsync(ct);
+            logger.LogInformation("SCI snapshot completed.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception exception)
         {
             logger.LogError(exception, "SCI snapshot failed; the next hourly pass will retry.");
+        }
+    }
+
+    // Replay the original completion through the same transaction if delivery
+    // stalled. Never reconstruct scores or requeue a scoring job here.
+    public async Task RecoverPublicationsAsync(CancellationToken ct)
+    {
+        await using var command = dataSource.CreateCommand("""
+            WITH latest AS (
+                SELECT DISTINCT ON (j.owner_member_id) j.job_id, j.owner_member_id, j.updated_at, j.sci_scoring_job_pk
+                FROM nlp.sci_scoring_job j
+                JOIN social.sci_member_state s ON s.owner_member_id=j.owner_member_id
+                    AND s.current_projection_version=j.projection_version AND s.primary_venture_pk=j.venture_pk
+                WHERE j.status='SUCCEEDED' AND j.scored_count IS NOT NULL AND j.published_at IS NULL
+                  AND (s.published_job_pk IS NULL OR j.sci_scoring_job_pk>s.published_job_pk)
+                ORDER BY j.owner_member_id, j.sci_scoring_job_pk DESC
+            )
+            SELECT e.outbox_event_id, e.aggregate_id, e.occurred_at, e.payload_json::text, j.job_id, j.sci_scoring_job_pk
+            FROM latest j JOIN ops.outbox_event e ON e.outbox_event_id='sci_done_' || md5(j.job_id)
+                AND e.event_type='SciScoringCompleted.v1' AND e.aggregate_type='SCI_MEMBER'
+                AND e.aggregate_id=j.owner_member_id
+            WHERE j.updated_at < CURRENT_TIMESTAMP - interval '10 minutes'
+              AND j.sci_scoring_job_pk>@after
+            ORDER BY j.sci_scoring_job_pk LIMIT 50
+            """);
+        long after = 0;
+        var cursor = command.Parameters.AddWithValue("after", after);
+        while (!ct.IsCancellationRequested)
+        {
+            cursor.Value = after;
+            var read = 0;
+            var pending = new List<(string EventId, SciScoringCompleted Completion)>();
+            await using (var reader = await command.ExecuteReaderAsync(ct))
+            {
+                while (await reader.ReadAsync(ct))
+                {
+                    // Advance even when the event is invalid or replay fails.
+                    after = reader.GetInt64(5);
+                    read++;
+                    using var json = JsonDocument.Parse(reader.GetString(3));
+                    var envelope = new IntegrationEventEnvelope(reader.GetString(0), SciScoringCompleted.EventType,
+                        "SCI_MEMBER", reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2), json.RootElement);
+                    if (SciScoringCompleted.TryParse(envelope, out var value) && value?.JobId == reader.GetString(4))
+                        pending.Add((envelope.EventId, value!));
+                }
+            }
+            foreach (var (eventId, completion) in pending)
+            {
+                try
+                {
+                    await using var scope = scopes.CreateAsyncScope();
+                    await scope.ServiceProvider.GetRequiredService<SciScoreProjectionHandler>()
+                        .HandleCompletionAsync(eventId, completion, ct);
+                }
+                catch (Exception exception) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogError(exception, "SCI_PUBLICATION_REPLAY_FAILED for {JobId}", completion.JobId);
+                }
+            }
+            if (read < 50) break;
         }
     }
 
@@ -97,7 +194,7 @@ public sealed class SciMaintenanceWorker(
 
     private const string MaintenanceSql = """
         UPDATE social.sci_product_config
-        SET config_json=config_json||'{"layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_PRIMARY_INTENT_MATCH_AT_LEAST_30"}'::jsonb,
+        SET config_json=config_json||'{"layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_NETWORK_INCLUDING_ESTIMATES_AT_LEAST_30"}'::jsonb,
             updated_at=CURRENT_TIMESTAMP
         WHERE product_config_id='SCI_PRODUCT_V1' AND status='ACTIVE'
           AND (config_json->'layer_sizes' IS NULL OR config_json->>'sci_definition' IS NULL);
@@ -217,6 +314,8 @@ public sealed class SciMaintenanceWorker(
           updated_at=CURRENT_TIMESTAMP
         FROM final_rank rank WHERE projection.sci_relationship_projection_pk=rank.sci_relationship_projection_pk;
 
+        SELECT social.reconcile_sci_membership();
+
         UPDATE social.sci_contact_projection contact SET
           layer_code=CASE WHEN contact.counts_in_sci THEN relationship.layer_code END,
           layer_ordinal=CASE WHEN contact.counts_in_sci THEN relationship.layer_ordinal END,
@@ -232,7 +331,7 @@ public sealed class SciMaintenanceWorker(
           sci_count=totals.sci_count,potential_count=totals.potential_count,waitlist_count=totals.waitlist_count,
           repository_count=totals.repository_count,total_contact_count=totals.total_contact_count,core_count=totals.core_count,
           as_of=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
-        FROM (SELECT summary_owner.owner_member_id,
+        FROM (SELECT summary_owner.owner_member_id, summary_owner.row_version AS expected_version,
           count(contact.contact_link_pk) FILTER(WHERE contact.counts_in_sci)::int sci_count,
           count(contact.contact_link_pk) FILTER(WHERE contact.band='NETWORK' AND NOT contact.counts_in_sci)::int potential_count,
           count(contact.contact_link_pk) FILTER(WHERE contact.band='WAITLIST')::int waitlist_count,
@@ -241,6 +340,7 @@ public sealed class SciMaintenanceWorker(
           count(contact.contact_link_pk) FILTER(WHERE contact.layer_ordinal=1)::int core_count
           FROM social.sci_summary_projection summary_owner
           LEFT JOIN social.sci_contact_projection contact ON contact.owner_member_id=summary_owner.owner_member_id AND contact.projection_state='ACTIVE'
-          GROUP BY summary_owner.owner_member_id) totals WHERE summary.owner_member_id=totals.owner_member_id;
+          GROUP BY summary_owner.owner_member_id, summary_owner.row_version) totals
+        WHERE summary.owner_member_id=totals.owner_member_id AND summary.row_version=totals.expected_version;
         """;
 }

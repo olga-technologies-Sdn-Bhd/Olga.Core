@@ -14,7 +14,8 @@ public sealed class ContentScanConsumerWorker(
     private readonly ServiceBusProcessor processor = serviceBus.CreateProcessor(
         configuration["ServiceBus:ContentScanQueueName"]
             ?? throw new InvalidOperationException("ServiceBus:ContentScanQueueName is required."),
-        new ServiceBusProcessorOptions { AutoCompleteMessages = false, MaxConcurrentCalls = 2, PrefetchCount = 4 });
+        new ServiceBusProcessorOptions { AutoCompleteMessages = false, MaxConcurrentCalls = configuration.GetValue<int?>("Database:MaxPoolSize") is <= 8 ? 1 : 2,
+            PrefetchCount = configuration.GetValue<int?>("Database:MaxPoolSize") is <= 8 ? 0 : 4 });
     private readonly ServiceBusSender retrySender = serviceBus.CreateSender(
         configuration["ServiceBus:ContentScanQueueName"]
             ?? throw new InvalidOperationException("ServiceBus:ContentScanQueueName is required."));

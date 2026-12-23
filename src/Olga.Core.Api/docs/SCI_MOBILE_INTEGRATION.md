@@ -189,7 +189,7 @@ GET /v1/sci/summary
 
 Use the response ETag for caching. Important fields:
 
-- `sci_count`: accepted/Connected contacts whose rounded primary-intent score is 30 or above.
+- `sci_count`: active connections in the Network band, including estimated matches of 30 or above.
 - `potential_count`, `waitlist_count`, `repository_count`, `total_contact_count`, `core_count`.
 - `projection_status`: show recalculation state when not `READY`.
 - `projection_version`: use to detect a completed refresh.
@@ -212,6 +212,7 @@ The in-app notification feed includes `SCI_WAITLIST_ENTERED` and `SCI_WAITLIST_E
 
 ```text
 GET /v1/sci/contacts?limit=50&cursor=<opaque_cursor>
+GET /v1/sci/contacts?contact_member_id=<member_id>&limit=1
 ```
 
 Use `band=WAITLIST`, `band=NETWORK` or `band=REPOSITORY` to page active contacts in that band directly. Reset the cursor when the band changes. Omit `band` for the complete contact list, including applicable history.
@@ -224,6 +225,8 @@ Use response flags as the authority:
 - `projection_state`
 - `frozen_at` / `freeze_reason`
 - `layer_code`, `layer_ordinal`, `outcome_points`, `last_activity_at`
+
+The optional `contact_member_id` filter returns only the caller's active connection to that member. Keep discovery relevance separate from SCI. An empty result provides no SCI score.
 
 Supported lifecycle values are `ESTIMATED`, `INVITED`, `JOINED`, `REQUEST_PENDING`, `CONNECTED`, and `REMOVED`. Removed/blocked history may remain visible as frozen history but must not be treated as active.
 
@@ -267,7 +270,7 @@ Idempotency-Key: <new_key>
 
 Only name/label, phone, email, job title, company, industry and city may be collected. Do not collect notes, social profiles, photographs or other fields. Omit `retention_days`; retention is a backend policy, not a mobile choice.
 
-Estimated scores never count in SCI and are capped by the backend at 85. Imported contacts are private to their importer.
+Estimated scores are capped at 85. An active connection with an estimated Network score of at least 30 counts in SCI. Show the estimate label and use the server-provided `counts_in_sci` flag. Imported contacts are private to their importer.
 
 List and delete:
 
@@ -301,9 +304,18 @@ POST /v1/invitations/{invitation_id}/resend
 POST /v1/invitations/{invitation_id}/revoke
 POST /v1/invitations/{token}/open       (no Idempotency-Key required)
 POST /v1/invitations/{token}/accept
-GET  /v1/me/invitations
+GET  /v1/me/invitations?limit=50&cursor={opaque_cursor}
 POST /v1/me/invitations/{invitation_id}/accept
 ```
+
+Omit the cursor on the first page. With a limit or cursor, the response contains
+`items` and an optional `next_cursor`. Send that cursor URL-encoded and unchanged
+until it is absent or null. The limit is 1–100. Calls without query parameters
+retain the original array response of up to 50 invitations for older clients.
+
+Keep the last successful page visible when a refresh fails and offer a retry.
+A pending SCI link can return to `JOINED` after request expiry. A decline stays
+private through the original expiry. The app should use the server lifecycle.
 
 Do not show an accepted member who originally imported them.
 
@@ -525,7 +537,7 @@ Do not hide these gaps with client-only state. Complete the affected screens aft
 ## 12. Mobile acceptance checks
 
 - A returned score of 30 appears in Network and may count only when `counts_in_sci` is true.
-- Estimated score never displays above 85 and never increments SCI.
+- An estimated 53% Network match counts once after connection. An unconnected estimate remains potential. A later confirmed score replaces the estimate.
 - Pending/imported/invited contacts never increment SCI.
 - The second semantic intent change within 24 hours shows the server conflict and preserves the current intent.
 - A one-sided meeting confirmation shows zero points.

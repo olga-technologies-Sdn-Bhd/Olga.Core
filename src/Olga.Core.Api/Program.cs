@@ -199,9 +199,13 @@ var local = string.IsNullOrWhiteSpace(connection);
 if (local) builder.Services.AddDbContextPool<CoreDbContext>(o => o.UseInMemoryDatabase("olga-core-local"));
 else
 {
-    builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(connection!));
-    // Keep the existing Core DbContext retry configuration unchanged; SCI raw SQL shares only the connection string.
-    builder.Services.AddDbContextPool<CoreDbContext>(o => o.UseOlgaPostgreSql(connection!));
+    builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(connection!)
+    {
+        MaxPoolSize = builder.Configuration.GetValue<int?>("Database:MaxPoolSize")
+            ?? new NpgsqlConnectionStringBuilder(connection!).MaxPoolSize
+    }.ConnectionString));
+    builder.Services.AddDbContextPool<CoreDbContext>((services, options) =>
+        options.UseOlgaPostgreSql(services.GetRequiredService<NpgsqlDataSource>(), enableRetryOnFailure: true));
 }
 var identityMasterKey = local
     ? System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)
@@ -278,6 +282,10 @@ builder.Services.AddScoped<IMemberEntraIdentityRepository>(sp => new NpgsqlMembe
 builder.Services.AddScoped<MemberEntraIdentityService>();
 builder.Services.Configure<InviteLinkOptions>(builder.Configuration.GetSection(InviteLinkOptions.SectionName));
 
+builder.Services.AddScoped<ErrorMonitorService>();
+builder.Services.AddHttpClient<IErrorMonitorRepository, AzureErrorMonitorRepository>(client =>
+    client.Timeout = TimeSpan.FromSeconds(12));
+
 var app = builder.Build();
 if (app.Environment.IsProduction()) app.UseMiddleware<AzureIngressHstsMiddleware>();
 app.UseCors(adminCorsPolicy);
@@ -285,6 +293,10 @@ app.Use(async (context, next) =>
 {
     context.Response.Headers["X-Correlation-Id"] = context.TraceIdentifier;
     try { await next(); }
+    catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
+    {
+        if (!context.Response.HasStarted) context.Response.StatusCode = 499;
+    }
     catch (DomainException ex) { await Error(context, ex.StatusCode, ex.Code, details: ex.Details); }
     catch (DbUpdateConcurrencyException) { await Error(context, 409, "RESOURCE_VERSION_CONFLICT"); }
     catch (DbUpdateException ex) when (PostgreSqlConfiguration.IsUniqueViolation(ex)) { await Error(context, 409, "RESOURCE_CONFLICT"); }
@@ -427,8 +439,9 @@ memberV1.MapPost("/invite-batches", async (HttpContext c, InviteBatchCreateReque
 memberV1.MapPost("/invitations/{token}/accept", async (HttpContext c, string token, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.AcceptInvitationAsync(Member(c), token, Idempotency(c), ct)))
     .WithName("AcceptInvitation").WithTags("Social capital").Produces<InvitationAcceptResponse>(200);
-memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, string? band, ISocialCapitalService s, CancellationToken ct) =>
-    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct, band)))
+memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, string? band,
+    [FromQuery(Name = "contact_member_id")] string? contactMemberId, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct, band, contactMemberId)))
     .WithName("GetSocialCapitalIndex").WithTags("Social capital").Produces<SciContactPage>(200);
 memberV1.MapGet("/sci/summary", async (HttpContext c, ISocialCapitalService s, CancellationToken ct) =>
 {
@@ -500,8 +513,12 @@ memberV1.MapPost("/invitations/{token}/open", async (HttpContext c, string token
     Results.Ok(await s.OpenInvitationAsync(Member(c), token, ct)))
     // Only flips APPROVED to OPENED once, so a replay is harmless and needs no Idempotency-Key.
     .WithName("OpenInvitation").WithTags("Social capital").WithMetadata(new NoIdempotencyMetadata()).Produces<InvitationPreviewResponse>(200).Produces<ApiError>(404);
-memberV1.MapGet("/me/invitations", async (HttpContext c, ISocialCapitalService s, CancellationToken ct) =>
-    Results.Ok(await s.ListPendingInvitationsAsync(Member(c), ct)))
+memberV1.MapGet("/me/invitations", async (HttpContext c, string? cursor, int? limit, ISocialCapitalService s, CancellationToken ct) =>
+{
+    var page = await s.ListPendingInvitationsAsync(Member(c), cursor, limit ?? 50, ct);
+    // Keep the array contract for existing app versions.
+    return limit is null && cursor is null ? Results.Ok(page.Items) : Results.Ok(page);
+})
     .WithName("ListPendingInvitations").WithTags("Social capital").Produces<IReadOnlyList<PendingInvitationResponse>>(200);
 memberV1.MapPost("/me/invitations/{invitationId}/accept", async (HttpContext c, string invitationId, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.AcceptPendingInvitationAsync(Member(c), invitationId, Idempotency(c), ct)))
@@ -654,7 +671,8 @@ memberV1.MapGet("/members/{memberId}/profile-picture", async (HttpContext c, str
     return Results.Stream(value.Content, value.ContentType, enableRangeProcessing: true);
 })
     .WithName("GetMemberProfileImage").WithTags("Members").Produces<byte[]>(200, contentType: "image/webp").Produces<ApiError>(404);
-memberV1.MapPost("/me/consents", async (HttpContext c, ConsentRequest body, ICoreService s, CancellationToken ct) => Results.Created("/v1/me/consents", await s.RecordConsentAsync(Member(c), body, ct)))
+memberV1.MapPost("/me/consents", async (HttpContext c, ConsentRequest body, ICoreService s, CancellationToken ct) => Results.Created("/v1/me/consents", await MemberEventWrite(c,
+    "record-consent", "live:" + Member(c), body, 201, member => s.RecordConsentAsync(member, body, ct), ct)))
     .WithName("RecordConsent").WithTags("Members").Produces<ConsentResponse>(201);
 memberV1.MapGet("/consent-policies/{purposeCode}", async (HttpContext c, string purposeCode, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetActiveConsentPolicyAsync(Member(c), purposeCode, ct)))
     .WithName("GetActiveConsentPolicy").WithTags("Members").Produces<ActiveConsentPolicyResponse>(200);
@@ -704,11 +722,51 @@ memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string even
     .WithName("RegisterForEvent").WithTags("Events").Produces<RegistrationResponse>(200);
 memberV1.MapPost("/events/{eventId}/check-in", async (HttpContext c, string eventId, EventCheckInRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.CheckInAsync(Member(c), eventId, body, ct)))
     .WithName("CheckInToEvent").WithTags("Events").Produces<RegistrationResponse>(200).Produces<ApiError>(400).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
-memberV1.MapPost("/events/{eventId}/live-mode", async (HttpContext c, string eventId, LiveModeRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.StartLiveModeAsync(Member(c), eventId, body, ct)))
+memberV1.MapGet("/me/live-status", (HttpContext c, ICoreService s) =>
+{
+    var value = s.LiveStatus(Member(c));
+    c.Response.Headers.CacheControl = "no-store";
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithName("GetLiveStatus").WithTags("Events").Produces<LiveStatusResponse>(200);
+memberV1.MapPut("/me/live-preferences", async (HttpContext c, LivePreferenceUpdate body, ICoreService s, CancellationToken ct) =>
+{
+    var value = await MemberEventWrite(c, "live-preferences", "live:" + Member(c), body, 200,
+        member => s.SetLivePreferenceAsync(member, body, c.Request.Headers.IfMatch.ToString(), ct), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("SetLivePreferences").WithTags("Events").Produces<LiveStatusResponse>(200);
+memberV1.MapPost("/me/share-intent", async (HttpContext c, ShareIntentRequest body, ICoreService s, CancellationToken ct) =>
+{
+    var value = await MemberEventWrite(c, "share-intent", "live:" + Member(c), body, 200,
+        member => s.ShareIntentAsync(member, body, c.Request.Headers.IfMatch.ToString(), ct), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+}).WithMetadata(new IfMatchMetadata()).WithName("ShareIntent").WithTags("Events").Produces<LiveStatusResponse>(200);
+memberV1.MapPost("/events/{eventId}/live-mode", async (HttpContext c, string eventId, LiveModeRequest body, ICoreService s, CancellationToken ct) =>
+{
+    var value = await MemberEventWrite(c, "start-live", "live:" + Member(c), new { eventId, body }, 200,
+        member => s.StartLiveModeAsync(member, eventId, body, ct), ct);
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+})
     .WithName("StartLiveMode").WithTags("Events").Produces<LiveModeResponse>(200);
-memberV1.MapPost("/events/{eventId}/live-mode/extend", async (HttpContext c, string eventId, LiveModeExtendRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.ExtendLiveModeAsync(Member(c), eventId, body, Idempotency(c), ct)))
+memberV1.MapPost("/events/{eventId}/live-mode/extend", async (HttpContext c, string eventId, LiveModeExtendRequest body, ICoreService s, CancellationToken ct) =>
+{
+    var value = await s.ExtendLiveModeAsync(Member(c), eventId, body, Idempotency(c), ct, c.Request.Headers.IfMatch.FirstOrDefault());
+    c.Response.Headers.ETag = value.ETag;
+    return Results.Ok(value);
+})
     .WithName("ExtendLiveMode").WithTags("Events").Produces<LiveModeResponse>(200);
-memberV1.MapDelete("/events/{eventId}/live-mode", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => { await s.StopLiveModeAsync(Member(c), eventId, ct); return Results.NoContent(); })
+memberV1.MapDelete("/events/{eventId}/live-mode", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => {
+    var expected = c.Request.Query["session_id"].FirstOrDefault();
+    await MemberEventWrite(c, "stop-live", "live:" + Member(c), new { eventId, expected }, 204, async member =>
+    {
+        await s.StopLiveModeAsync(member, eventId, ct, expected, c.Request.Headers.IfMatch.FirstOrDefault());
+        return "stopped";
+    }, ct);
+    return Results.NoContent();
+})
     .WithName("StopLiveMode").WithTags("Events").Produces(204);
 memberV1.MapPost("/events/{eventId}/presence", async (HttpContext c, string eventId, PresenceRequest body, ICoreService s, CancellationToken ct) => { await s.RecordPresenceAsync(Member(c), eventId, body, ct); return Results.Accepted(); })
     .WithName("RecordPresence").WithTags("Events").Produces(202);
@@ -759,19 +817,45 @@ memberV1.MapPost("/me/event-invitations/{eventId}/decline", async (HttpContext c
     .WithMetadata(new IfMatchMetadata()).WithName("DeclineHostedEventInvitation").WithTags("Hosted events").Produces<HostedEventInvitationResponse>(200);
 memberV1.MapPost("/connection-requests", async (HttpContext c, ConnectionRequestCreate body, ICoreService s, CancellationToken ct) => Results.Created("/v1/connection-requests", await s.CreateConnectionRequestAsync(Member(c), body, Idempotency(c), ct)))
     .WithName("CreateConnectionRequest").WithTags("Social").Produces<ConnectionRequestResponse>(201);
+memberV1.MapGet("/me/nearby-requests", (HttpContext c, [FromQuery(Name = "request_id")] string[] requestIds,
+    ICoreService s, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    return Results.Ok(s.NearbyDecisions(Member(c), requestIds, ct));
+}).WithName("GetNearbyDecisions").WithTags("Social").Produces<IReadOnlyList<NearbyDecisionResponse>>(200);
+memberV1.MapGet("/connection-requests/{requestId}/nearby-delivery", async (HttpContext c, string requestId,
+    [FromQuery(Name = "nearby_id")] string nearbyId, [FromQuery(Name = "peer_id")] string peerId,
+    string kind, ICoreService s, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    return Results.Ok(new NearbyDeliveryResponse(await s.CanDeliverNearbyAsync(Member(c), requestId, nearbyId, peerId, kind, ct)));
+}).WithName("CheckNearbyDelivery").WithTags("Social").Produces<NearbyDeliveryResponse>(200);
 memberV1.MapPatch("/connection-requests/{requestId}", async (HttpContext c, string requestId, ConnectionDecisionRequest body, ICoreService s, CancellationToken ct) => await s.DecideConnectionRequestAsync(Member(c), requestId, body, Idempotency(c), ct) is { } value ? Results.Ok(value) : Results.NoContent())
     .WithName("DecideConnectionRequest").WithTags("Social").Produces<ConnectionResponse>(200).Produces(204);
 memberV1.MapGet("/events/{eventId}/commits/quota", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetCommitQuotaAsync(Member(c), eventId, ct)))
     .WithName("GetCommitQuota").WithTags("Commits").Produces<CommitQuotaResponse>(200);
 memberV1.MapGet("/events/{eventId}/meeting-spots", async (HttpContext c, string eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetMeetingSpotsAsync(Member(c), eventId, ct)))
     .WithName("ListMeetingSpots").WithTags("Commits").Produces<IReadOnlyList<MeetingSpotResponse>>(200);
-memberV1.MapGet("/me/commits/incoming", async (HttpContext c, [FromQuery(Name = "event_id")] string? eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetIncomingCommitsAsync(Member(c), eventId, ct)))
+memberV1.MapGet("/me/commits/incoming", async (HttpContext c, [FromQuery(Name = "event_id")] string? eventId, string? cursor, ICoreService s, CancellationToken ct) =>
+{
+    var rows = await s.GetIncomingCommitsAsync(Member(c), eventId, ct, cursor);
+    c.Response.Headers.CacheControl = "no-store";
+    if (rows.Count == IncomingCursor.PageSize) c.Response.Headers["X-Next-Cursor"] = IncomingCursor.Encode(rows[^1]);
+    return Results.Ok(rows);
+})
     .WithName("ListIncomingCommits").WithTags("Commits").Produces<IReadOnlyList<IncomingCommitResponse>>(200);
 memberV1.MapPost("/me/commits/incoming/{requestId}/report", async (HttpContext c, string requestId, CommitReportRequest body, ICoreService s, CancellationToken ct) => Results.Created($"/v1/me/commits/incoming/{requestId}/report", await s.ReportIncomingCommitAsync(Member(c), requestId, body, ct)))
     .WithName("ReportIncomingCommitSender").WithTags("Commits").Produces<MemberReportResponse>(201);
 memberV1.MapPost("/me/commits/incoming/{requestId}/block", async (HttpContext c, string requestId, ICoreService s, CancellationToken ct) => { await s.BlockIncomingCommitSenderAsync(Member(c), requestId, ct); return Results.NoContent(); })
     .WithName("BlockIncomingCommitSender").WithTags("Commits").Produces(204);
-memberV1.MapGet("/me/commits/outgoing", async (HttpContext c, [FromQuery(Name = "event_id")] string? eventId, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetOutgoingCommitsAsync(Member(c), eventId, ct)))
+memberV1.MapGet("/me/commits/outgoing", async (HttpContext c, [FromQuery(Name = "event_id")] string? eventId, string? cursor, ICoreService s, CancellationToken ct) =>
+{
+    var rows = await s.GetOutgoingCommitsAsync(Member(c), eventId, ct, cursor);
+    c.Response.Headers.CacheControl = "no-store";
+    if (rows.Count == IncomingCursor.PageSize)
+        c.Response.Headers["X-Next-Cursor"] = IncomingCursor.Encode(rows[^1].CreatedAt, rows[^1].RequestId);
+    return Results.Ok(rows);
+})
     .WithName("ListOutgoingCommits").WithTags("Commits").Produces<IReadOnlyList<OutgoingCommitResponse>>(200);
 memberV1.MapGet("/connections", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetConnectionsAsync(Member(c), ct)))
     .WithName("ListConnections").WithTags("Social").Produces<IReadOnlyList<ConnectionResponse>>(200);
@@ -1308,6 +1392,12 @@ communityAdminV1.MapDelete("/venues/{venueId}/image", async (HttpContext c, stri
 }).WithMetadata(new IfMatchMetadata()).WithName("AdminRemoveVenueImage").WithTags("Admin venues").Produces<VenueImageStatus>(200);
 
 var platformAdminV1 = app.MapGroup("/v1/platform-admin").RequireAuthorization("PlatformAdmin");
+platformAdminV1.MapGet("/errors", async (HttpContext context, ErrorMonitorService monitor,
+    int? minutes, DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct) =>
+{
+    context.Response.Headers.CacheControl = "no-store";
+    return Results.Ok(await monitor.ReadAsync(context.User, minutes, from, to, ct));
+}).WithName("PlatformErrorMonitor").WithTags("Platform operations").Produces<ErrorSnapshot>();
 platformAdminV1.MapPut("/communities/{communityId}", async (HttpContext c, string communityId, AdminCommunityUpdateRequest body,
     CommunityAdminService service, IAdminContextService contexts, IAdminAuditService audit, CancellationToken ct) =>
 {
@@ -1516,6 +1606,13 @@ static long DecodeCursor(string? cursor)
 
 static async Task Error(HttpContext context, int status, string code, Exception? exception = null, bool includeStackTrace = false, object? details = null)
 {
+    if (status == 503 && !context.Response.HasStarted)
+    {
+        context.Response.Headers["Retry-After"] = "2";
+        var route = (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
+        context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Availability")
+            .LogWarning("Service unavailable {Method} {Route} {Code} {TraceId}", context.Request.Method, route, code, context.TraceIdentifier);
+    }
     if (context.Response.HasStarted) return;
     context.Response.StatusCode = status; context.Response.ContentType = "application/problem+json";
     var message = exception?.GetBaseException().Message ?? code switch
