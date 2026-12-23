@@ -427,8 +427,9 @@ memberV1.MapPost("/invite-batches", async (HttpContext c, InviteBatchCreateReque
 memberV1.MapPost("/invitations/{token}/accept", async (HttpContext c, string token, ISocialCapitalService s, CancellationToken ct) =>
     Results.Ok(await s.AcceptInvitationAsync(Member(c), token, Idempotency(c), ct)))
     .WithName("AcceptInvitation").WithTags("Social capital").Produces<InvitationAcceptResponse>(200);
-memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, string? band, ISocialCapitalService s, CancellationToken ct) =>
-    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct, band)))
+memberV1.MapGet("/sci/contacts", async (HttpContext c, string? cursor, int? limit, string? band,
+    [FromQuery(Name = "contact_member_id")] string? contactMemberId, ISocialCapitalService s, CancellationToken ct) =>
+    Results.Ok(await s.GetSciAsync(Member(c), cursor, limit ?? 50, ct, band, contactMemberId)))
     .WithName("GetSocialCapitalIndex").WithTags("Social capital").Produces<SciContactPage>(200);
 memberV1.MapGet("/sci/summary", async (HttpContext c, ISocialCapitalService s, CancellationToken ct) =>
 {

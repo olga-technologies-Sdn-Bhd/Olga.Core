@@ -197,7 +197,7 @@ public sealed class SocialCapitalServiceTests
         public Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, IReadOnlyList<ProtectedContactImport> contacts, int retentionDays, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null) => throw new NotSupportedException();
+        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null) => throw new NotSupportedException();
         public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct)
         { Calls.Add(("SciHistory", ownerMemberId, from.ToString("yyyy-MM-dd"))); return Task.FromResult<IReadOnlyList<SciHistoryPoint>>([new(from, 1, 2)]); }

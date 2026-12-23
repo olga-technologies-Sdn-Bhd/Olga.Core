@@ -331,13 +331,14 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
         JOIN social.contact_record r ON r.contact_record_pk=l.contact_record_pk
         WHERE l.owner_member_id=@owner_member_id AND l.lifecycle_state<>'REMOVED' AND r.status='ACTIVE'
           AND (l.lifecycle_state='CONNECTED' OR r.expires_at IS NULL OR r.expires_at>CURRENT_TIMESTAMP)
-          AND NOT EXISTS (SELECT 1 FROM social.sci_contact_projection p WHERE p.contact_link_pk=l.contact_link_pk AND p.owner_member_id=l.owner_member_id)
+          AND NOT EXISTS (SELECT 1 FROM social.sci_contact_projection p WHERE p.contact_link_pk=l.contact_link_pk AND p.owner_member_id=l.owner_member_id
+              AND coalesce(p.freeze_reason,'') NOT IN ('CONTEXT_CHANGED','PROFILE_HIDDEN'))
           AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
               AND ((b.blocker_member_id=l.owner_member_id AND b.blocked_member_id=l.contact_member_id)
                 OR (b.blocker_member_id=l.contact_member_id AND b.blocked_member_id=l.owner_member_id)))
         """;
 
-    public async Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null)
+    public async Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null)
     {
         var (afterScore, afterProjectionId) = DecodeSciCursor(cursor);
         await using var command = dataSource.CreateCommand($"""
@@ -347,6 +348,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
                        frozen_at,freeze_reason,layer_code,layer_ordinal,outcome_points,tie_strength,reason_code,
                        scorer_version,scoring_config_id,score_calculated_at,last_activity_at,projection_version,as_of,row_version
                 FROM social.vw_sci_contact_v2 WHERE owner_member_id=@owner_member_id
+                  AND coalesce(freeze_reason,'') NOT IN ('CONTEXT_CHANGED','PROFILE_HIDDEN')
                 UNION ALL
                 SELECT l.owner_member_id,'scp_'||substr(md5(l.owner_member_id||':'||l.link_id),1,32),l.link_id,l.contact_member_id,
                        r.contact_record_id,r.label_ciphertext,l.lifecycle_state,NULL::smallint,'REPOSITORY',
@@ -372,12 +374,19 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             ) i ON true
             WHERE v.owner_member_id=@owner_member_id
               AND (@band IS NULL OR (v.band=@band AND v.projection_state='ACTIVE'))
+              AND (@contact_member_id IS NULL OR (v.contact_member_id=@contact_member_id
+                  AND v.projection_state='ACTIVE' AND EXISTS (
+                      SELECT 1 FROM social.contact_link l JOIN social.sci_active_connection a
+                          ON a.contact_link_pk=l.contact_link_pk
+                      WHERE l.owner_member_id=@owner_member_id AND l.link_id=v.link_id
+                        AND l.contact_member_id=@contact_member_id)))
               AND (@after_score IS NULL OR (COALESCE(v.match_score,-1), v.projection_id) < (@after_score, @after_projection_id))
             ORDER BY COALESCE(v.match_score,-1) DESC, v.projection_id DESC
             LIMIT @take
             """);
         Add(command, "owner_member_id", ownerMemberId);
         Add(command, "band", band);
+        Add(command, "contact_member_id", contactMemberId);
         command.Parameters.Add("after_score", NpgsqlDbType.Integer).Value = afterScore is null ? DBNull.Value : afterScore.Value;
         Add(command, "after_projection_id", afterProjectionId);
         command.Parameters.AddWithValue("take", limit + 1);
@@ -576,6 +585,7 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             JOIN social.sci_contact_projection contact ON contact.contact_link_pk=link.contact_link_pk
               AND contact.owner_member_id=link.owner_member_id AND contact.projection_state='ACTIVE'
               AND contact.lifecycle_state='CONNECTED' AND contact.projection_version=summary.projection_version
+            JOIN social.sci_active_connection live ON live.contact_link_pk=link.contact_link_pk
             WHERE recommendation.owner_member_id=@owner_member_id
               AND recommendation.status='ACTIVE' AND recommendation.expires_at>CURRENT_TIMESTAMP
               AND (@after_rank=0 OR recommendation.rank>@after_rank)

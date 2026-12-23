@@ -203,9 +203,18 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
                 WHERE owner_member_id=@owner ORDER BY contact_link_pk FOR UPDATE
                 """;
             await command.ExecuteNonQueryAsync(ct);
-            await ProjectContactsAsync(connection, transaction, completed, scored.Value, ct);
+            // A hard deletion cascades to staged history. Discount only exact
+            // link IDs recorded at scoring time that no longer exist.
             command.CommandText = """
-                UPDATE nlp.sci_scoring_job SET published_at=clock_timestamp(), skipped_links='{}' WHERE job_id=@job_id
+                SELECT count(*)::int
+                FROM nlp.sci_scoring_job j CROSS JOIN LATERAL unnest(j.scored_links) ids(pk)
+                WHERE j.job_id=@job_id AND cardinality(j.scored_links)=j.scored_count
+                  AND NOT EXISTS (SELECT 1 FROM social.contact_link l WHERE l.contact_link_pk=ids.pk)
+                """;
+            var deleted = (int)(await command.ExecuteScalarAsync(ct))!;
+            await ProjectContactsAsync(connection, transaction, completed, scored.Value - deleted, ct);
+            command.CommandText = """
+                UPDATE nlp.sci_scoring_job SET published_at=clock_timestamp(), skipped_links='{}', scored_links='{}' WHERE job_id=@job_id
                 """;
             await command.ExecuteNonQueryAsync(ct);
         }
@@ -304,16 +313,28 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
             """;
         await command.ExecuteNonQueryAsync(ct);
 
-        // A skipped link has no new score. Keep its confirmed score and original
-        // calculation time, and distinguish it from scores computed in this run.
+        // A skipped score only belongs to the venture that produced it.
+        // Freeze obsolete context without changing the stored score or its date.
         command.CommandText = """
             UPDATE social.sci_contact_projection p
+            SET projection_state='FROZEN', frozen_at=clock_timestamp(), freeze_reason='CONTEXT_CHANGED',
+                counts_in_sci=false, counts_in_potential=false, as_of=clock_timestamp(), updated_at=clock_timestamp()
+            WHERE p.owner_member_id=@owner_member_id AND p.projection_state='ACTIVE'
+              AND p.primary_venture_pk IS DISTINCT FROM @venture_pk;
+
+            UPDATE social.sci_contact_projection p
             SET projection_version=s.current_projection_version, reason_code='RETAINED_PENDING_INPUT',
-                as_of=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+                as_of=clock_timestamp(), updated_at=clock_timestamp()
             FROM social.sci_member_state s JOIN nlp.sci_scoring_job j ON j.owner_member_id=s.owner_member_id
             WHERE p.owner_member_id=@owner_member_id AND s.owner_member_id=p.owner_member_id
-              AND j.job_id=@cause_event_id AND p.contact_link_pk=ANY(j.skipped_links)
-              AND p.projection_state='ACTIVE' AND p.projection_version <= s.current_projection_version
+              AND j.job_id=@cause_event_id AND p.primary_venture_pk=s.primary_venture_pk
+              AND (p.contact_link_pk=ANY(j.skipped_links) OR (NOT p.is_estimated AND EXISTS (
+                  SELECT 1 FROM nlp.sci_link_score_history h
+                  WHERE h.cause_event_id=j.job_id AND h.contact_link_pk=p.contact_link_pk AND h.is_estimated
+                    AND NOT h.promoted_to_current)))
+              AND p.projection_state='ACTIVE' AND p.projection_version <= s.current_projection_version;
+
+            SELECT social.reconcile_sci_membership(@owner_member_id);
             """;
         await command.ExecuteNonQueryAsync(ct);
 
@@ -353,6 +374,9 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
                        CASE WHEN cr.status<>'ACTIVE' OR (l.lifecycle_state<>'CONNECTED' AND cr.expires_at<=CURRENT_TIMESTAMP)
                             THEN 'REMOVED' ELSE l.lifecycle_state END AS lifecycle_state,
                        i.match_score, i.band, i.is_estimated, i.scored_at, i.event_id,
+                       (NOT i.is_estimated OR l.contact_member_id IS NULL OR EXISTS (
+                           SELECT 1 FROM social.sci_visible_profile_link v WHERE v.contact_link_pk=l.contact_link_pk
+                       )) AS input_visible,
                        COALESCE(r.rolling_points,0) AS rolling_points, COALESCE(r.tie_strength,0) AS tie_strength,
                        r.layer_code, r.layer_ordinal, r.last_activity_at,
                        EXISTS (
@@ -360,9 +384,13 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
                            WHERE b.removed_at IS NULL AND l.contact_member_id IS NOT NULL
                              AND ((b.blocker_member_id=l.owner_member_id AND b.blocked_member_id=l.contact_member_id)
                                OR (b.blocker_member_id=l.contact_member_id AND b.blocked_member_id=l.owner_member_id))
-                       ) AS is_blocked, state.current_projection_version
+                       ) AS is_blocked, state.current_projection_version,
+                       (active.contact_link_pk IS NOT NULL AND i.band='NETWORK'
+                           AND (NOT i.is_estimated OR i.match_score>=30)) AS contributes
                 FROM incoming i JOIN social.contact_link l ON l.contact_link_pk=i.contact_link_pk
                 JOIN social.contact_record cr ON cr.contact_record_pk=l.contact_record_pk CROSS JOIN state
+                LEFT JOIN social.sci_active_connection active
+                  ON active.contact_link_pk=l.contact_link_pk AND active.owner_member_id=l.owner_member_id
                 LEFT JOIN social.sci_relationship_projection r
                   ON r.owner_member_id=l.owner_member_id AND r.contact_link_pk=l.contact_link_pk
                 WHERE l.owner_member_id=@owner_member_id
@@ -379,18 +407,18 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
                     score_calculated_at, last_activity_at, as_of)
                 SELECT 'scp_' || substr(md5(@owner_member_id || ':' || s.link_id),1,32), @owner_member_id,
                        s.contact_link_pk, @venture_pk, s.lifecycle_state, s.match_score, s.band, s.is_estimated,
-                       s.lifecycle_state='CONNECTED' AND s.band='NETWORK' AND NOT s.is_estimated,
+                       s.contributes,
                        s.lifecycle_state<>'CONNECTED' AND s.band='NETWORK',
                        'ACTIVE', NULL, NULL,
-                       CASE WHEN s.rolling_points>0 AND s.lifecycle_state='CONNECTED' AND s.band='NETWORK' AND NOT s.is_estimated AND NOT s.is_blocked THEN s.layer_code END,
-                       CASE WHEN s.rolling_points>0 AND s.lifecycle_state='CONNECTED' AND s.band='NETWORK' AND NOT s.is_estimated AND NOT s.is_blocked THEN s.layer_ordinal END,
+                       CASE WHEN s.rolling_points>0 AND s.contributes THEN s.layer_code END,
+                       CASE WHEN s.rolling_points>0 AND s.contributes THEN s.layer_ordinal END,
                        s.rolling_points, s.tie_strength,
                        CASE WHEN s.is_estimated THEN 'GENERAL_PROFILE_MATCH' ELSE 'PRIMARY_INTENT_MATCH' END,
                        @scorer_version, @scoring_config_id, s.current_projection_version,
                        s.scored_at, s.last_activity_at, CURRENT_TIMESTAMP
                 FROM source s
                 -- A removal or block after scoring owns its frozen history.
-                WHERE s.lifecycle_state <> 'REMOVED' AND NOT s.is_blocked
+                WHERE s.lifecycle_state <> 'REMOVED' AND NOT s.is_blocked AND s.input_visible
                 ON CONFLICT (owner_member_id, contact_link_pk) DO UPDATE SET
                     primary_venture_pk=EXCLUDED.primary_venture_pk, lifecycle_state=EXCLUDED.lifecycle_state,
                     match_score=EXCLUDED.match_score, band=EXCLUDED.band, is_estimated=EXCLUDED.is_estimated,
@@ -533,7 +561,7 @@ public sealed class SciScoreProjectionHandler(CoreDbContext db)
                 JOIN social.contact_link link ON link.contact_link_pk=contact.contact_link_pk
                 WHERE contact.owner_member_id=@owner_member_id
                   AND contact.projection_state='ACTIVE' AND contact.lifecycle_state='CONNECTED'
-                  AND link.lifecycle_state='CONNECTED'
+                  AND EXISTS (SELECT 1 FROM social.sci_active_connection live WHERE live.contact_link_pk=link.contact_link_pk)
                   AND contact.match_score >= state.reach_out_threshold
                   AND link.contact_member_id IS NOT NULL
             )

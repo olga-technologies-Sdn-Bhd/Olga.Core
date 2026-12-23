@@ -56,7 +56,9 @@ internal static class PrivacyDeletionSql
             WHERE member_id = @member_id;
             UPDATE nlp.venture_intent_set SET raw_text = '[deleted]', structured_intent_json = '{}'::jsonb,
                 status = 'EXPIRED', valid_until = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE owner_member_id = @member_id;
-            DELETE FROM nlp.sci_scoring_job WHERE owner_member_id = @member_id OR trigger_member_id = @member_id;
+            UPDATE nlp.sci_scoring_job SET trigger_member_id=NULL
+            WHERE trigger_member_id=@member_id AND owner_member_id<>@member_id;
+            DELETE FROM nlp.sci_scoring_job WHERE owner_member_id=@member_id;
             DELETE FROM nlp.sci_link_score WHERE owner_member_id = @member_id
                 OR contact_venture_pk IN (SELECT venture_pk FROM core.venture WHERE owner_member_id = @member_id);
             DELETE FROM nlp.sci_link_score_history WHERE owner_member_id = @member_id

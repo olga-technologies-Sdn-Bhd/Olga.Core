@@ -27,14 +27,21 @@ public sealed class NpgsqlSciAdminRepository(NpgsqlDataSource dataSource) : ISci
               awaiting_publication,
               (SELECT COALESCE(sum(skipped_count),0) FROM nlp.sci_scoring_job
                  WHERE published_at >= CURRENT_TIMESTAMP - interval '24 hours'),
-              stalled
+              stalled, contributions.estimated, contributions.confirmed, estimate_mismatches, membership_mismatches
             FROM nlp.sci_publication_health
+            CROSS JOIN (
+                SELECT count(*) FILTER (WHERE is_estimated) AS estimated,
+                       count(*) FILTER (WHERE NOT is_estimated) AS confirmed
+                FROM social.sci_contact_projection
+                WHERE projection_state='ACTIVE' AND counts_in_sci
+            ) contributions
             """);
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
         return new(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt64(3),
             reader.GetInt32(4), reader.GetInt32(5), reader.GetFieldValue<DateTimeOffset>(6),
-            reader.GetInt32(7), reader.GetInt32(8), reader.GetInt64(9), reader.GetInt32(10));
+            reader.GetInt32(7), reader.GetInt32(8), reader.GetInt64(9), reader.GetInt32(10),
+            reader.GetInt64(11), reader.GetInt64(12), reader.GetInt64(13), reader.GetInt64(14));
     }
 
     public async Task<SciAdminConfigurationResponse> GetConfigurationAsync(CancellationToken ct)

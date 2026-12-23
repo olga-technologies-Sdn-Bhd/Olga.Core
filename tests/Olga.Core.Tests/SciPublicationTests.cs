@@ -20,7 +20,15 @@ public sealed class SciPublicationTests
         Assert.True(await guard.ExecuteScalarAsync() is string name && name.EndsWith("_test", StringComparison.Ordinal));
         var owner = $"mem_{Guid.NewGuid():N}";
         await using var setup = source.CreateCommand("""
-            INSERT INTO iam.member(member_id,community_id) VALUES (@owner,'olga');
+            INSERT INTO iam.member(member_id,community_id,status)
+            VALUES (@owner,'olga','ACTIVE'),(@owner || '_peer','olga','ACTIVE');
+            INSERT INTO core.member_profile(member_id,display_name,headline,profile_status,visibility)
+            VALUES (@owner || '_peer','SCI peer','Testing','ACTIVE','MEMBERS');
+            INSERT INTO social.connection_request(connection_request_id,sender_member_id,recipient_member_id,
+                status,expires_at,responded_at)
+            VALUES (@owner,@owner,@owner || '_peer','ACCEPTED',now()+interval '1 day',now());
+            INSERT INTO social.connection(connection_id,member_low_id,member_high_id,accepted_request_id)
+            VALUES (@owner,least(@owner,@owner || '_peer'),greatest(@owner,@owner || '_peer'),@owner);
             INSERT INTO core.venture(venture_id,owner_member_id,name) VALUES (@owner,@owner,'SCI test');
             INSERT INTO nlp.venture_intent_set(intent_set_id,venture_pk,owner_member_id,intent_version,raw_text,
                 structured_intent_json,valid_until,status,tag_fingerprint,previewed_at)
@@ -32,8 +40,10 @@ public sealed class SciPublicationTests
             FROM nlp.venture_intent_set WHERE intent_set_id=@owner;
             INSERT INTO social.contact_record(contact_record_id,owner_member_id,label_ciphertext,source_type,expires_at)
             VALUES (@owner,@owner,decode('01','hex'),'MANUAL',now()+interval '1 day');
-            INSERT INTO social.contact_link(link_id,owner_member_id,contact_record_pk)
-            SELECT @owner,@owner,contact_record_pk FROM social.contact_record WHERE contact_record_id=@owner;
+            INSERT INTO social.contact_link(link_id,owner_member_id,contact_record_pk,contact_member_id,
+                connection_id,lifecycle_state,consent_at)
+            SELECT @owner,@owner,contact_record_pk,@owner || '_peer',@owner,'CONNECTED',now()
+            FROM social.contact_record WHERE contact_record_id=@owner;
             INSERT INTO nlp.sci_scoring_job(job_id,owner_member_id,venture_pk,trigger_type,dedupe_key,status,processed_count,scored_count)
             SELECT @owner || n::text,@owner,venture_pk,'OWNER_INTENT_READY',@owner || n::text,'SUCCEEDED',
                    CASE WHEN n=3 THEN 2 ELSE 1 END,CASE WHEN n=3 THEN 2 ELSE 1 END
@@ -51,7 +61,7 @@ public sealed class SciPublicationTests
             CROSS JOIN nlp.sci_scoring_config c
             CROSS JOIN LATERAL nlp.apply_sci_link_score_v2(j.job_id,l.contact_link_pk,j.venture_pk,
                 s.primary_intent_set_pk,NULL::bigint,c.scoring_config_id,
-                CASE WHEN j.job_id=@owner || '2' THEN 1.0 ELSE 0.0 END,0.5,c.estimated_recency,true,
+                CASE WHEN j.job_id=@owner || '2' THEN 0.55 ELSE 0.0 END,0.5,c.estimated_recency,true,
                 '{}'::jsonb,'test','test',c.scorer_version,j.job_id,now(),false) result
             WHERE j.owner_member_id=@owner AND c.scoring_config_id='SCI_GLOBAL_V2' AND NOT result.promoted
             """);
@@ -61,18 +71,18 @@ public sealed class SciPublicationTests
         before.Parameters.AddWithValue("owner", owner);
         Assert.Equal(0L, Assert.IsType<long>(await before.ExecuteScalarAsync()));
         var options = new DbContextOptionsBuilder<CoreDbContext>().UseNpgsql(source).Options;
-        async Task Deliver(int job, string delivery)
+        async Task Deliver(int job, string delivery, int processed = 1)
         {
             await using var db = new CoreDbContext(options);
             await new SciScoreProjectionHandler(db).HandleCompletionAsync(owner + delivery,
-                Completed with { JobId = owner + job, OwnerMemberId = owner, VenturePk = venture, ProcessedCount = job == 3 ? 2 : 1 },
+                Completed with { JobId = owner + job, OwnerMemberId = owner, VenturePk = venture, ProcessedCount = processed },
                 CancellationToken.None);
         }
 
         await Task.WhenAll(Deliver(2, "a"), Deliver(2, "b"));
         await Deliver(1, "late");
         await Deliver(2, "a");
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Deliver(3, "incomplete"));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => Deliver(3, "incomplete", 2));
         Assert.Equal("SCI_PUBLICATION_HISTORY_MISMATCH", error.Message);
         await using var verify = source.CreateCommand("""
             SELECT s.projection_status='READY' AND j.job_id=@owner || '2' AND j.published_at IS NOT NULL
@@ -81,7 +91,10 @@ public sealed class SciPublicationTests
                   JOIN nlp.sci_link_score c ON c.contact_link_pk=h.contact_link_pk AND c.cause_event_id=h.cause_event_id
                   JOIN social.sci_contact_projection p ON p.contact_link_pk=h.contact_link_pk
                   WHERE h.cause_event_id=j.job_id AND h.promoted_to_current AND c.match_score=h.match_score
-                    AND p.match_score=h.match_score AND p.band=h.band)
+                    AND p.match_score=h.match_score AND p.band=h.band AND p.is_estimated AND p.counts_in_sci
+                    AND p.match_score=53)
+              AND EXISTS (SELECT 1 FROM social.sci_summary_projection WHERE owner_member_id=@owner
+                  AND sci_count=1 AND potential_count=0 AND total_contact_count=1)
               AND (SELECT count(*) FROM ops.sync_change WHERE member_scope_id=@owner AND resource_type='SCI_EVENT')=1
               AND (SELECT count(*) FROM nlp.sci_scoring_job WHERE owner_member_id=@owner AND published_at IS NOT NULL)=1
             FROM social.sci_member_state s JOIN nlp.sci_scoring_job j ON j.sci_scoring_job_pk=s.published_job_pk
@@ -89,6 +102,117 @@ public sealed class SciPublicationTests
             """);
         verify.Parameters.AddWithValue("owner", owner);
         Assert.True(await verify.ExecuteScalarAsync() is true);
+
+        // Reproduce a pre-upgrade 53% estimate and exercise the actual migration
+        // function twice. Keep all synthetic variations in a rolled-back transaction.
+        await using var connection = await source.OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var check = new NpgsqlCommand("", connection, transaction);
+        check.Parameters.AddWithValue("owner", owner);
+        async Task Execute(string sql)
+        {
+            check.CommandText = sql;
+            await check.ExecuteNonQueryAsync();
+        }
+        async Task AssertMembership(int score, bool counted, int potential = 0)
+        {
+            check.CommandText = """
+                SELECT p.match_score,p.counts_in_sci,s.sci_count,s.potential_count,
+                       p.score_calculated_at=h.scored_at AND c.match_score=53 AND h.match_score=53
+                FROM social.sci_contact_projection p
+                JOIN social.sci_summary_projection s ON s.owner_member_id=p.owner_member_id
+                JOIN nlp.sci_link_score c ON c.contact_link_pk=p.contact_link_pk
+                JOIN nlp.sci_link_score_history h ON h.cause_event_id=c.cause_event_id AND h.contact_link_pk=c.contact_link_pk
+                WHERE p.owner_member_id=@owner
+                """;
+            await using var row = await check.ExecuteReaderAsync();
+            Assert.True(await row.ReadAsync());
+            Assert.Equal(score, (int)row.GetInt16(0));
+            Assert.Equal(counted, row.GetBoolean(1));
+            Assert.Equal(counted ? 1 : 0, row.GetInt32(2));
+            Assert.Equal(potential, row.GetInt32(3));
+            Assert.True(row.GetBoolean(4));
+        }
+        const string repair = "SELECT social.reconcile_sci_estimates()";
+        await Execute("""
+            UPDATE social.sci_contact_projection SET counts_in_sci=false WHERE owner_member_id=@owner;
+            UPDATE social.sci_summary_projection SET sci_count=0,potential_count=1 WHERE owner_member_id=@owner;
+            """);
+        await Execute(repair);
+        await AssertMembership(53, true);
+        check.CommandText = "SELECT row_version FROM social.sci_contact_projection WHERE owner_member_id=@owner";
+        var version = await check.ExecuteScalarAsync();
+        await Execute(repair);
+        check.CommandText = "SELECT row_version FROM social.sci_contact_projection WHERE owner_member_id=@owner";
+        Assert.Equal(version, await check.ExecuteScalarAsync());
+        await Execute("UPDATE social.sci_summary_projection SET sci_count=0,potential_count=1 WHERE owner_member_id=@owner");
+        await Execute(repair);
+        await AssertMembership(53, true);
+        await transaction.SaveAsync("before_context_change");
+        await Execute("""
+            INSERT INTO core.venture(venture_id,owner_member_id,name) VALUES (@owner || '_old',@owner,'Previous business');
+            UPDATE social.sci_contact_projection SET primary_venture_pk=(
+                SELECT venture_pk FROM core.venture WHERE venture_id=@owner || '_old'
+            ) WHERE owner_member_id=@owner;
+            """);
+        await Execute(repair);
+        await AssertMembership(53, false);
+        check.CommandText = "SELECT freeze_reason='CONTEXT_CHANGED' FROM social.sci_contact_projection WHERE owner_member_id=@owner";
+        Assert.True(await check.ExecuteScalarAsync() is true);
+        await transaction.RollbackAsync("before_context_change");
+        await transaction.SaveAsync("before_hidden");
+        await Execute("UPDATE core.member_profile SET visibility='HIDDEN' WHERE member_id=@owner || '_peer'");
+        await AssertMembership(53, false);
+        await transaction.RollbackAsync("before_hidden");
+        await transaction.SaveAsync("before_block");
+        await Execute("""
+            UPDATE social.sci_contact_projection SET layer_code='STRATEGIC_PARTNERS',layer_ordinal=1,outcome_points=1
+            WHERE owner_member_id=@owner
+            """);
+        await Execute("INSERT INTO social.member_block(blocker_member_id,blocked_member_id) VALUES (@owner || '_peer',@owner)");
+        await Execute(repair);
+        await AssertMembership(53, false);
+        check.CommandText = "SELECT layer_code IS NULL AND layer_ordinal IS NULL FROM social.sci_contact_projection WHERE owner_member_id=@owner";
+        Assert.True(await check.ExecuteScalarAsync() is true);
+        await transaction.RollbackAsync("before_block");
+        await transaction.SaveAsync("before_confirmation");
+        await Execute("UPDATE social.sci_contact_projection SET is_estimated=false,counts_in_sci=false WHERE owner_member_id=@owner");
+        await Execute(repair);
+        await AssertMembership(53, true);
+        await transaction.RollbackAsync("before_confirmation");
+        await Execute("UPDATE social.sci_contact_projection SET counts_in_sci=false,match_score=30 WHERE owner_member_id=@owner");
+        await Execute(repair);
+        await AssertMembership(30, true);
+        await Execute("UPDATE social.connection SET status='DISCONNECTED',disconnected_at=now() WHERE connection_id=@owner");
+        await Execute(repair);
+        await AssertMembership(30, false, potential: 1);
+        await Execute("""
+            UPDATE social.connection SET status='ACTIVE',disconnected_at=NULL WHERE connection_id=@owner;
+            UPDATE social.sci_contact_projection SET match_score=29,band='WAITLIST' WHERE owner_member_id=@owner;
+            UPDATE social.sci_summary_projection SET potential_count=0,waitlist_count=1 WHERE owner_member_id=@owner;
+            """);
+        await Execute(repair);
+        await AssertMembership(29, false);
+        await transaction.RollbackAsync();
+
+        // An actual cascade removes the staged history. Only the recorded missing
+        // link may be discounted, unlike the incomplete job above.
+        await using var remove = source.CreateCommand("""
+            UPDATE nlp.sci_scoring_job SET processed_count=1,scored_count=1,
+                scored_links=ARRAY(SELECT contact_link_pk FROM social.contact_link WHERE owner_member_id=@owner)
+            WHERE job_id=@owner || '3';
+            DELETE FROM social.contact_record WHERE owner_member_id=@owner;
+            SELECT sci_count=0 AND total_contact_count=0 FROM social.sci_summary_projection WHERE owner_member_id=@owner
+            """);
+        remove.Parameters.AddWithValue("owner", owner);
+        Assert.True(await remove.ExecuteScalarAsync() is true);
+        await Deliver(3, "after_delete");
+        await using var published = source.CreateCommand("""
+            SELECT published_at IS NOT NULL AND cardinality(scored_links)=0
+            FROM nlp.sci_scoring_job WHERE job_id=@owner || '3'
+            """);
+        published.Parameters.AddWithValue("owner", owner);
+        Assert.True(await published.ExecuteScalarAsync() is true);
     }
 
     [Theory]

@@ -30,7 +30,7 @@ public interface ISocialCapitalRepository : IExportContactRepository
     Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -62,7 +62,7 @@ public interface ISocialCapitalService
     Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -181,10 +181,12 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
         return repository.AcceptInvitationAsync(recipientMemberId, token.ToLowerInvariant(), idempotencyKey, ct);
     }
 
-    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null)
+    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null)
     {
         if (limit is < 1 or > 100 || band is not (null or "NETWORK" or "WAITLIST" or "REPOSITORY")) throw new DomainException("SCI_QUERY_INVALID");
-        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct, band);
+        if (contactMemberId is not null && (string.IsNullOrWhiteSpace(contactMemberId) || contactMemberId.Length > 64))
+            throw new DomainException("SCI_QUERY_INVALID");
+        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct, band, contactMemberId);
     }
 
     public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) =>

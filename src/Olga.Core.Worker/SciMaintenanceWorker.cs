@@ -81,7 +81,7 @@ public sealed class SciMaintenanceWorker(
     {
         await using var command = dataSource.CreateCommand("""
             WITH latest AS (
-                SELECT DISTINCT ON (j.owner_member_id) j.job_id, j.owner_member_id, j.updated_at
+                SELECT DISTINCT ON (j.owner_member_id) j.job_id, j.owner_member_id, j.updated_at, j.sci_scoring_job_pk
                 FROM nlp.sci_scoring_job j
                 JOIN social.sci_member_state s ON s.owner_member_id=j.owner_member_id
                     AND s.current_projection_version=j.projection_version AND s.primary_venture_pk=j.venture_pk
@@ -89,37 +89,49 @@ public sealed class SciMaintenanceWorker(
                   AND (s.published_job_pk IS NULL OR j.sci_scoring_job_pk>s.published_job_pk)
                 ORDER BY j.owner_member_id, j.sci_scoring_job_pk DESC
             )
-            SELECT e.outbox_event_id, e.aggregate_id, e.occurred_at, e.payload_json::text, j.job_id
+            SELECT e.outbox_event_id, e.aggregate_id, e.occurred_at, e.payload_json::text, j.job_id, j.sci_scoring_job_pk
             FROM latest j JOIN ops.outbox_event e ON e.outbox_event_id='sci_done_' || md5(j.job_id)
                 AND e.event_type='SciScoringCompleted.v1' AND e.aggregate_type='SCI_MEMBER'
                 AND e.aggregate_id=j.owner_member_id
             WHERE j.updated_at < CURRENT_TIMESTAMP - interval '10 minutes'
-            ORDER BY j.updated_at LIMIT 50
+              AND j.sci_scoring_job_pk>@after
+            ORDER BY j.sci_scoring_job_pk LIMIT 50
             """);
-        var pending = new List<(string EventId, SciScoringCompleted Completion)>();
-        await using (var reader = await command.ExecuteReaderAsync(ct))
+        long after = 0;
+        var cursor = command.Parameters.AddWithValue("after", after);
+        while (!ct.IsCancellationRequested)
         {
-            while (await reader.ReadAsync(ct))
+            cursor.Value = after;
+            var read = 0;
+            var pending = new List<(string EventId, SciScoringCompleted Completion)>();
+            await using (var reader = await command.ExecuteReaderAsync(ct))
             {
-                using var json = JsonDocument.Parse(reader.GetString(3));
-                var envelope = new IntegrationEventEnvelope(reader.GetString(0), SciScoringCompleted.EventType,
-                    "SCI_MEMBER", reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2), json.RootElement);
-                if (SciScoringCompleted.TryParse(envelope, out var value) && value?.JobId == reader.GetString(4))
-                    pending.Add((envelope.EventId, value!));
+                while (await reader.ReadAsync(ct))
+                {
+                    // Advance even when the event is invalid or replay fails.
+                    after = reader.GetInt64(5);
+                    read++;
+                    using var json = JsonDocument.Parse(reader.GetString(3));
+                    var envelope = new IntegrationEventEnvelope(reader.GetString(0), SciScoringCompleted.EventType,
+                        "SCI_MEMBER", reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2), json.RootElement);
+                    if (SciScoringCompleted.TryParse(envelope, out var value) && value?.JobId == reader.GetString(4))
+                        pending.Add((envelope.EventId, value!));
+                }
             }
-        }
-        foreach (var (eventId, completion) in pending)
-        {
-            try
+            foreach (var (eventId, completion) in pending)
             {
-                await using var scope = scopes.CreateAsyncScope();
-                await scope.ServiceProvider.GetRequiredService<SciScoreProjectionHandler>()
-                    .HandleCompletionAsync(eventId, completion, ct);
+                try
+                {
+                    await using var scope = scopes.CreateAsyncScope();
+                    await scope.ServiceProvider.GetRequiredService<SciScoreProjectionHandler>()
+                        .HandleCompletionAsync(eventId, completion, ct);
+                }
+                catch (Exception exception) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogError(exception, "SCI_PUBLICATION_REPLAY_FAILED for {JobId}", completion.JobId);
+                }
             }
-            catch (Exception exception) when (!ct.IsCancellationRequested)
-            {
-                logger.LogError(exception, "SCI_PUBLICATION_REPLAY_FAILED for {JobId}", completion.JobId);
-            }
+            if (read < 50) break;
         }
     }
 
@@ -159,7 +171,7 @@ public sealed class SciMaintenanceWorker(
 
     private const string MaintenanceSql = """
         UPDATE social.sci_product_config
-        SET config_json=config_json||'{"layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_PRIMARY_INTENT_MATCH_AT_LEAST_30"}'::jsonb,
+        SET config_json=config_json||'{"layer_sizes":[5,15,50,150,1500],"sci_definition":"CONNECTED_NETWORK_INCLUDING_ESTIMATES_AT_LEAST_30"}'::jsonb,
             updated_at=CURRENT_TIMESTAMP
         WHERE product_config_id='SCI_PRODUCT_V1' AND status='ACTIVE'
           AND (config_json->'layer_sizes' IS NULL OR config_json->>'sci_definition' IS NULL);
@@ -278,6 +290,8 @@ public sealed class SciMaintenanceWorker(
             WHEN 3 THEN 'VERIFIED_COLLABORATORS' WHEN 4 THEN 'ACTIVE_NETWORK' ELSE 'QUALIFIED_NETWORK' END,
           updated_at=CURRENT_TIMESTAMP
         FROM final_rank rank WHERE projection.sci_relationship_projection_pk=rank.sci_relationship_projection_pk;
+
+        SELECT social.reconcile_sci_membership();
 
         UPDATE social.sci_contact_projection contact SET
           layer_code=CASE WHEN contact.counts_in_sci THEN relationship.layer_code END,
