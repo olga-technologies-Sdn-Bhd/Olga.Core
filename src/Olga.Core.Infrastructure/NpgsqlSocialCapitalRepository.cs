@@ -476,6 +476,39 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
         return summary with { Goal = new(goalId, goalValue, goalSequence, goalOwnerType!, progress, goalTargetAt, milestones) };
     }
 
+    public async Task<IReadOnlyList<ExportContact>> GetExportContactsAsync(string ownerMemberId, CancellationToken ct)
+    {
+        await using var command = dataSource.CreateCommand("""
+            SELECT r.contact_record_id, r.label_ciphertext, r.job_title_ciphertext, r.company_ciphertext,
+                   r.industry_ciphertext, r.city_ciphertext,
+                   EXISTS (SELECT 1 FROM social.contact_identifier ci WHERE ci.contact_record_pk = r.contact_record_pk AND ci.identifier_type = 'EMAIL'),
+                   EXISTS (SELECT 1 FROM social.contact_identifier ci WHERE ci.contact_record_pk = r.contact_record_pk AND ci.identifier_type = 'PHONE'),
+                   CASE WHEN c.connection_id IS NOT NULL THEN l.contact_member_id END
+            FROM social.contact_record r
+            JOIN social.contact_link l ON l.contact_record_pk = r.contact_record_pk AND l.owner_member_id = r.owner_member_id
+            LEFT JOIN social.connection c ON c.connection_id = l.connection_id AND c.status = 'ACTIVE' AND l.lifecycle_state = 'CONNECTED'
+                AND ((c.member_low_id = r.owner_member_id AND c.member_high_id = l.contact_member_id)
+                  OR (c.member_high_id = r.owner_member_id AND c.member_low_id = l.contact_member_id))
+            WHERE r.owner_member_id = @owner_member_id AND r.status = 'ACTIVE' AND r.expires_at > CURRENT_TIMESTAMP
+              AND l.lifecycle_state <> 'REMOVED'
+            ORDER BY r.contact_record_pk
+            """);
+        Add(command, "owner_member_id", ownerMemberId);
+        var contacts = new List<ExportContact>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var recordId = reader.GetString(0);
+            string? Field(int ordinal, string field) => reader.IsDBNull(ordinal) ? null :
+                identityProtector.Unprotect($"{ownerMemberId}:{recordId}", $"CONTACT_{field}", reader.GetFieldValue<byte[]>(ordinal));
+            contacts.Add(new ExportContact(recordId,
+                identityProtector.UnprotectContactLabel(ownerMemberId, recordId, reader.GetFieldValue<byte[]>(1)),
+                Field(2, "JOB_TITLE"), Field(3, "COMPANY"), Field(4, "INDUSTRY"), Field(5, "CITY"),
+                reader.GetBoolean(6), reader.GetBoolean(7), NullableString(reader, 8)));
+        }
+        return contacts;
+    }
+
     public async Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
     {
         var afterPk = DecodePkCursor(cursor, "CONTACT_CURSOR_INVALID");

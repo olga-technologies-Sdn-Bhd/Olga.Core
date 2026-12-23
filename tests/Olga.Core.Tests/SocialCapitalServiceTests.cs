@@ -180,6 +180,8 @@ public sealed class SocialCapitalServiceTests
 
         public Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
         { Calls.Add(("ListContacts", ownerMemberId, cursor)); return Task.FromResult(new ImportedContactPage([], null)); }
+        public Task<IReadOnlyList<ExportContact>> GetExportContactsAsync(string ownerMemberId, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<ExportContact>>([]);
         public Task<InviteBatchDetailResponse?> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct) =>
             Task.FromResult<InviteBatchDetailResponse?>(null);
         public Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, int expiresInDays, string idempotencyKey, CancellationToken ct)

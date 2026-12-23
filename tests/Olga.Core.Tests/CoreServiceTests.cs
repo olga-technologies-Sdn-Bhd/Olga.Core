@@ -1477,6 +1477,8 @@ public sealed class CoreServiceTests
         await service.SendMessageAsync("A", conversationId, new("x1", "Mine"), "exp-m1", default);
         await service.SendMessageAsync("A", conversationId, new("x2", "Deleted"), "exp-m2", default);
         await service.SendMessageAsync("B", conversationId, new("x3", "Theirs"), "exp-m3", default);
+        var unrelatedConversationId = await ConnectAsync(service, "B", "C");
+        await service.SendMessageAsync("B", unrelatedConversationId, new("x4", "Private to B and C"), "exp-m4", default);
         await service.DeleteMessageAsync("A", "x2", default);
         var sent = await service.CreateConnectionRequestAsync("A", Commit("C"), "exp-c1", default);
         await service.DecideConnectionRequestAsync("C", sent.RequestId, new("DECLINE"), "exp-d1", default);
@@ -1485,14 +1487,20 @@ public sealed class CoreServiceTests
         var received = await service.CreateConnectionRequestAsync("C", Commit("A"), "exp-c2", default);
 
         var openExport = await service.CreatePrivacyRequestAsync("A", new("EXPORT"), default);
-        var export = await service.ExportMyDataAsync("A", default);
+        var contacts = new ExportContactReader();
+        var export = await new CoreService(db, IdentityProtector, exportContactRepository: contacts).ExportMyDataAsync("A", default);
 
         Assert.Equal(("A", "A"), (export.MemberId, export.Profile!.DisplayName));
         Assert.Equal("E", Assert.Single(export.EventRegistrations).EventId);
         Assert.Equal(("GRANTED", "LIVE_MODE"), (Assert.Single(export.Consents).Decision, export.Consents[0].PurposeCode));
         Assert.Equal(new[] { "Mine", null }, export.Messages.Select(x => x.Body));
+        Assert.Equal("Theirs", Assert.Single(export.ReceivedMessages!).Body);
+        Assert.Equal("A", contacts.Owner);
+        var contact = Assert.Single(export.Contacts!);
+        Assert.Equal(("contact-a", "Known contact", "Company"), (contact.ContactRecordId, contact.DisplayName, contact.Company));
         var connection = Assert.Single(export.Connections);
         Assert.Equal(("B", "B"), (connection.MemberId, connection.DisplayName));
+        Assert.Equal(conversationId, connection.ConversationId);
         // The declined Commit to C still reads as PENDING and C stays anonymous, in both directions.
         var commit = export.CommitsSent.Single(x => x.RequestId == sent.RequestId);
         Assert.Equal(("PENDING", null, null, "E"), (commit.Status, commit.MemberId, commit.DisplayName, commit.EventId));
@@ -1512,6 +1520,17 @@ public sealed class CoreServiceTests
         await using var db = Db();
         await AssertCode("MEMBER_NOT_REGISTERED", 404, () => Service(db).ExportMyDataAsync("nobody", default));
         Assert.Empty(db.MemberPrivacyRequests);
+    }
+
+    private sealed class ExportContactReader : IExportContactRepository
+    {
+        public string? Owner { get; private set; }
+
+        public Task<IReadOnlyList<ExportContact>> GetExportContactsAsync(string ownerMemberId, CancellationToken ct)
+        {
+            Owner = ownerMemberId;
+            return Task.FromResult<IReadOnlyList<ExportContact>>([new("contact-a", "Known contact", "Director", "Company", null, null, true, false)]);
+        }
     }
 
     private static PrivacyRequestCreate ConfirmedDeletion(CoreDbContext db, string memberId)

@@ -16,7 +16,12 @@ public sealed record ProtectedContactImport(
 
 public sealed record ContactIdentityHash(string Ref, string IdentifierType, string Hash);
 
-public interface ISocialCapitalRepository
+public interface IExportContactRepository
+{
+    Task<IReadOnlyList<ExportContact>> GetExportContactsAsync(string ownerMemberId, CancellationToken ct);
+}
+
+public interface ISocialCapitalRepository : IExportContactRepository
 {
     Task<VentureResponse> CreateVentureAsync(string ownerMemberId, VentureCreateRequest request, CancellationToken ct);
     Task<IReadOnlyList<VentureResponse>> ListVenturesAsync(string ownerMemberId, CancellationToken ct);
