@@ -68,53 +68,13 @@ public static partial class InviteLinks
             document.getElementById("invalid").hidden = false; open.hidden = true; return;
           }
           var q = "check-in?event_id=" + e + "&token=" + t;
-          var android = /Android/i.test(navigator.userAgent), play = document.getElementById("play"), apple = document.getElementById("apple");
+          var android = /Android/i.test(navigator.userAgent);
           function setOpen(store) {
             open.href = android && d.package
               ? "intent://" + q + "#Intent;scheme=" + d.scheme + ";package=" + d.package + (store ? ";S.browser_fallback_url=" + encodeURIComponent(store) : "") + ";end"
               : d.scheme + "://" + q;
           }
           setOpen(d.play);
-          if (!play && !apple) return;
-          var ready = false;
-          if (android && play) {
-            open.setAttribute("aria-disabled", "true");
-            open.textContent = "Preparing check-in…";
-          }
-          var handoff = fetch("/v1/event-check-in-handoffs", {
-            method: "POST", credentials: "same-origin", headers: {
-              "Content-Type": "application/json", "Idempotency-Key": Array.from(crypto.getRandomValues(new Uint8Array(16)), function (n) { return n.toString(16).padStart(2, "0"); }).join("")
-            }, body: JSON.stringify({event_id: e, token: t})
-          }).then(function (r) { if (!r.ok) throw Error(); return r.json(); })
-            .then(function (r) {
-              if (!/^[A-Za-z0-9_-]{40,256}$/.test(r.ticket)) throw Error();
-              if (play) {
-                var store = new URL(d.play);
-                store.searchParams.set("referrer", "olga_check_in=" + r.ticket);
-                play.href = store.href; setOpen(store.href);
-              }
-              ready = true;
-              open.removeAttribute("aria-disabled"); open.textContent = "Open Ol-ga to check in";
-              return true;
-            }).catch(function () {
-              setOpen("");
-              open.removeAttribute("aria-disabled"); open.textContent = "Open Ol-ga to check in";
-              document.getElementById("handoff-error").hidden = false;
-              return false;
-            });
-          if (android && play) open.addEventListener("click", function (event) {
-            if (open.hasAttribute("aria-disabled")) event.preventDefault();
-          });
-          [play, apple].filter(Boolean).forEach(function (link) {
-            link.addEventListener("click", function (event) {
-              if (ready) return;
-              event.preventDefault();
-              handoff.then(function (ok) {
-                if (ok) location.href = link.href;
-                else document.getElementById("handoff-error").hidden = false;
-              });
-            });
-          });
         })();
         """;
 
@@ -294,8 +254,7 @@ public static partial class InviteLinks
             <p id="invalid" hidden>This check-in code isn't complete. Scan the code at the venue again.</p>
             <a id="open" class="btn" href="#">Open Ol-ga to check in</a>
             {stores}
-            <p id="handoff-error" hidden>Could not save your check-in. Reload this page and try again.</p>
-            <p>New to Ol-ga? Install the app and sign up. Your check-in will resume after sign-in. On iPhone, allow Ol-ga to recover your check-in when prompted. If you decline, return to this page and tap Open Ol-ga.</p>
+            <p>New to Ol-ga? Install the app, then return to this page and tap Open Ol-ga to check in. If you need to sign up or sign in, your check-in will continue afterwards.</p>
             </main>
             <script>{CheckInScript}</script>
             </body>
