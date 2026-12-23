@@ -32,6 +32,7 @@ public sealed class SciMaintenanceWorker(
             await using (var command = new NpgsqlCommand(MaintenanceSql, connection, transaction))
                 await command.ExecuteNonQueryAsync(ct);
             await transaction.CommitAsync(ct);
+            logger.LogInformation("SCI relationship maintenance completed.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception exception)
@@ -53,6 +54,7 @@ public sealed class SciMaintenanceWorker(
             await using (var command = new NpgsqlCommand(SnapshotSql, connection, transaction))
                 await command.ExecuteNonQueryAsync(ct);
             await transaction.CommitAsync(ct);
+            logger.LogInformation("SCI snapshot completed.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception exception)
