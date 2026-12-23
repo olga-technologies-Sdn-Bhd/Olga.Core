@@ -230,7 +230,7 @@ public interface IPhoneVerificationProvider
     bool ValidateProof(string phone, string token);
 }
 
-public sealed class CoreService(ICoreStore store, IIdentityProtector identityProtector, IProfileImageStorage? profileImageStorage = null, IChatFileStorage? chatFileStorage = null, ChatFileOptions? chatFileOptions = null, IChatTypingPublisher? typingPublisher = null, IPhoneVerificationProvider? phoneVerificationProvider = null) : ICoreService
+public sealed class CoreService(ICoreStore store, IIdentityProtector identityProtector, IProfileImageStorage? profileImageStorage = null, IChatFileStorage? chatFileStorage = null, ChatFileOptions? chatFileOptions = null, IChatTypingPublisher? typingPublisher = null, IPhoneVerificationProvider? phoneVerificationProvider = null, IExportContactRepository? exportContactRepository = null) : ICoreService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
 
@@ -2186,6 +2186,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
     public async Task<DataExportResponse> ExportMyDataAsync(string memberId, CancellationToken ct)
     {
+        EnsureNotDeletionPending(memberId);
         var now = DateTimeOffset.UtcNow;
         var profileRow = store.Profiles.SingleOrDefault(x => x.MemberId == memberId);
         var account = store.Accounts.SingleOrDefault(x => x.MemberId == memberId);
@@ -2199,6 +2200,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
         // Another member is named only while connected; before that they stay anonymous, as in the app.
         var connections = store.Connections.Where(x => x.MemberLowId == memberId || x.MemberHighId == memberId).OrderByDescending(x => x.ConnectedAt).ToArray();
+        var connectionIds = connections.Select(x => x.ConnectionId).ToArray();
+        var conversationByConnection = store.Conversations.Where(x => connectionIds.Contains(x.ConnectionId)).ToDictionary(x => x.ConnectionId, x => x.ConversationId);
         var connectedIds = connections.Where(x => x.Status == "ACTIVE").Select(x => OtherMember(x, memberId)).ToHashSet();
         var names = store.Profiles.Where(x => connectedIds.Contains(x.MemberId)).ToDictionary(x => x.MemberId, x => x.DisplayName);
         string? NameOf(string id) => connectedIds.Contains(id) ? names.GetValueOrDefault(id) : null;
@@ -2215,6 +2218,14 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
 
         var messages = store.Messages.Where(x => x.SenderMemberId == memberId).OrderBy(x => x.CreatedAt).AsEnumerable()
             .Select(x => new ExportMessage(x.MessageId, x.ConversationId, x.MessageType, x.DeletedAt is null ? x.Body : null, x.CreatedAt, x.DeletedAt)).ToArray();
+        // Received text is limited to conversations the member can still read in the app.
+        var conversationIds = store.Conversations.Where(c => store.Connections.Any(link =>
+            link.ConnectionId == c.ConnectionId && link.Status == "ACTIVE" &&
+            (link.MemberLowId == memberId || link.MemberHighId == memberId))).Select(c => c.ConversationId);
+        var receivedMessages = store.Messages.Where(x => x.SenderMemberId != memberId && x.MessageType == "TEXT" && conversationIds.Contains(x.ConversationId))
+            .OrderBy(x => x.CreatedAt).AsEnumerable()
+            .Select(x => new ExportMessage(x.MessageId, x.ConversationId, x.MessageType, x.DeletedAt is null ? x.Body : null, x.CreatedAt, x.DeletedAt)).ToArray();
+        IReadOnlyList<ExportContact> contacts = exportContactRepository is null ? [] : await exportContactRepository.GetExportContactsAsync(memberId, ct);
         var consents = (from consent in store.Consents
                         join policy in store.ConsentPolicies on consent.PolicyId equals policy.PolicyId
                         where consent.MemberId == memberId
@@ -2243,8 +2254,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         // The export itself is recorded as a completed EXPORT request, so it is part of this file too. The database
         // completes a request only once each domain task is completed with evidence, so the tasks are saved first.
         var communityId = MemberCommunity(memberId) ?? throw new DomainException("MEMBER_NOT_FOUND", 404);
-        await store.RunEventWriteAsync("privacy-export:" + memberId, null, async () =>
+        await store.RunEventWriteAsync("event-write:privacy:" + memberId, null, async () =>
         {
+            EnsureNotDeletionPending(memberId);
             // Fulfil the oldest open export with no separately managed evidence. Do not
             // close deletion, access or manually processed cases through this endpoint.
             var record = store.PrivacyRequests.Where(x => x.MemberId == memberId && x.CommunityId == communityId &&
@@ -2275,8 +2287,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             registrations.Select(x => new ExportRegistration(x.EventId, eventNames.GetValueOrDefault(x.EventId), x.Status, x.RegisteredAt, x.CheckedInAt)).ToArray(),
             requests.Where(x => x.SenderMemberId == memberId).Select(x => Request(x, true)).ToArray(),
             requests.Where(x => x.RecipientMemberId == memberId).Select(x => Request(x, false)).ToArray(),
-            connections.Select(x => { var other = OtherMember(x, memberId); return new ExportConnection(x.ConnectionId, x.Status, connectedIds.Contains(other) ? other : null, NameOf(other), x.ConnectedAt, x.DisconnectedAt); }).ToArray(),
-            messages, consents, privacy, questionnaireExport);
+            connections.Select(x => { var other = OtherMember(x, memberId); return new ExportConnection(x.ConnectionId, x.Status, connectedIds.Contains(other) ? other : null, NameOf(other), x.ConnectedAt, x.DisconnectedAt, conversationByConnection.GetValueOrDefault(x.ConnectionId)); }).ToArray(),
+            messages, consents, privacy, questionnaireExport, contacts, receivedMessages);
     }
 
     // A deletion request starts the erasure workflow (iam.member.deleted_at). From then on the member is out of

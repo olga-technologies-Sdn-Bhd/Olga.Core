@@ -165,13 +165,17 @@ public sealed record DataExportResponse(
     IReadOnlyList<ExportMessage> Messages,
     IReadOnlyList<ExportConsent> Consents,
     IReadOnlyList<PrivacyRequestResponse> PrivacyRequests,
-    IReadOnlyList<ExportIndustryQuestionnaire>? IndustryQuestionnaires = null);
+    IReadOnlyList<ExportIndustryQuestionnaire>? IndustryQuestionnaires = null,
+    IReadOnlyList<ExportContact>? Contacts = null,
+    IReadOnlyList<ExportMessage>? ReceivedMessages = null);
+// Imported contact identifiers are lookup hashes. Export only the retained, owner-visible fields.
+public sealed record ExportContact(string ContactRecordId, string DisplayName, string? JobTitle, string? Company, string? Industry, string? City, bool HasEmail, bool HasPhone, string? ContactMemberId = null);
 public sealed record ExportIntent(string IntentId, string ContextId, string IntentType, string Text, string Status, string? Category, string? Industry, string? Geography, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt);
 public sealed record ExportRegistration(string EventId, string? EventName, string Status, DateTimeOffset RegisteredAt, DateTimeOffset? CheckedInAt);
 // event_id is set for Commits and null for plain connection requests. A sent Commit's DECLINED shows as PENDING, then EXPIRED, as in the app.
 public sealed record ExportRequest(string RequestId, string? EventId, string Status, CommitPlanResponse? Plan, string? Note, string? MemberId, string? DisplayName, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt);
-public sealed record ExportConnection(string ConnectionId, string Status, string? MemberId, string? DisplayName, DateTimeOffset ConnectedAt, DateTimeOffset? DisconnectedAt);
-// Only messages the member sent; a deleted message has a null body.
+public sealed record ExportConnection(string ConnectionId, string Status, string? MemberId, string? DisplayName, DateTimeOffset ConnectedAt, DateTimeOffset? DisconnectedAt, string? ConversationId = null);
+// A deleted message has a null body. Sent and received messages are exported separately.
 public sealed record ExportMessage(string MessageId, string ConversationId, string MessageType, string? Body, DateTimeOffset CreatedAt, DateTimeOffset? DeletedAt);
 public sealed record ExportConsent(string PurposeCode, string PolicyVersion, string Decision, DateTimeOffset CapturedAt, DateTimeOffset? WithdrawnAt);
 public sealed record ExportIndustryQuestionnaire(string ResponseId, string SectorCode, int DefinitionVersion, string Status, DateTimeOffset? CompletedAt, IReadOnlyList<ExportQuestionAnswer> Answers);

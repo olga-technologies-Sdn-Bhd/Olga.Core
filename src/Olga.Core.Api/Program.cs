@@ -268,6 +268,7 @@ if (provisioningOptions is not null)
 builder.Services.AddScoped<ISocialCapitalRepository>(sp => new NpgsqlSocialCapitalRepository(
     sp.GetService<NpgsqlDataSource>() ?? throw new DomainException("DATABASE_UNAVAILABLE", 503),
     sp.GetRequiredService<IIdentityProtector>()));
+if (!local) builder.Services.AddScoped<IExportContactRepository>(sp => sp.GetRequiredService<ISocialCapitalRepository>());
 builder.Services.AddScoped<ISocialCapitalService, SocialCapitalService>();
 builder.Services.AddScoped<ISciAdminRepository>(sp => new NpgsqlSciAdminRepository(
     sp.GetService<NpgsqlDataSource>() ?? throw new DomainException("DATABASE_UNAVAILABLE", 503)));
