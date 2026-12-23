@@ -211,4 +211,5 @@ public sealed record InviteBatchDetailResponse(string BatchId, string? VentureId
 public sealed record InvitationResendRequest(int ExpiresInDays = 14);
 
 public sealed record InvitationPreviewResponse(string InvitationId, string InviterMemberId, string InviterDisplayName, string? VentureName, string Status, DateTimeOffset ExpiresAt);
+public sealed record PendingInvitationPage(IReadOnlyList<PendingInvitationResponse> Items, string? NextCursor);
 public sealed record PendingInvitationResponse(string InvitationId, string InviterMemberId, string InviterDisplayName, string? InviterHeadline, string? VentureName, DateTimeOffset InvitedAt, DateTimeOffset ExpiresAt);

@@ -125,6 +125,13 @@ internal static class NotificationQueue
     // a request that was answered, expired, blocked or removed from the inbox.
     public static async Task EnqueueRequestAsync(NpgsqlConnection connection, string eventId, string requestId, CancellationToken ct)
     {
+        // Outbox dispatch and recovery may run on different replicas.
+        await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using (var gate = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@resource, 0))", connection, transaction))
+        {
+            gate.Parameters.AddWithValue("resource", "request-alert:" + requestId);
+            await gate.ExecuteNonQueryAsync(ct);
+        }
         await using var command = new NpgsqlCommand("""
             SELECT notification.try_enqueue(
                 @notification_id, r.recipient_member_id, 'CONNECTION_REQUEST'::varchar, 'PUSH'::varchar,
@@ -134,17 +141,22 @@ internal static class NotificationQueue
             JOIN iam.member recipient ON recipient.member_id = r.recipient_member_id
             JOIN iam.member sender ON sender.member_id = r.sender_member_id
             WHERE r.connection_request_id = @request_id AND r.status = 'PENDING'
+              AND (r.context_id IS NULL OR r.context_id='SCI_INVITATION' OR EXISTS (SELECT 1 FROM event.event e WHERE e.event_id=r.context_id
+                  AND e.status IN ('ACTIVE','PUBLISHED') AND e.ends_at>CURRENT_TIMESTAMP))
               AND r.expires_at > CURRENT_TIMESTAMP AND recipient.status = 'ACTIVE'
-              AND recipient.deleted_at IS NULL AND sender.deleted_at IS NULL
+              AND recipient.deleted_at IS NULL AND sender.status='ACTIVE' AND sender.deleted_at IS NULL
               AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
                   AND ((b.blocker_member_id = r.sender_member_id AND b.blocked_member_id = r.recipient_member_id)
                     OR (b.blocker_member_id = r.recipient_member_id AND b.blocked_member_id = r.sender_member_id)))
-              AND NOT EXISTS (SELECT 1 FROM notification.notification n WHERE n.notification_id = @notification_id)
-            """, connection);
+              AND NOT EXISTS (SELECT 1 FROM notification.notification n
+                  WHERE n.notification_id = @notification_id OR (n.member_id = r.recipient_member_id
+                    AND n.resource_id = r.connection_request_id AND n.purpose_code = 'CONNECTION_REQUEST' AND n.channel = 'PUSH'))
+            """, connection, transaction);
         Add(command, "notification_id", StableId("not", eventId));
         Add(command, "request_id", requestId);
         Add(command, "dedupe_key", $"connection_request:{requestId}");
         await command.ExecuteNonQueryAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
     // requirePolicy: skip quietly when the purpose has no ACTIVE policy on that channel
@@ -188,16 +200,24 @@ public sealed class ScheduledPushWorker(NpgsqlDataSource dataSource,TimeProvider
         {
             try
             {
+                await RecoverRequestAlertsAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex) { logger.LogError(ex,"Request recovery failed. The next pass retries."); }
+            try
+            {
                 await QueueDueAsync(stoppingToken);
                 await QueueMeetingTimeAsync(stoppingToken);
                 await QueueMorningConfirmAsync(stoppingToken);
-                await RecoverRequestAlertsAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception exception) { logger.LogError(exception,"Scheduled push pass failed; the next pass retries."); }
             await Task.Delay(TimeSpan.FromMinutes(1),timeProvider,stoppingToken);
         }
     }
+
+    // Continue past a failing row instead of repeatedly selecting the same first 50.
+    private string recoveryAfter = "";
 
     // Repair missing alerts only. Do not republish the original integration event.
     private async Task RecoverRequestAlertsAsync(CancellationToken ct)
@@ -209,17 +229,26 @@ public sealed class ScheduledPushWorker(NpgsqlDataSource dataSource,TimeProvider
             FROM ops.outbox_event o
             JOIN social.connection_request r ON r.connection_request_id = o.aggregate_id
             WHERE o.event_type = 'ConnectionRequestCreated.v1' AND o.exhausted_at IS NOT NULL
-              AND o.occurred_at > CURRENT_TIMESTAMP - interval '24 hours'
+              AND o.outbox_event_id > @after
+              AND (r.context_id IS NULL OR r.context_id='SCI_INVITATION' OR EXISTS (SELECT 1 FROM event.event e WHERE e.event_id=r.context_id
+                  AND e.status IN ('ACTIVE','PUBLISHED') AND e.ends_at>CURRENT_TIMESTAMP))
               AND r.status = 'PENDING' AND r.expires_at > CURRENT_TIMESTAMP
+              AND EXISTS (SELECT 1 FROM iam.member m WHERE m.member_id=r.recipient_member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL)
+              AND EXISTS (SELECT 1 FROM iam.member m WHERE m.member_id=r.sender_member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+                  AND ((b.blocker_member_id=r.sender_member_id AND b.blocked_member_id=r.recipient_member_id)
+                    OR (b.blocker_member_id=r.recipient_member_id AND b.blocked_member_id=r.sender_member_id)))
               AND NOT EXISTS (SELECT 1 FROM notification.notification n
                   WHERE n.member_id = r.recipient_member_id AND n.purpose_code = 'CONNECTION_REQUEST'
                     AND n.resource_id = r.connection_request_id AND n.channel = 'PUSH')
-            ORDER BY o.occurred_at DESC LIMIT 50
+            ORDER BY o.outbox_event_id LIMIT 50
             """, connection))
         {
+            command.Parameters.Add("after", NpgsqlDbType.Varchar).Value = recoveryAfter;
             await using var reader = await command.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct)) missing.Add((reader.GetString(0), reader.GetString(1)));
         }
+        recoveryAfter = missing.Count == 50 ? missing[^1].EventId : "";
         foreach (var (eventId, requestId) in missing)
         {
             try { await NotificationQueue.EnqueueRequestAsync(connection, eventId, requestId, ct); }
@@ -377,7 +406,7 @@ public sealed class ProductNotificationDeliveryWorker(
             {
                 var work=await ClaimAsync(stoppingToken);
                 if (work is null) { await Task.Delay(TimeSpan.FromSeconds(10),timeProvider,stoppingToken); continue; }
-                await DeliverAsync(work,stoppingToken);
+                if (work.Targets.Count > 0) await DeliverAsync(work,stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception exception)
@@ -401,7 +430,17 @@ public sealed class ProductNotificationDeliveryWorker(
             JOIN notification.notification_policy policy ON policy.notification_policy_id=notification.notification_policy_id
             WHERE notification.channel='PUSH' AND notification.status='PENDING'
               AND notification.scheduled_at<=CURRENT_TIMESTAMP AND notification.expires_at>CURRENT_TIMESTAMP
-              AND notification.attempt_count<policy.max_attempts
+              AND (notification.purpose_code<>'CONNECTION_REQUEST' OR EXISTS (
+                  SELECT 1 FROM social.connection_request r
+                  WHERE r.connection_request_id=notification.resource_id AND r.recipient_member_id=notification.member_id
+                    AND (r.context_id IS NULL OR r.context_id='SCI_INVITATION' OR EXISTS (SELECT 1 FROM event.event e WHERE e.event_id=r.context_id
+                        AND e.status IN ('ACTIVE','PUBLISHED') AND e.ends_at>CURRENT_TIMESTAMP))
+                    AND r.status='PENDING' AND r.expires_at>CURRENT_TIMESTAMP
+                    AND EXISTS (SELECT 1 FROM iam.member m WHERE m.member_id=r.recipient_member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL)
+                    AND EXISTS (SELECT 1 FROM iam.member m WHERE m.member_id=r.sender_member_id AND m.status='ACTIVE' AND m.deleted_at IS NULL)
+                    AND NOT EXISTS (SELECT 1 FROM social.member_block b WHERE b.removed_at IS NULL
+                        AND ((b.blocker_member_id=r.sender_member_id AND b.blocked_member_id=r.recipient_member_id)
+                          OR (b.blocker_member_id=r.recipient_member_id AND b.blocked_member_id=r.sender_member_id)))))
               AND (notification.purpose_code<>'MEETING_CONFIRM' OR EXISTS (
                   SELECT 1 FROM social.vw_relationship_interaction i
                   WHERE i.owner_member_id=notification.member_id AND i.active_connection AND i.commit_id IS NOT NULL
@@ -430,17 +469,43 @@ public sealed class ProductNotificationDeliveryWorker(
             FROM notification.notification item
             JOIN iam.member_device device ON device.member_id=item.member_id AND device.status='ACTIVE'
             JOIN notification.push_token token ON token.device_id=device.device_id AND token.status='ACTIVE'
-            WHERE item.notification_id=@notification_id ORDER BY token.push_token_id
+            WHERE item.notification_id=@notification_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM notification.notification_delivery_attempt a
+                  WHERE a.notification_id=item.notification_id AND a.push_token_id=token.push_token_id
+                  GROUP BY a.push_token_id
+                  HAVING count(*)>=@max_attempts OR bool_or(a.status IN ('ACCEPTED','DELIVERED') OR a.failure_code='TOKEN_INVALID'))
+            ORDER BY token.push_token_id
             """,connection,transaction))
         {
+            command.Parameters.AddWithValue("max_attempts",maxAttempts);
             Add(command,"notification_id",notificationId); await using var reader=await command.ExecuteReaderAsync(ct);
             while(await reader.ReadAsync(ct)) targets.Add(new(reader.GetInt64(0),reader.GetString(1),reader.GetString(2),reader.GetFieldValue<byte[]>(3)));
         }
         if(targets.Count==0)
         {
-            logger.LogInformation("Push {NotificationId} not sent: the member has no device with push turned on",notificationId);
-            await using var failed=new NpgsqlCommand("UPDATE notification.notification SET status='FAILED',failure_code='NO_ACTIVE_DEVICE',updated_at=CURRENT_TIMESTAMP WHERE notification_id=@notification_id",connection,transaction);
-            Add(failed,"notification_id",notificationId);await failed.ExecuteNonQueryAsync(ct);await transaction.CommitAsync(ct);return null;
+            // A crashed worker may have recorded all device outcomes before the aggregate.
+            // A new request without a registered device can still be delivered after registration.
+            await using var finish=new NpgsqlCommand("""
+                WITH outcome AS (
+                    SELECT coalesce(bool_or(status IN ('ACCEPTED','DELIVERED')),false) AS delivered,
+                           count(*)=0 AS no_attempts
+                    FROM notification.notification_delivery_attempt WHERE notification_id=@notification_id
+                )
+                UPDATE notification.notification n SET
+                  status=CASE WHEN o.delivered THEN 'DELIVERED' WHEN o.no_attempts AND n.purpose_code='CONNECTION_REQUEST'
+                              THEN 'PENDING' ELSE 'FAILED' END,
+                  scheduled_at=CASE WHEN o.no_attempts AND n.purpose_code='CONNECTION_REQUEST'
+                                    THEN CURRENT_TIMESTAMP+interval '5 minutes' ELSE n.scheduled_at END,
+                  failure_code=CASE WHEN o.delivered THEN NULL WHEN o.no_attempts THEN 'NO_ACTIVE_DEVICE' ELSE 'PROVIDER_FAILED' END,
+                  delivered_at=CASE WHEN o.delivered THEN coalesce(n.delivered_at,CURRENT_TIMESTAMP) ELSE n.delivered_at END,
+                  updated_at=CURRENT_TIMESTAMP
+                FROM outcome o WHERE n.notification_id=@notification_id
+                """,connection,transaction);
+            Add(finish,"notification_id",notificationId);
+            await finish.ExecuteNonQueryAsync(ct);
+            await transaction.CommitAsync(ct);
+            return new(notificationId,purpose,resourceType,resourceId,memberId,maxAttempts,targets,new Dictionary<long,long>());
         }
         var attemptIds=new List<(long TokenId,long AttemptId)>();
         for(var index=0;index<targets.Count;index++)
@@ -462,7 +527,6 @@ public sealed class ProductNotificationDeliveryWorker(
 
     private async Task DeliverAsync(NotificationWork work,CancellationToken ct)
     {
-        var delivered=false;
         PushContent? content=null;
         foreach(var target in work.Targets)
         {
@@ -479,21 +543,36 @@ public sealed class ProductNotificationDeliveryWorker(
                 logger.LogWarning("{Purpose} push token {PushTokenId} could not be decrypted; check IdentityProtection:MasterKeyBase64 matches the API",work.Purpose,target.PushTokenId);
                 result=PushResult.Failed;
             }
-            delivered|=result==PushResult.Delivered;
+            catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or TimeoutException or OperationCanceledException))
+            {
+                logger.LogWarning("Transient provider error for {Purpose}: {ErrorType}", work.Purpose, ex.GetType().Name);
+                result=PushResult.Failed;
+            }
+            await RecordAttemptAsync(work.AttemptIds[target.PushTokenId],result,ct);
             if(result==PushResult.Delivered) await chatPushStore.RecordResultAsync(target.PushTokenId,true,ct);
             else if(result==PushResult.TokenInvalid) await chatPushStore.RecordResultAsync(target.PushTokenId,false,ct);
-            await RecordAttemptAsync(work.AttemptIds[target.PushTokenId],result,ct);
         }
         await using var command=dataSource.CreateCommand("""
-            UPDATE notification.notification SET
-              status=CASE WHEN @delivered THEN 'DELIVERED' WHEN attempt_count>=@max_attempts THEN 'FAILED' ELSE 'PENDING' END,
-              sent_at=CASE WHEN @delivered THEN COALESCE(sent_at,CURRENT_TIMESTAMP) ELSE sent_at END,
-              delivered_at=CASE WHEN @delivered THEN CURRENT_TIMESTAMP ELSE delivered_at END,
-              failure_code=CASE WHEN @delivered THEN NULL WHEN attempt_count>=@max_attempts THEN 'PROVIDER_FAILED' ELSE failure_code END,
+            WITH devices AS (
+                SELECT push_token_id, count(*) AS attempts,
+                       bool_or(status IN ('ACCEPTED','DELIVERED')) AS delivered,
+                       bool_or(coalesce(failure_code='TOKEN_INVALID',false)) AS invalid
+                FROM notification.notification_delivery_attempt
+                WHERE notification_id=@notification_id GROUP BY push_token_id
+            ), outcome AS (
+                SELECT bool_or(delivered) AS sent,
+                       bool_or(NOT delivered AND NOT invalid AND attempts < @max_attempts) AS retry
+                FROM devices
+            )
+            UPDATE notification.notification n SET
+              status=CASE WHEN o.retry THEN 'PENDING' WHEN o.sent THEN 'DELIVERED' ELSE 'FAILED' END,
+              sent_at=CASE WHEN o.sent THEN COALESCE(n.sent_at,CURRENT_TIMESTAMP) ELSE n.sent_at END,
+              delivered_at=CASE WHEN o.sent THEN COALESCE(n.delivered_at,CURRENT_TIMESTAMP) ELSE n.delivered_at END,
+              failure_code=CASE WHEN NOT o.retry AND NOT o.sent THEN 'PROVIDER_FAILED' ELSE NULL END,
               updated_at=CURRENT_TIMESTAMP
-            WHERE notification_id=@notification_id
+            FROM outcome o WHERE n.notification_id=@notification_id AND n.status='PENDING'
             """);
-        command.Parameters.AddWithValue("delivered",delivered);command.Parameters.AddWithValue("max_attempts",work.MaxAttempts);Add(command,"notification_id",work.NotificationId);
+        command.Parameters.AddWithValue("max_attempts",work.MaxAttempts);Add(command,"notification_id",work.NotificationId);
         await command.ExecuteNonQueryAsync(ct);
     }
 

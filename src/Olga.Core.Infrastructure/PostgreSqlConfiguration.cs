@@ -22,9 +22,14 @@ public static class PostgreSqlConfiguration
     public static DbContextOptionsBuilder UseOlgaPostgreSql(
         this DbContextOptionsBuilder options,
         NpgsqlDataSource dataSource,
-        int commandTimeoutSeconds = 15)
+        int commandTimeoutSeconds = 15,
+        bool enableRetryOnFailure = false)
     {
-        options.UseNpgsql(dataSource, postgres => postgres.CommandTimeout(commandTimeoutSeconds));
+        options.UseNpgsql(dataSource, postgres =>
+        {
+            postgres.CommandTimeout(commandTimeoutSeconds);
+            if (enableRetryOnFailure) postgres.EnableRetryOnFailure(3, TimeSpan.FromSeconds(5), null);
+        });
         return options.AddInterceptors(new AuditTransactionInterceptor()).UseSnakeCaseNamingConvention();
     }
 
@@ -39,5 +44,6 @@ public static class PostgreSqlConfiguration
         exception.InnerException is PostgresException { SqlState: PostgresErrorCodes.CheckViolation };
 
     public static bool IsUnavailable(Exception exception) =>
-        exception is NpgsqlException { IsTransient: true } || exception.InnerException is NpgsqlException { IsTransient: true };
+        exception is NpgsqlException { IsTransient: true } or PostgresException { SqlState: "53300" or PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.QueryCanceled } ||
+        exception.InnerException is not null && IsUnavailable(exception.InnerException);
 }

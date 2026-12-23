@@ -43,7 +43,7 @@ public interface ISocialCapitalRepository : IExportContactRepository
     Task<InviteBatchDetailResponse?> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct);
     Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, int expiresInDays, string idempotencyKey, CancellationToken ct);
     Task<InvitationPreviewResponse> OpenInvitationAsync(string viewerMemberId, string token, CancellationToken ct);
-    Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct);
+    Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct);
     Task RevokeInvitationAsync(string ownerMemberId, string invitationId, CancellationToken ct);
     Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct);
@@ -75,7 +75,7 @@ public interface ISocialCapitalService
     Task<InviteBatchDetailResponse> GetInviteBatchAsync(string ownerMemberId, string batchId, CancellationToken ct);
     Task<InvitationDispatch> ResendInvitationAsync(string ownerMemberId, string invitationId, InvitationResendRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationPreviewResponse> OpenInvitationAsync(string viewerMemberId, string token, CancellationToken ct);
-    Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct);
+    Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct);
     Task RevokeInvitationAsync(string ownerMemberId, string invitationId, CancellationToken ct);
     Task DeleteContactAsync(string ownerMemberId, string linkId, CancellationToken ct);
@@ -279,8 +279,8 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
         return repository.OpenInvitationAsync(viewerMemberId, token.ToLowerInvariant(), ct);
     }
 
-    public Task<IReadOnlyList<PendingInvitationResponse>> ListPendingInvitationsAsync(string memberId, CancellationToken ct) =>
-        repository.ListPendingInvitationsAsync(memberId, ct);
+    public Task<PendingInvitationPage> ListPendingInvitationsAsync(string memberId, string? cursor, int limit, CancellationToken ct) =>
+        repository.ListPendingInvitationsAsync(memberId, cursor, Math.Clamp(limit, 1, 100), ct);
 
     public Task<InvitationAcceptResponse> AcceptPendingInvitationAsync(string recipientMemberId, string invitationId, string idempotencyKey, CancellationToken ct)
     {

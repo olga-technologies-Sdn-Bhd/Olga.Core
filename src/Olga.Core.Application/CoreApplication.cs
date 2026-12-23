@@ -6,6 +6,29 @@ using Olga.Core.Domain;
 
 namespace Olga.Core.Application;
 
+public sealed record IncomingCursor(DateTimeOffset CreatedAt, string RequestId)
+{
+    public const int PageSize = 100;
+
+    public static string Encode(IncomingCommitResponse row) => Encode(row.CreatedAt, row.RequestId);
+    public static string Encode(DateTimeOffset createdAt, string requestId) =>
+        Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new IncomingCursor(createdAt, requestId)));
+
+    public static IncomingCursor Parse(string token)
+    {
+        if (token.Length <= 512)
+        {
+            try
+            {
+                var value = JsonSerializer.Deserialize<IncomingCursor>(Convert.FromBase64String(token));
+                if (value?.RequestId is { Length: > 0 and <= 64 } && value.CreatedAt.Offset == TimeSpan.Zero) return value;
+            }
+            catch (Exception ex) when (ex is FormatException or JsonException) { }
+        }
+        throw new DomainException("CURSOR_INVALID");
+    }
+}
+
 public interface ICoreStore
 {
     bool IsRelational { get; }
@@ -33,6 +56,10 @@ public interface ICoreStore
     IQueryable<Venue> Venues { get; }
     IQueryable<EventMatchingPolicy> MatchingPolicies { get; }
     IQueryable<EventRegistration> Registrations { get; }
+    IQueryable<LivePreference> LivePreferences { get; }
+    Task LockEventResourceAsync(string eventId, CancellationToken ct);
+    Task<bool> CanReceiveCommitAsync(string recipient, string sender, string eventId, string policy, long? matchId, CancellationToken ct);
+    Task<DateTimeOffset?> ReadyUntilAsync(string memberId, string intentId, CancellationToken ct);
     IQueryable<LiveModeSession> LiveSessions { get; }
     IQueryable<EventPresence> Presence { get; }
     IQueryable<ConnectionRequest> ConnectionRequests { get; }
@@ -123,19 +150,24 @@ public interface ICoreService
     Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct);
     Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct);
     Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct);
+    LiveStatusResponse LiveStatus(string memberId);
+    Task<LiveStatusResponse> SetLivePreferenceAsync(string memberId, LivePreferenceUpdate body, string version, CancellationToken ct);
+    Task<LiveStatusResponse> ShareIntentAsync(string memberId, ShareIntentRequest body, string version, CancellationToken ct);
     Task<LiveModeResponse> StartLiveModeAsync(string memberId, string eventId, LiveModeRequest request, CancellationToken ct);
-    Task StopLiveModeAsync(string memberId, string eventId, CancellationToken ct);
+    Task StopLiveModeAsync(string memberId, string eventId, CancellationToken ct, string? expectedSessionId = null, string? version = null);
     // A retry with the same Idempotency-Key returns the session without extending it again.
-    Task<LiveModeResponse> ExtendLiveModeAsync(string memberId, string eventId, LiveModeExtendRequest request, string idempotencyKey, CancellationToken ct);
+    Task<LiveModeResponse> ExtendLiveModeAsync(string memberId, string eventId, LiveModeExtendRequest request, string idempotencyKey, CancellationToken ct, string? version = null);
     Task RecordPresenceAsync(string memberId, string eventId, PresenceRequest request, CancellationToken ct);
     // With context_id set the request is a Commit for that event.
+    IReadOnlyList<NearbyDecisionResponse> NearbyDecisions(string memberId, string[] requestIds, CancellationToken ct);
+    Task<bool> CanDeliverNearbyAsync(string memberId, string requestId, string nearbyId, string peerId, string kind, CancellationToken ct);
     Task<ConnectionRequestResponse> CreateConnectionRequestAsync(string senderId, ConnectionRequestCreate request, string idempotencyKey, CancellationToken ct);
     // Null when a Commit is declined: nothing is returned or observable to the sender.
     Task<ConnectionResponse?> DecideConnectionRequestAsync(string memberId, string requestId, ConnectionDecisionRequest request, string idempotencyKey, CancellationToken ct);
     Task<CommitQuotaResponse> GetCommitQuotaAsync(string memberId, string eventId, CancellationToken ct);
     Task<IReadOnlyList<MeetingSpotResponse>> GetMeetingSpotsAsync(string memberId, string eventId, CancellationToken ct);
-    Task<IReadOnlyList<IncomingCommitResponse>> GetIncomingCommitsAsync(string memberId, string? eventId, CancellationToken ct);
-    Task<IReadOnlyList<OutgoingCommitResponse>> GetOutgoingCommitsAsync(string memberId, string? eventId, CancellationToken ct);
+    Task<IReadOnlyList<IncomingCommitResponse>> GetIncomingCommitsAsync(string memberId, string? eventId, CancellationToken ct, string? cursor = null);
+    Task<IReadOnlyList<OutgoingCommitResponse>> GetOutgoingCommitsAsync(string memberId, string? eventId, CancellationToken ct, string? cursor = null);
     // Report or block the sender of a Commit sent to me, by request ID, so the sender is never revealed. 404 COMMIT_NOT_FOUND unless I am the recipient.
     Task<MemberReportResponse> ReportIncomingCommitAsync(string memberId, string requestId, CommitReportRequest request, CancellationToken ct);
     Task BlockIncomingCommitSenderAsync(string memberId, string requestId, CancellationToken ct);
@@ -1083,7 +1115,13 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var row = new MemberConsent { MemberId = memberId, PolicyId = policy.PolicyId, Decision = request.Decision, CaptureChannel = request.CaptureChannel, EvidenceJson = request.Evidence is null ? null : JsonSerializer.Serialize(request.Evidence, JsonOptions), WithdrawnAt = request.Decision == "WITHDRAWN" ? now : null };
         store.Add(row);
         if (request.PurposeCode == "LIVE_MODE" && request.Decision != "GRANTED")
-            foreach (var session in store.LiveSessions.Where(x => x.MemberId == memberId && x.Status == "ACTIVE").ToArray()) { session.Status = "DISABLED"; session.RevokedAt = DateTimeOffset.UtcNow; }
+            foreach (var session in store.LiveSessions.Where(x => x.MemberId == memberId && x.Status == "ACTIVE").ToArray())
+                DisableSession(session);
+        if (request.PurposeCode is "MATCH" or "MATCHING" && request.Decision != "GRANTED")
+        {
+            var pref = store.LivePreferences.SingleOrDefault(x => x.MemberId == memberId);
+            if (pref is not null) { pref.GeneralUntil = null; pref.GeneralShareId = null; pref.UpdatedAt = now; }
+        }
         AddChange(memberId, "CONSENT", request.PurposeCode, "UPSERT", new { request.PurposeCode, request.PolicyVersion, request.Decision, row.CapturedAt });
         AddOutbox("MEMBER", memberId, "MemberConsentChanged.v1", new { member_id = memberId, purpose_code = request.PurposeCode, decision = request.Decision });
         await store.SaveAsync(ct);
@@ -1360,10 +1398,82 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
     }
 
+    public LiveStatusResponse LiveStatus(string memberId)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var pref = store.LivePreferences.SingleOrDefault(x => x.MemberId == memberId);
+        var paused = pref?.Paused ?? false;
+        var sessions = (from s in store.LiveSessions
+                        join e in store.Events on s.EventId equals e.EventId
+                        where s.MemberId == memberId && s.Status == "ACTIVE" && s.ActiveUntil > now &&
+                            e.LiveModeEnabled && e.Status == "ACTIVE" && e.StartsAt <= now && e.EndsAt > now
+                        orderby s.StartedAt descending
+                        select s).ToArray();
+        var general = pref?.GeneralUntil;
+        return new(paused, pref?.CommitFrom ?? "fits",
+            !paused && general > now ? general : null,
+            paused ? [] : sessions.Select(x => Map(x)).ToArray(), $"\"{pref?.RowVersion ?? 0}\"", now, pref?.PrivacyInitialized ?? false,
+            !paused && general > now ? pref?.GeneralShareId : null);
+    }
+
+    private LivePreference PreferenceForWrite(string memberId, string version)
+    {
+        if (string.IsNullOrWhiteSpace(version)) throw new DomainException("IF_MATCH_REQUIRED", 428);
+        var pref = store.LivePreferences.SingleOrDefault(x => x.MemberId == memberId);
+        if (version != $"\"{pref?.RowVersion ?? 0}\"") throw new DomainException("ETAG_MISMATCH", 412);
+        if (pref is null) { pref = new LivePreference { MemberId = memberId }; store.Add(pref); }
+        else if (!store.IsRelational) pref.RowVersion++;
+        pref.UpdatedAt = DateTimeOffset.UtcNow;
+        return pref;
+    }
+
+    public async Task<LiveStatusResponse> SetLivePreferenceAsync(string memberId, LivePreferenceUpdate body, string version, CancellationToken ct)
+    {
+        if (body.CommitFrom is not ("fits" or "above70" or "sci")) throw new DomainException("INVALID_COMMIT_POLICY");
+        if (!body.Paused) EnsureNotDeletionPending(memberId);
+        var pref = PreferenceForWrite(memberId, version);
+        pref.Paused = body.Paused;
+        pref.PrivacyInitialized = true;
+        pref.CommitFrom = body.CommitFrom;
+        if (pref.Paused)
+        {
+            pref.GeneralShareId = null;
+            pref.GeneralUntil = null;
+            foreach (var session in store.LiveSessions.Where(x => x.MemberId == memberId && x.Status == "ACTIVE").ToArray())
+                DisableSession(session);
+        }
+        await store.SaveAsync(ct);
+        return LiveStatus(memberId);
+    }
+
+    public async Task<LiveStatusResponse> ShareIntentAsync(string memberId, ShareIntentRequest body, string version, CancellationToken ct)
+    {
+        EnsureNotDeletionPending(memberId);
+        var pref = PreferenceForWrite(memberId, version);
+        if (pref.Paused) throw new DomainException("VISIBILITY_PAUSED", 409);
+        if (!HasConsent(memberId, "MATCHING") && !HasConsent(memberId, "MATCH"))
+            throw new DomainException("MATCHING_CONSENT_REQUIRED", 403);
+        var readyUntil = await store.ReadyUntilAsync(memberId, body.IntentId, ct);
+        if (readyUntil is null || body.Until <= DateTimeOffset.UtcNow) throw new DomainException("INTENT_NOT_READY", 409);
+        if (body.ShareId is not null && !Guid.TryParseExact(body.ShareId, "D", out _))
+            throw new DomainException("SHARE_ID_INVALID");
+        if (pref.GeneralUntil is null || pref.GeneralUntil <= DateTimeOffset.UtcNow || pref.GeneralShareId is null)
+            pref.GeneralShareId = body.ShareId ?? Guid.NewGuid().ToString("D");
+        else if (body.ShareId is not null && pref.GeneralShareId != body.ShareId)
+            throw new DomainException("SHARING_CHANGED", 409);
+        pref.GeneralUntil = Min(readyUntil.Value, body.Until);
+        await store.SaveAsync(ct);
+        return LiveStatus(memberId);
+    }
+
     public async Task<LiveModeResponse> StartLiveModeAsync(string memberId, string eventId, LiveModeRequest request, CancellationToken ct)
     {
+        await store.LockEventResourceAsync(eventId, ct);
         var evt = FindEventFor(memberId, eventId);
         if (request.DurationMinutes is < 5 or > 240) throw new DomainException("LIVE_MODE_DURATION_INVALID");
+        if (store.LivePreferences.Any(x => x.MemberId == memberId && x.Paused)) throw new DomainException("VISIBILITY_PAUSED", 409);
+        if (store.LiveSessions.Any(x => x.EventId != eventId && x.MemberId == memberId && x.Status == "ACTIVE" && x.ActiveUntil > DateTimeOffset.UtcNow))
+            throw new DomainException("ANOTHER_EVENT_LIVE", 409);
         // Mirror event.enforce_live_mode_session_consent so callers get a specific code, not RESOURCE_STATE_CONFLICT.
         var account = store.Accounts.SingleOrDefault(x => x.MemberId == memberId);
         if (account is not null && (account.Status != "ACTIVE" || account.DeletedAt is not null)) throw new DomainException("MEMBER_NOT_ACTIVE", 403);
@@ -1381,6 +1491,12 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (evt.Status == "PUBLISHED") { evt.Status = "ACTIVE"; evt.UpdatedAt = now; activated = true; }
         if (EventMatchingPolicies.EnsureDefault(store, evt.EventId, now) || activated) await store.SaveAsync(ct);
         var existing = store.LiveSessions.SingleOrDefault(x => x.EventId == eventId && x.MemberId == memberId && x.Status == "ACTIVE");
+        if (existing is not null && existing.ActiveUntil <= now)
+        {
+            DisableSession(existing);
+            await store.SaveAsync(ct);
+            existing = null;
+        }
         // Extending also moves the session to the latest grant: the database rejects an active
         // session that points at an older LIVE_MODE consent (the app records one before each Go Live).
         if (existing is not null) { existing.ActiveUntil = Min(now.AddMinutes(request.DurationMinutes), evt.EndsAt); existing.ConsentRecordId = consent.Id; await store.SaveAsync(ct); return Map(existing); }
@@ -1392,23 +1508,31 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return Map(row);
     }
 
-    public async Task<LiveModeResponse> ExtendLiveModeAsync(string memberId, string eventId, LiveModeExtendRequest request, string idempotencyKey, CancellationToken ct)
+    public Task<LiveModeResponse> ExtendLiveModeAsync(string memberId, string eventId, LiveModeExtendRequest request, string idempotencyKey, CancellationToken ct, string? version = null) =>
+        store.RunEventWriteAsync("event-write:live:" + memberId, null,
+            () => ExtendLockedAsync(memberId, eventId, request, idempotencyKey, ct, version), ct);
+
+    private async Task<LiveModeResponse> ExtendLockedAsync(string memberId, string eventId, LiveModeExtendRequest request, string idempotencyKey, CancellationToken ct, string? version)
     {
         if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
         if (request.DurationMinutes is < 5 or > 240) throw new DomainException("LIVE_MODE_DURATION_INVALID");
+        await store.LockEventResourceAsync(eventId, ct);
         var evt = FindEventFor(memberId, eventId);
         EnsureNotDeletionPending(memberId);
         var now = DateTimeOffset.UtcNow;
         var session = store.LiveSessions.SingleOrDefault(x => x.EventId == eventId && x.MemberId == memberId && x.Status == "ACTIVE");
+        if (request.SessionId is not null && session?.SessionId != request.SessionId)
+            throw new DomainException("LIVE_SESSION_CHANGED", 409);
+        if (session is null || session.ActiveUntil <= now || evt.EndsAt <= now) throw new DomainException("LIVE_MODE_NOT_ACTIVE", 409);
         const string scope = "event.extend_live_mode";
         var requestHash = Hash(scope, memberId, eventId, request.DurationMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture));
         var replay = store.IdempotencyRecords.SingleOrDefault(x => x.Scope == scope && x.ActorId == memberId && x.IdempotencyKey == idempotencyKey);
         if (replay is not null)
         {
             if (replay.RequestHash != requestHash) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
-            return session?.SessionId == replay.ResponseRef ? Map(session!) : throw new DomainException("LIVE_MODE_NOT_ACTIVE", 409);
+            return session.SessionId == replay.ResponseRef ? Map(session) : throw new DomainException("LIVE_MODE_NOT_ACTIVE", 409);
         }
-        if (session is null || session.ActiveUntil <= now || evt.EndsAt <= now) throw new DomainException("LIVE_MODE_NOT_ACTIVE", 409);
+        if (version is not null && version != Map(session).ETag) throw new DomainException("ETAG_MISMATCH", 412);
         if (!evt.LiveModeEnabled) throw new DomainException("LIVE_MODE_DISABLED", 409);
         // Same rule as Go Live: the database rejects an active session on an older or withdrawn LIVE_MODE consent.
         var consent = LatestGrantedConsent(memberId, "LIVE_MODE") ?? throw new DomainException("LIVE_MODE_CONSENT_REQUIRED", 403);
@@ -1422,13 +1546,23 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return Map(session);
     }
 
-    public async Task StopLiveModeAsync(string memberId, string eventId, CancellationToken ct)
+    public async Task StopLiveModeAsync(string memberId, string eventId, CancellationToken ct, string? expectedSessionId = null, string? version = null)
     {
         var session = store.LiveSessions.SingleOrDefault(x => x.EventId == eventId && x.MemberId == memberId && x.Status == "ACTIVE") ?? throw new DomainException("LIVE_MODE_NOT_ACTIVE", 404);
-        session.Status = "DISABLED"; session.RevokedAt = DateTimeOffset.UtcNow;
-        AddChange(memberId, "LIVE_MODE", eventId, "DELETE", null);
-        AddOutbox("LIVE_MODE", session.SessionId, "LiveModeChanged.v1", new { session_id = session.SessionId, event_id = eventId, member_id = memberId, session.Status });
+        if (expectedSessionId is not null && session.SessionId != expectedSessionId)
+            throw new DomainException("LIVE_SESSION_CHANGED", 409);
+        if (version is not null && version != Map(session).ETag) throw new DomainException("ETAG_MISMATCH", 412);
+        DisableSession(session);
         await store.SaveAsync(ct);
+    }
+
+    private void DisableSession(LiveModeSession session)
+    {
+        session.Status = "DISABLED";
+        session.UpdatedAt = DateTimeOffset.UtcNow;
+        session.RevokedAt = session.UpdatedAt;
+        AddChange(session.MemberId, "LIVE_MODE", session.EventId, "DELETE", null);
+        AddOutbox("LIVE_MODE", session.SessionId, "LiveModeChanged.v1", new { session_id = session.SessionId, event_id = session.EventId, member_id = session.MemberId, session.Status });
     }
 
     public async Task RecordPresenceAsync(string memberId, string eventId, PresenceRequest request, CancellationToken ct)
@@ -1445,17 +1579,121 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         await store.SaveAsync(ct);
     }
 
+    // Recipient only. Never disclose a decline or the sender's identity to a caller
+    // polling another member's requests. Only an exact, active acceptance reveals a name.
+    public IReadOnlyList<NearbyDecisionResponse> NearbyDecisions(string memberId, string[] requestIds, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (requestIds.Length is 0 or > 40 || requestIds.Any(id => string.IsNullOrWhiteSpace(id) || id.Length > 64))
+            throw new DomainException("NEARBY_REQUEST_IDS_INVALID");
+        EnsureNotDeletionPending(memberId);
+        var now = DateTimeOffset.UtcNow;
+        var inactive = InactiveRequestSenders;
+        var blocked = store.Blocks.Where(b => b.RemovedAt == null &&
+            (b.BlockerMemberId == memberId || b.BlockedMemberId == memberId))
+            .Select(b => b.BlockerMemberId == memberId ? b.BlockedMemberId : b.BlockerMemberId);
+        var rows = store.ConnectionRequests.Where(r => r.RecipientMemberId == memberId &&
+                requestIds.Contains(r.RequestId) && r.ContextId == null &&
+                (r.NearbyId != null || r.Note == "Met nearby on Ol-ga") &&
+                !inactive.Contains(r.SenderMemberId) && !blocked.Contains(r.SenderMemberId))
+            .Select(r => new
+            {
+                r.RequestId, r.NearbyId,
+                Pending = r.Status == "PENDING" && r.ExpiresAt > now,
+                Connected = r.Status == "ACCEPTED" && store.Connections.Any(c =>
+                    c.AcceptedRequestId == r.RequestId && c.Status == "ACTIVE" &&
+                    ((c.MemberLowId == memberId && c.MemberHighId == r.SenderMemberId) ||
+                     (c.MemberHighId == memberId && c.MemberLowId == r.SenderMemberId))),
+                Name = r.Status == "ACCEPTED" ? store.Profiles.Where(p => p.MemberId == r.SenderMemberId &&
+                    p.Status == "ACTIVE").Select(p => p.DisplayName).FirstOrDefault() : null
+            }).ToArray();
+        var results = rows.ToDictionary(x => x.RequestId);
+        return requestIds.Distinct().Select(id => results.TryGetValue(id, out var row)
+            ? new NearbyDecisionResponse(id, row.NearbyId, row.Connected ? "CONNECTED" : row.Pending ? "PENDING" : "CLOSED",
+                row.Connected ? row.Name : null)
+            : new NearbyDecisionResponse(id, null, "UNAVAILABLE", null)).ToArray();
+    }
+
+    // A creation replay intentionally masks declines. Never use that receipt
+    // as a Bluetooth grant. Check the exact pair and current state in one read.
+    public Task<bool> CanDeliverNearbyAsync(string memberId, string requestId, string nearbyId, string peerId, string kind, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (kind is not ("commit" or "accept" or "name") || !Guid.TryParseExact(nearbyId, "D", out _) || memberId == peerId)
+            return Task.FromResult(false);
+        var sender = kind == "accept" ? peerId : memberId;
+        var recipient = kind == "accept" ? memberId : peerId;
+        var pair = Pair(sender, recipient);
+        var now = DateTimeOffset.UtcNow;
+        var accounts = store.Accounts.Where(a => a.Status == "ACTIVE" && a.DeletedAt == null);
+        var profiles = store.Profiles.Where(p => p.Status == "ACTIVE");
+        var allowed = store.ConnectionRequests.Any(r =>
+            r.RequestId == requestId && r.SenderMemberId == sender && r.RecipientMemberId == recipient &&
+            r.ContextId == null && (r.NearbyId == nearbyId ||
+                (kind == "accept" && r.NearbyId == null && r.Note == "Met nearby on Ol-ga")) &&
+            r.ExpiresAt > now &&
+            accounts.Any(a => a.MemberId == sender && accounts.Any(b => b.MemberId == recipient && b.CommunityId == a.CommunityId)) &&
+            profiles.Any(p => p.MemberId == sender) && profiles.Any(p => p.MemberId == recipient) &&
+            !store.LivePreferences.Any(p => (p.MemberId == sender || p.MemberId == recipient) && p.Paused) &&
+            !store.Blocks.Any(b => b.RemovedAt == null &&
+                ((b.BlockerMemberId == sender && b.BlockedMemberId == recipient) ||
+                 (b.BlockerMemberId == recipient && b.BlockedMemberId == sender))) &&
+            (kind == "commit"
+                ? r.Status == "PENDING" && !store.Connections.Any(c => c.MemberLowId == pair.Low && c.MemberHighId == pair.High)
+                : r.Status == "ACCEPTED" && store.Connections.Any(c => c.AcceptedRequestId == r.RequestId &&
+                    c.MemberLowId == pair.Low && c.MemberHighId == pair.High && c.Status == "ACTIVE")));
+        return Task.FromResult(allowed);
+    }
+
     public Task<ConnectionRequestResponse> CreateConnectionRequestAsync(string senderId, ConnectionRequestCreate request, string idempotencyKey, CancellationToken ct)
     {
+        if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
         if (senderId == request.RecipientMemberId) throw new DomainException("SELF_CONNECTION_INVALID");
-        return store.RunEventWriteAsync($"connection-request:{PairKey(senderId, request.RecipientMemberId)}", null,
+        // Serialize quota checks across recipients, then take the existing unordered pair lock.
+        return store.RunEventWriteAsync($"connection-request:{PairKey(senderId, request.RecipientMemberId)}", "request-sender:" + senderId,
             () => CreateRequestLockedAsync(senderId, request, idempotencyKey, ct), ct);
     }
 
     private async Task<ConnectionRequestResponse> CreateRequestLockedAsync(string senderId, ConnectionRequestCreate request, string idempotencyKey, CancellationToken ct)
     {
         EnsureNotDeletionPending(senderId);
+        if (request.NearbyId is not null && (!Guid.TryParseExact(request.NearbyId, "D", out _) || request.ContextId is not null))
+            throw new DomainException("NEARBY_ID_INVALID");
+        var nearby = request.NearbyId is not null || request.Note?.Trim() == "Met nearby on Ol-ga";
+        if (nearby || request.ContextId is not null || request.MatchResultId is not null)
+        {
+            // Wait for either member's concurrent pause/stop to commit before evaluating eligibility.
+            await store.LockEventResourceAsync("live:" + senderId, ct);
+            await store.LockEventResourceAsync("live:" + request.RecipientMemberId, ct);
+        }
+        if (request.ContextId == SciInvitation) throw new DomainException("CONNECTION_NOT_ALLOWED", 403);
         if (request.ContextId is not null) return await CreateCommitAsync(senderId, request, idempotencyKey, ct);
+        // Legacy upgrades can retain a pre-existing request ID. Keep the client ID
+        // replayable even after that request has been answered on another device.
+        if (request.NearbyId is not null)
+        {
+            var prior = store.ConnectionRequests.SingleOrDefault(x => x.SenderMemberId == senderId && x.NearbyId == request.NearbyId);
+            if (prior is not null)
+            {
+                if (prior.RecipientMemberId != request.RecipientMemberId || prior.Note != request.Note?.Trim() ||
+                    prior.MatchResultId != request.MatchResultId || prior.CreationHash != null && prior.CreationHash != Hash(JsonSerializer.Serialize(request, JsonOptions)))
+                    throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+                return Map(prior) with { Status = "PENDING" };
+            }
+        }
+        var requestId = $"req_{Hash("social.request", senderId, idempotencyKey)[..32]}";
+        var fingerprint = Hash(JsonSerializer.Serialize(request, JsonOptions));
+        var replay = store.ConnectionRequests.SingleOrDefault(x => x.RequestId == requestId);
+        if (replay is not null)
+        {
+            if (replay.RecipientMemberId != request.RecipientMemberId || replay.Note != request.Note?.Trim() ||
+                replay.MatchResultId != request.MatchResultId || (replay.CreationHash is not null && replay.CreationHash != fingerprint))
+                throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+            return Map(replay) with { Status = "PENDING" };
+        }
+        if ((nearby || request.MatchResultId is not null) && store.LivePreferences.Any(x =>
+            (x.MemberId == senderId || x.MemberId == request.RecipientMemberId) && x.Paused))
+            throw new DomainException("VISIBILITY_PAUSED", 409);
         _ = FindProfile(senderId);
         _ = FindProfile(request.RecipientMemberId);
         if (IsBlocked(senderId, request.RecipientMemberId)) throw new DomainException("CONNECTION_NOT_ALLOWED", 403);
@@ -1463,7 +1701,24 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var now = DateTimeOffset.UtcNow;
         var existing = store.ConnectionRequests.SingleOrDefault(x => x.Status == "PENDING" &&
             x.SenderMemberId == senderId && x.RecipientMemberId == request.RecipientMemberId);
-        if (existing is not null && existing.ExpiresAt > now) return Map(existing);
+        if (existing is not null && existing.ExpiresAt > now)
+        {
+            if (request.NearbyId is not null && existing.NearbyId != request.NearbyId)
+            {
+                if (existing.ContextId is not null || existing.NearbyId is not null || existing.Note != "Met nearby on Ol-ga")
+                    throw new DomainException("PENDING_REQUEST_EXISTS", 409);
+                // Upgrade the legacy copy without publishing a second alert.
+                if (existing.MatchResultId != request.MatchResultId || request.Note?.Trim() != existing.Note)
+                    throw new DomainException("PENDING_REQUEST_EXISTS", 409);
+                existing.CreationHash = fingerprint;
+                existing.NearbyId = request.NearbyId;
+                existing.UpdatedAt = now;
+                AddChange(existing.RecipientMemberId, "CONNECTION_REQUEST", existing.RequestId, "UPSERT",
+                    new { existing.RequestId, existing.SenderMemberId, existing.Status, existing.ExpiresAt, existing.NearbyId });
+                await store.SaveAsync(ct);
+            }
+            return Map(existing);
+        }
         if (store.ConnectionRequests.Any(x => x.Status == "PENDING" && x.ExpiresAt > now &&
             x.SenderMemberId == request.RecipientMemberId && x.RecipientMemberId == senderId))
             throw new DomainException("INCOMING_REQUEST_EXISTS", 409);
@@ -1475,9 +1730,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             existing.UpdatedAt = now;
             await store.SaveAsync(ct);
         }
-        var row = new ConnectionRequest { SenderMemberId = senderId, RecipientMemberId = request.RecipientMemberId, ContextId = request.ContextId, MatchResultId = request.MatchResultId, Note = request.Note?.Trim(), ExpiresAt = DateTimeOffset.UtcNow.AddDays(Math.Clamp(request.ExpiresInDays, 1, 30)) };
+        var row = new ConnectionRequest { RequestId = requestId, CreationHash = fingerprint, NearbyId = request.NearbyId, SenderMemberId = senderId, RecipientMemberId = request.RecipientMemberId, ContextId = request.ContextId, MatchResultId = request.MatchResultId, Note = request.Note?.Trim(), ExpiresAt = DateTimeOffset.UtcNow.AddDays(Math.Clamp(request.ExpiresInDays, 1, 30)) };
         store.Add(row);
-        AddChange(request.RecipientMemberId, "CONNECTION_REQUEST", row.RequestId, "UPSERT", new { row.RequestId, row.SenderMemberId, row.Status, row.ExpiresAt });
+        AddChange(request.RecipientMemberId, "CONNECTION_REQUEST", row.RequestId, "UPSERT", new { row.RequestId, row.SenderMemberId, row.Status, row.ExpiresAt, request.NearbyId });
         AddOutbox("CONNECTION_REQUEST", row.RequestId, "ConnectionRequestCreated.v1", new { request_id = row.RequestId, sender_member_id = senderId, recipient_member_id = request.RecipientMemberId });
         await store.SaveAsync(ct);
         return Map(row);
@@ -1488,14 +1743,20 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
         // The ID comes from the sender's Idempotency-Key, so a retry finds and returns the same Commit.
         var requestId = $"cmt_{Hash("social.commit", senderId, idempotencyKey)[..32]}";
+        var fingerprint = Hash(JsonSerializer.Serialize(request, JsonOptions));
         var replay = store.ConnectionRequests.SingleOrDefault(x => x.RequestId == requestId);
         if (replay is not null)
         {
-            if (replay.RecipientMemberId != request.RecipientMemberId || replay.ContextId != request.ContextId) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+            if (replay.RecipientMemberId != request.RecipientMemberId || replay.ContextId != request.ContextId ||
+                replay.MatchResultId != request.MatchResultId ||
+                (replay.CreationHash is not null ? replay.CreationHash != fingerprint :
+                    replay.Note != CommitPlans.Encode(CommitPlans.Validate(request.Plan), request.Note)))
+                throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
             return Map(replay, CommitPlans.LimitPerEvent - CommitsUsed(senderId, replay.ContextId!));
         }
 
         var plan = CommitPlans.Validate(request.Plan);
+        await store.LockEventResourceAsync(request.ContextId!, ct);
         var evt = FindEventFor(senderId, request.ContextId!);
         // No meeting spots exist yet, so any SPOT is unknown.
         if (plan.WhereType == "SPOT") throw new DomainException("MEETING_SPOT_NOT_FOUND", 404);
@@ -1509,6 +1770,19 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             throw new DomainException("COMMIT_SENDER_NOT_LIVE", 403);
         if (!IsAttending(evt.EventId, request.RecipientMemberId)) throw new DomainException("EVENT_REGISTRATION_REQUIRED", 403);
 
+        if (!evt.LiveModeEnabled || evt.Status != "ACTIVE" || evt.StartsAt > now || evt.EndsAt <= now)
+            throw new DomainException("EVENT_NOT_LIVE", 409);
+        var recipient = request.RecipientMemberId;
+        var prefs = store.LivePreferences.Where(x => x.MemberId == senderId || x.MemberId == recipient).ToArray();
+        if (prefs.Any(x => x.Paused)) throw new DomainException("CONNECTION_NOT_ALLOWED", 403);
+        if (store.MatchingPolicies.Any(x => x.EventId == evt.EventId && x.Status == "ACTIVE" && x.CheckInRequired) &&
+            (!store.Registrations.Any(x => x.EventId == evt.EventId && x.MemberId == senderId && x.Status == "CHECKED_IN") ||
+             !store.Registrations.Any(x => x.EventId == evt.EventId && x.MemberId == recipient && x.Status == "CHECKED_IN")))
+            throw new DomainException("EVENT_CHECK_IN_REQUIRED", 403);
+        var policy = prefs.SingleOrDefault(x => x.MemberId == recipient)?.CommitFrom ?? "fits";
+        if (policy != "fits" && !await store.CanReceiveCommitAsync(recipient, senderId, evt.EventId, policy, request.MatchResultId, ct))
+            throw new DomainException("CONNECTION_NOT_ALLOWED", 403);
+
         var toRecipient = store.ConnectionRequests.Where(x => x.SenderMemberId == senderId && x.RecipientMemberId == request.RecipientMemberId).ToArray();
         // A declined Commit still counts as sent until it expires, so the sender can't tell.
         if (toRecipient.Any(x => x.ExpiresAt > now && (x.Status == "PENDING" || (x.Status == "DECLINED" && x.ContextId == evt.EventId))))
@@ -1521,7 +1795,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var stale = toRecipient.Where(x => x.Status == "PENDING" && x.ExpiresAt <= now).ToArray();
         foreach (var expired in stale) { expired.Status = "EXPIRED"; expired.UpdatedAt = now; }
         if (stale.Length > 0) await store.SaveAsync(ct);
-        var row = new ConnectionRequest { RequestId = requestId, SenderMemberId = senderId, RecipientMemberId = request.RecipientMemberId, ContextId = evt.EventId, MatchResultId = request.MatchResultId, Note = note, ExpiresAt = evt.EndsAt };
+        var row = new ConnectionRequest { RequestId = requestId, CreationHash = fingerprint, NearbyId = request.NearbyId, SenderMemberId = senderId, RecipientMemberId = request.RecipientMemberId, ContextId = evt.EventId, MatchResultId = request.MatchResultId, Note = note, ExpiresAt = evt.EndsAt };
         store.Add(row);
         AddChange(request.RecipientMemberId, "CONNECTION_REQUEST", row.RequestId, "UPSERT", new { request_id = row.RequestId, event_id = evt.EventId, row.Status, row.ExpiresAt });
         AddOutbox("CONNECTION_REQUEST", row.RequestId, "ConnectionRequestCreated.v1", new { request_id = row.RequestId, sender_member_id = senderId, recipient_member_id = request.RecipientMemberId, context_id = evt.EventId });
@@ -1545,19 +1819,27 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return Task.FromResult<IReadOnlyList<MeetingSpotResponse>>([]);
     }
 
-    public async Task<IReadOnlyList<IncomingCommitResponse>> GetIncomingCommitsAsync(string memberId, string? eventId, CancellationToken ct)
+    public async Task<IReadOnlyList<IncomingCommitResponse>> GetIncomingCommitsAsync(string memberId, string? eventId, CancellationToken ct, string? cursor = null)
     {
         var now = DateTimeOffset.UtcNow;
         ct.ThrowIfCancellationRequested();
         var blocked = store.Blocks.Where(b => b.RemovedAt == null &&
             (b.BlockerMemberId == memberId || b.BlockedMemberId == memberId))
             .Select(b => b.BlockerMemberId == memberId ? b.BlockedMemberId : b.BlockerMemberId);
-        var deleted = store.Accounts.Where(a => a.DeletedAt != null).Select(a => a.MemberId);
+        var inactive = InactiveRequestSenders;
         // Exclude invisible senders before limiting the inbox so they cannot crowd out visible requests.
-        var rows = store.ConnectionRequests
+        var openEvents = store.Events.Where(e => (e.Status == "ACTIVE" || e.Status == "PUBLISHED") && e.EndsAt > now).Select(e => e.EventId);
+        var query = store.ConnectionRequests
             .Where(x => x.RecipientMemberId == memberId && x.Status == "PENDING" && x.ExpiresAt > now && (eventId == null || x.ContextId == eventId))
-            .Where(x => !blocked.Contains(x.SenderMemberId) && !deleted.Contains(x.SenderMemberId))
-            .OrderByDescending(x => x.CreatedAt).ThenBy(x => x.RequestId).Take(100).ToArray();
+            .Where(x => x.ContextId == null || x.ContextId == SciInvitation || openEvents.Contains(x.ContextId))
+            .Where(x => !blocked.Contains(x.SenderMemberId) && !inactive.Contains(x.SenderMemberId));
+        if (cursor is not null)
+        {
+            var after = IncomingCursor.Parse(cursor);
+            query = query.Where(x => x.CreatedAt < after.CreatedAt ||
+                (x.CreatedAt == after.CreatedAt && string.Compare(x.RequestId, after.RequestId) > 0));
+        }
+        var rows = query.OrderByDescending(x => x.CreatedAt).ThenBy(x => x.RequestId).Take(IncomingCursor.PageSize).ToArray();
         var events = CommitEvents(rows);
         var profiles = ActiveProfiles(rows.Select(x => x.SenderMemberId));
         var matchIds = rows.Where(x => x.MatchResultId != null).Select(x => x.MatchResultId!.Value).Distinct().ToArray();
@@ -1568,19 +1850,25 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var profile = profiles.GetValueOrDefault(x.SenderMemberId);
             // A score counts only when it is this sender's match for this recipient.
             var score = x.MatchResultId is { } id && scores.TryGetValue(id, out var s) && s.RequesterId == x.SenderMemberId && s.CandidateId == memberId ? s.Score : (decimal?)null;
-            var isCommit = x.ContextId is not null;
+            var isCommit = IsEventCommit(x.ContextId);
             return new IncomingCommitResponse(x.RequestId, x.ContextId, isCommit ? events[x.ContextId!] : null, isCommit ? PlanOf(x) : null,
-                new CommitSenderSummary(profile?.Headline, profile?.Sector, Score: score), x.ExpiresAt, x.CreatedAt, isCommit ? null : x.Note);
+                new CommitSenderSummary(profile?.Headline, profile?.Sector, Score: score), x.ExpiresAt, x.CreatedAt, isCommit ? null : x.Note, isCommit ? null : x.NearbyId);
         }).ToArray();
     }
 
-    public Task<IReadOnlyList<OutgoingCommitResponse>> GetOutgoingCommitsAsync(string memberId, string? eventId, CancellationToken ct)
+    public Task<IReadOnlyList<OutgoingCommitResponse>> GetOutgoingCommitsAsync(string memberId, string? eventId, CancellationToken ct, string? cursor = null)
     {
         ct.ThrowIfCancellationRequested();
         var now = DateTimeOffset.UtcNow;
-        var rows = store.ConnectionRequests
-            .Where(x => x.SenderMemberId == memberId && (eventId == null || x.ContextId == eventId))
-            .OrderByDescending(x => x.CreatedAt).Take(100).ToArray();
+        var query = store.ConnectionRequests
+            .Where(x => x.SenderMemberId == memberId && (eventId == null || x.ContextId == eventId));
+        if (cursor is not null)
+        {
+            var after = IncomingCursor.Parse(cursor);
+            query = query.Where(x => x.CreatedAt < after.CreatedAt ||
+                (x.CreatedAt == after.CreatedAt && string.Compare(x.RequestId, after.RequestId) > 0));
+        }
+        var rows = query.OrderByDescending(x => x.CreatedAt).ThenBy(x => x.RequestId).Take(IncomingCursor.PageSize).ToArray();
         var events = CommitEvents(rows);
         var profiles = ActiveProfiles(rows.Select(x => x.RecipientMemberId));
         var acceptedIds = rows.Where(x => x.Status == "ACCEPTED").Select(x => x.RequestId).ToArray();
@@ -1597,7 +1885,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var accepted = x.Status == "ACCEPTED";
             // DECLINED is reported exactly like PENDING, then EXPIRED once the room closes.
             var status = accepted ? "ACCEPTED" : x.Status is "PENDING" or "DECLINED" && x.ExpiresAt > now ? "PENDING" : "EXPIRED";
-            var isCommit = x.ContextId is not null;
+            var isCommit = IsEventCommit(x.ContextId);
             return new OutgoingCommitResponse(x.RequestId, x.ContextId, isCommit ? events[x.ContextId!] : null, isCommit ? PlanOf(x) : null,
                 new CommitRecipientSummary(profile?.Headline, profile?.Sector, accepted ? profile?.DisplayName : null),
                 status, x.ExpiresAt, x.CreatedAt, accepted ? conversations.GetValueOrDefault(x.RequestId) : null, isCommit ? null : x.Note);
@@ -1609,11 +1897,36 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         EnsureNotDeletionPending(memberId);
         var row = store.ConnectionRequests.SingleOrDefault(x => x.RequestId == requestId && x.RecipientMemberId == memberId) ?? throw new DomainException("CONNECTION_REQUEST_NOT_FOUND", 404);
-        // A request from a member who is deleting their account is gone, as it is in the incoming list.
-        if (IsDeletionPending(row.SenderMemberId)) throw new DomainException("CONNECTION_REQUEST_NOT_FOUND", 404);
-        var isCommit = row.ContextId is not null;
+        // Use the same eligibility on stale clients and acceptance replays as in the inbox.
+        if (InactiveRequestSenders.Contains(row.SenderMemberId)) throw new DomainException("CONNECTION_REQUEST_NOT_FOUND", 404);
+        var isCommit = IsEventCommit(row.ContextId);
+        // A lost response can be retried after the request or event expires.
+        // Read the committed result without repeating contact or notification writes.
+        if (row.Status == "ACCEPTED" && request.Decision == "ACCEPT")
+        {
+            var prior = store.IdempotencyRecords.SingleOrDefault(x => x.Scope == AcceptScope &&
+                x.ActorId == memberId && x.IdempotencyKey == idempotencyKey);
+            if (prior is { StatusCode: 200 } && prior.ExpiresAt > DateTimeOffset.UtcNow)
+            {
+                if (prior.RequestHash != Hash(requestId, memberId, request.Decision))
+                    throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+                if (IsBlocked(row.SenderMemberId, memberId)) throw new DomainException("CONNECTION_NOT_ALLOWED", 403);
+                var pair = Pair(row.SenderMemberId, memberId);
+                var result = (from c in store.Connections
+                              join chat in store.Conversations on c.ConnectionId equals chat.ConnectionId
+                              where c.MemberLowId == pair.Low && c.MemberHighId == pair.High && c.Status == "ACTIVE" && chat.Status == "ACTIVE"
+                                && (c.AcceptedRequestId == requestId || c.ConnectionId == row.RepeatConnectionId)
+                              select new { c.ConnectionId, chat.ConversationId }).SingleOrDefault();
+                if (result is null || prior.ResponseRef != $"{result.ConnectionId}:{result.ConversationId}")
+                    throw new DomainException("CONNECTION_NOT_ALLOWED", 403);
+                return new ConnectionResponse(result.ConnectionId, row.SenderMemberId, "ACTIVE", result.ConversationId,
+                    store.Profiles.Where(x => x.MemberId == row.SenderMemberId).Select(x => x.DisplayName).FirstOrDefault());
+            }
+        }
         if (isCommit && row.Status != "PENDING") throw new DomainException("COMMIT_NOT_PENDING", 409);
-        if (isCommit && row.ExpiresAt <= DateTimeOffset.UtcNow) throw new DomainException("COMMIT_EXPIRED", 409);
+        if (isCommit && (row.ExpiresAt <= DateTimeOffset.UtcNow || !store.Events.Any(e => e.EventId == row.ContextId &&
+            (e.Status == "ACTIVE" || e.Status == "PUBLISHED") && e.EndsAt > DateTimeOffset.UtcNow)))
+            throw new DomainException("COMMIT_EXPIRED", 409);
         if (row.Status != "PENDING" || row.ExpiresAt <= DateTimeOffset.UtcNow) throw new DomainException("CONNECTION_REQUEST_NOT_PENDING", 409);
         if (request.Decision is not ("ACCEPT" or "DECLINE")) throw new DomainException("CONNECTION_DECISION_INVALID");
         if (request.Decision == "DECLINE")
@@ -1649,11 +1962,19 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
                 Hash(requestId, memberId, request.Decision), contacts, ct);
             return new(saved.ConnectionId, row.SenderMemberId, "ACTIVE", saved.ConversationId);
         }
+        if (store.IdempotencyRecords.Any(x => x.Scope == AcceptScope && x.ActorId == memberId && x.IdempotencyKey == idempotencyKey))
+            throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
+        void RememberAcceptance(string connectionId, string conversationId) => store.Add(new IdempotencyRecord
+        {
+            Scope = AcceptScope, ActorId = memberId, IdempotencyKey = idempotencyKey,
+            RequestHash = Hash(requestId, memberId, request.Decision), StatusCode = 200,
+            ResponseRef = $"{connectionId}:{conversationId}", ExpiresAt = DateTimeOffset.UtcNow.AddDays(1)
+        });
         var pair = Pair(row.SenderMemberId, row.RecipientMemberId);
         var existingConnection = store.Connections.SingleOrDefault(x => x.MemberLowId == pair.Low && x.MemberHighId == pair.High);
         if (existingConnection is not null)
         {
-            if (existingConnection.Status != "ACTIVE" || row.ContextId is null || !store.Events.Any(x => x.EventId == row.ContextId))
+            if (existingConnection.Status != "ACTIVE" || !IsEventCommit(row.ContextId) || !store.Events.Any(x => x.EventId == row.ContextId))
                 throw new DomainException("CONNECTION_EXISTS", 409);
             var existingConversation = store.Conversations.SingleOrDefault(x => x.ConnectionId == existingConnection.ConnectionId)
                 ?? throw new DomainException("CONNECTION_NOT_ALLOWED", 409);
@@ -1670,6 +1991,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             }
             AddOutbox("CONNECTION_REQUEST", row.RequestId, "CommitAccepted.v1", new { request_id = row.RequestId, sender_member_id = row.SenderMemberId,
                 recipient_member_id = row.RecipientMemberId, connection_id = existingConnection.ConnectionId, conversation_id = existingConversation.ConversationId });
+            RememberAcceptance(existingConnection.ConnectionId, existingConversation.ConversationId);
             await store.SaveAsync(ct);
             return new(existingConnection.ConnectionId, row.SenderMemberId, "ACTIVE", existingConversation.ConversationId);
         }
@@ -1682,6 +2004,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         store.Add(new ConversationParticipant { ConversationId = conversation.ConversationId, MemberId = row.RecipientMemberId });
         foreach (var id in new[] { row.SenderMemberId, row.RecipientMemberId }) AddChange(id, "CONNECTION", connection.ConnectionId, "UPSERT", new { connection.ConnectionId, member_id = id == row.SenderMemberId ? row.RecipientMemberId : row.SenderMemberId, conversation.ConversationId, connection.Status });
         AddOutbox("CONNECTION", connection.ConnectionId, "ConnectionAccepted.v1", new { connection_id = connection.ConnectionId, member_low_id = pair.Low, member_high_id = pair.High, conversation_id = conversation.ConversationId });
+        RememberAcceptance(connection.ConnectionId, conversation.ConversationId);
         await store.SaveAsync(ct);
         return new(connection.ConnectionId, row.SenderMemberId, connection.Status, conversation.ConversationId);
     }
@@ -2232,7 +2555,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         ExportRequest Request(ConnectionRequest x, bool sent)
         {
             var other = sent ? x.RecipientMemberId : x.SenderMemberId;
-            var isCommit = x.ContextId is not null;
+            var isCommit = IsEventCommit(x.ContextId);
             var status = sent && isCommit && x.Status != "ACCEPTED" ? (x.Status is "PENDING" or "DECLINED" && x.ExpiresAt > now ? "PENDING" : "EXPIRED") : x.Status;
             var known = connectedIds.Contains(other) || (sent && !isCommit);
             return new ExportRequest(x.RequestId, x.ContextId, status, isCommit ? PlanOf(x) : null, sent && !isCommit ? x.Note : null, known ? other : null, NameOf(other), x.CreatedAt, x.ExpiresAt);
@@ -2346,6 +2669,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     private static readonly string[] OpenPrivacyStatuses = ["OPEN", "VERIFIED", "PROCESSING"];
     // Active profiles of members who haven't asked to delete their account.
     private IQueryable<MemberProfile> ActiveProfileRows => store.Profiles.Where(p => p.Status == "ACTIVE" && !store.Accounts.Any(a => a.MemberId == p.MemberId && a.DeletedAt != null));
+    private IQueryable<string> InactiveRequestSenders =>
+        store.Accounts.Where(a => a.Status != "ACTIVE" || a.DeletedAt != null).Select(a => a.MemberId);
+
     private bool IsDeletionPending(string memberId) => store.Accounts.Any(x => x.MemberId == memberId && x.DeletedAt != null);
     private void EnsureNotDeletionPending(string memberId) { if (IsDeletionPending(memberId)) throw new DomainException("MEMBER_NOT_ACTIVE", 403); }
     // Sign-in and sign-up answer for a member waiting for deletion; due_at comes from their latest deletion request still in force.
@@ -2385,9 +2711,13 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     // Every Commit sent in the event counts, whatever happened to it.
     private int CommitsUsed(string senderId, string eventId) => store.ConnectionRequests.Count(x => x.SenderMemberId == senderId && x.ContextId == eventId);
     private bool IsAttending(string eventId, string memberId) => store.Registrations.Any(x => x.EventId == eventId && x.MemberId == memberId && (x.Status == "REGISTERED" || x.Status == "CHECKED_IN"));
+    private const string SciInvitation = "SCI_INVITATION";
+    private const string AcceptScope = "social.accept_connection_request";
+    private static bool IsEventCommit(string? contextId) => contextId is not null && contextId != SciInvitation;
+
     private Dictionary<string, CommitEventSummary> CommitEvents(ConnectionRequest[] rows)
     {
-        var ids = rows.Where(x => x.ContextId != null).Select(x => x.ContextId!).Distinct().ToArray();
+        var ids = rows.Where(x => IsEventCommit(x.ContextId)).Select(x => x.ContextId!).Distinct().ToArray();
         var names = store.Events.Where(x => ids.Contains(x.EventId)).ToDictionary(x => x.EventId, x => x.Name);
         return ids.ToDictionary(id => id, id => new CommitEventSummary(id, names.GetValueOrDefault(id, "")));
     }
@@ -2439,7 +2769,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             .ToDictionary(x => x.ConversationId, x => x.MutedUntil);
         var originalRequests = connections.ToDictionary(x => x.AcceptedRequestId, x => x.ConnectionId);
         var requestIds = originalRequests.Keys.ToArray();
-        var plans = store.ConnectionRequests.Where(x => x.Status == "ACCEPTED" && x.ContextId != null
+        var plans = store.ConnectionRequests.Where(x => x.Status == "ACCEPTED" && x.ContextId != null && x.ContextId != SciInvitation
             && (requestIds.Contains(x.RequestId) || (x.RepeatConnectionId != null && connectionIds.Contains(x.RepeatConnectionId))))
             .AsEnumerable().GroupBy(x => x.RepeatConnectionId ?? originalRequests[x.RequestId])
             .ToDictionary(x => x.Key, x => PlanOf(x.OrderByDescending(r => r.RespondedAt ?? r.CreatedAt)
@@ -2667,7 +2997,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         attendeeCount, liveCount, isRegistered, registrationStatus, registrationETag, x.HostMemberId, x.Capacity, x.Theme,
         venuePackage, x.Capacity is { } capacity ? Math.Max(0, capacity - attendeeCount) : null,
         Description: x.Description, VenueId: x.VenueId);
-    private static LiveModeResponse Map(LiveModeSession x) => new(x.SessionId, x.EventId, x.Status, x.ActiveUntil);
+    private static LiveModeResponse Map(LiveModeSession x) => new(x.SessionId, x.EventId, x.Status, x.ActiveUntil, $"\"{x.RowVersion}\"");
     private static ConnectionRequestResponse Map(ConnectionRequest x) => new(x.RequestId, x.SenderMemberId, x.RecipientMemberId, x.Status, x.ExpiresAt);
     // The sender sees a declined Commit as PENDING.
     private static ConnectionRequestResponse Map(ConnectionRequest x, int commitsRemaining) => new(x.RequestId, x.SenderMemberId, x.RecipientMemberId, x.Status == "DECLINED" ? "PENDING" : x.Status, x.ExpiresAt, Math.Max(0, commitsRemaining));

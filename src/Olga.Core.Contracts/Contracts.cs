@@ -82,16 +82,20 @@ public sealed record AdminEventReportAttendee(string MemberId, string? DisplayNa
     int CommitsSent, int CommitsReceived, int ConnectionsMade, int? Matches);
 public sealed record AdminEventReportResponse(string EventId, string Name, DateTimeOffset StartsAt, DateTimeOffset EndsAt, bool Ended,
     int Registrations, int CheckIns, int NoShows, int CommitsSent, int ConnectionsMade, int? Matches, DateTimeOffset GeneratedAt, IReadOnlyList<AdminEventReportAttendee> Attendees);
+public sealed record LiveStatusResponse(bool Paused, string CommitFrom, DateTimeOffset? GeneralUntil,
+    LiveModeResponse[] Sessions, string ETag, DateTimeOffset ServerTime, bool PrivacyInitialized = false, string? GeneralShareId = null);
+public sealed record LivePreferenceUpdate(bool Paused, string CommitFrom);
+public sealed record ShareIntentRequest(string IntentId, DateTimeOffset Until, string? ShareId = null);
 public sealed record LiveModeRequest(int DurationMinutes = 60);
 // Adds duration_minutes (5-240) to the current active_until, capped at the event's end.
-public sealed record LiveModeExtendRequest(int DurationMinutes);
-public sealed record LiveModeResponse(string SessionId, string EventId, string Status, DateTimeOffset ActiveUntil);
+public sealed record LiveModeExtendRequest(int DurationMinutes, string? SessionId = null);
+public sealed record LiveModeResponse(string SessionId, string EventId, string Status, DateTimeOffset ActiveUntil, string? ETag = null);
 public sealed record PresenceRequest(string CoarseCell, DateTimeOffset ObservedAt, string Source = "FOREGROUND_GEO");
 // A Commit is a connection request with context_id = event_id: a short meeting in that room.
 // where.type: THEIR_CHOICE or SPOT (with spot_id); when: NOW, IN_10_MIN, NEXT_BREAK or AFTER_SESSION.
 public sealed record CommitPlanWhere(string Type, string? SpotId = null);
 public sealed record CommitPlan(CommitPlanWhere? Where, string? When);
-public sealed record ConnectionRequestCreate(string RecipientMemberId, int ExpiresInDays = 14, string? ContextId = null, long? MatchResultId = null, string? Note = null, CommitPlan? Plan = null);
+public sealed record ConnectionRequestCreate(string RecipientMemberId, int ExpiresInDays = 14, string? ContextId = null, long? MatchResultId = null, string? Note = null, CommitPlan? Plan = null, string? NearbyId = null);
 // commits_remaining is set for Commits only.
 public sealed record ConnectionRequestResponse(string RequestId, string SenderMemberId, string RecipientMemberId, string Status, DateTimeOffset ExpiresAt, int? CommitsRemaining = null);
 public sealed record ConnectionDecisionRequest(string Decision);
@@ -103,7 +107,8 @@ public sealed record CommitEventSummary(string EventId, string Name);
 // Before Accept the sender is described only by role: never name, photo, contact details or member ID.
 public sealed record CommitSenderSummary(string? Headline, string? RoleCategory, string? Want = null, decimal? Score = null);
 // A general request (sent without an event) has context_id, event and plan null, and carries the sender's note instead.
-public sealed record IncomingCommitResponse(string RequestId, string? ContextId, CommitEventSummary? Event, CommitPlanResponse? Plan, CommitSenderSummary Sender, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? Note = null);
+public sealed record NearbyDecisionResponse(string RequestId, string? NearbyId, string Status, string? DisplayName);
+public sealed record IncomingCommitResponse(string RequestId, string? ContextId, CommitEventSummary? Event, CommitPlanResponse? Plan, CommitSenderSummary Sender, DateTimeOffset ExpiresAt, DateTimeOffset CreatedAt, string? Note = null, string? NearbyId = null);
 // display_name and conversation_id are present only once ACCEPTED.
 public sealed record CommitRecipientSummary(string? Headline, string? RoleCategory, string? DisplayName = null);
 // status is only PENDING, ACCEPTED or EXPIRED: a decline looks like PENDING until it expires.

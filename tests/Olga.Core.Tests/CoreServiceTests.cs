@@ -536,6 +536,248 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Incoming_cursor_preserves_requests_with_identical_timestamps()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i <= IncomingCursor.PageSize; i++)
+            db.SocialConnectionRequests.Add(new ConnectionRequest { RequestId = $"r{i:D3}", SenderMemberId = $"s{i}",
+                RecipientMemberId = "B", CreatedAt = now, ExpiresAt = now.AddDays(1) });
+        await db.SaveChangesAsync();
+        var first = await service.GetIncomingCommitsAsync("B", null, default);
+        Assert.Equal(IncomingCursor.PageSize, first.Count);
+        var second = await service.GetIncomingCommitsAsync("B", null, default, IncomingCursor.Encode(first[^1]));
+        Assert.Equal("r100", Assert.Single(second).RequestId);
+        await AssertCode("CURSOR_INVALID", 400, () => service.GetIncomingCommitsAsync("B", null, default, "invalid"));
+    }
+
+    [Fact]
+    public async Task Sent_cursor_preserves_requests_with_identical_timestamps()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i <= IncomingCursor.PageSize; i++)
+            db.SocialConnectionRequests.Add(new ConnectionRequest { RequestId = $"q{i:D3}", SenderMemberId = "A",
+                RecipientMemberId = $"r{i}", CreatedAt = now, ExpiresAt = now.AddDays(1) });
+        await db.SaveChangesAsync();
+        var first = await service.GetOutgoingCommitsAsync("A", null, default);
+        Assert.Equal(IncomingCursor.PageSize, first.Count);
+        var cursor = IncomingCursor.Encode(first[^1].CreatedAt, first[^1].RequestId);
+        var second = await service.GetOutgoingCommitsAsync("A", null, default, cursor);
+        Assert.Equal("q100", Assert.Single(second).RequestId);
+        await AssertCode("CURSOR_INVALID", 400, () => service.GetOutgoingCommitsAsync("A", null, default, "invalid"));
+    }
+
+    [Fact]
+    public async Task First_privacy_save_overrides_backfill_and_prevents_nearby_requests()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        db.Set<LivePreference>().Add(new LivePreference { MemberId = "B", GeneralShareId = "old",
+            GeneralUntil = DateTimeOffset.UtcNow.AddHours(1) });
+        await db.SaveChangesAsync();
+        var legacy = service.LiveStatus("B");
+        Assert.False(legacy.PrivacyInitialized);
+        Assert.Equal("old", legacy.GeneralShareId);
+        var paused = await service.SetLivePreferenceAsync("B", new(true, "sci"), legacy.ETag, default);
+        Assert.True(paused.PrivacyInitialized);
+        Assert.Null(paused.GeneralShareId);
+        Assert.Null(paused.GeneralUntil);
+        Assert.Equal("sci", paused.CommitFrom);
+        var id = Guid.NewGuid().ToString("D");
+        await AssertCode("VISIBILITY_PAUSED", 409, () =>
+            service.CreateConnectionRequestAsync("A", new("B", NearbyId: id), id, default));
+        await AssertCode("VISIBILITY_PAUSED", 409, () =>
+            service.CreateConnectionRequestAsync("A", new("B", Note: "Met nearby on Ol-ga"), "old-phone", default));
+        Assert.Empty(db.SocialConnectionRequests);
+    }
+
+    [PostgreSqlFact]
+    public async Task Invitation_reuses_pending_nearby_pair_and_replays_the_same_id_after_decline()
+    {
+        await using var source = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_TEST_POSTGRES")!);
+        var repo = new NpgsqlSocialCapitalRepository(source, IdentityProtector);
+        var id = Guid.NewGuid().ToString("N");
+        var peer = "peer_" + id;
+        var token = Guid.NewGuid().ToString("N");
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
+        await using var seed = source.CreateCommand("""
+            INSERT INTO iam.member(member_id,community_id,status) VALUES (@id,'olga','ACTIVE'),(@peer,'olga','ACTIVE');
+            INSERT INTO social.contact_record(contact_record_id,owner_member_id,label_ciphertext,source_type,expires_at)
+            VALUES (@id,@id,decode('00','hex'),'MANUAL',now()+interval '7 days');
+            INSERT INTO social.contact_link(link_id,owner_member_id,contact_record_pk,origin_type,lifecycle_state)
+            SELECT @id,@id,contact_record_pk,'IMPORT','INVITED' FROM social.contact_record WHERE contact_record_id=@id;
+            INSERT INTO social.invite_batch(batch_id,owner_member_id,status,approved_at,expires_at)
+            VALUES (@id,@id,'APPROVED',now(),now()+interval '1 day');
+            INSERT INTO social.invitation(invitation_id,invite_batch_pk,contact_link_pk,owner_member_id,batch_position,token_hash,expires_at)
+            SELECT @id,b.invite_batch_pk,l.contact_link_pk,@id,1,@hash,now()+interval '1 day'
+            FROM social.invite_batch b CROSS JOIN social.contact_link l WHERE b.batch_id=@id AND l.link_id=@id;
+            INSERT INTO social.connection_request(connection_request_id,sender_member_id,recipient_member_id,nearby_id,status,expires_at)
+            VALUES (@id,@peer,@id,@nearby,'PENDING',now()+interval '1 day');
+            """);
+        seed.Parameters.AddWithValue("id", id);
+        seed.Parameters.AddWithValue("peer", peer);
+        seed.Parameters.AddWithValue("hash", hash);
+        seed.Parameters.AddWithValue("nearby", Guid.NewGuid().ToString("D"));
+        await seed.ExecuteNonQueryAsync();
+        try
+        {
+            await using var batch = source.CreateCommand("UPDATE social.invite_batch SET status=@status WHERE batch_id=@id");
+            batch.Parameters.AddWithValue("id", id);
+            var status = batch.Parameters.AddWithValue("status", "CANCELLED");
+            await batch.ExecuteNonQueryAsync();
+            await AssertCode("INVITATION_NOT_FOUND", 404, () => repo.OpenInvitationAsync(peer, token, default));
+            await AssertCode("INVITATION_NOT_FOUND", 404, () => repo.AcceptInvitationAsync(peer, token, id, default));
+            status.Value = "APPROVED";
+            await batch.ExecuteNonQueryAsync();
+            var result = await repo.AcceptInvitationAsync(peer, token, id, default);
+            Assert.Equal(id, result.ConnectionRequestId);
+            await using var decline = source.CreateCommand("""
+                UPDATE social.connection_request SET status='DECLINED',responded_at=now()
+                WHERE connection_request_id=@id AND nearby_id IS NOT NULL AND status='PENDING' AND context_id IS NULL
+                """);
+            decline.Parameters.AddWithValue("id", id);
+            Assert.Equal(1, await decline.ExecuteNonQueryAsync());
+            Assert.Equal(result, await repo.AcceptInvitationAsync(peer, token, id, default));
+            await using var count = source.CreateCommand("SELECT count(*) FROM social.connection_request WHERE sender_member_id=@peer");
+            count.Parameters.AddWithValue("peer", peer);
+            Assert.Equal(1L, (long)(await count.ExecuteScalarAsync())!);
+        }
+        finally
+        {
+            await using var cleanup = source.CreateCommand("""
+                DELETE FROM social.invitation WHERE invitation_id=@id;
+                DELETE FROM social.invite_batch WHERE batch_id=@id;
+                DELETE FROM social.contact_link WHERE link_id=@id;
+                DELETE FROM social.contact_record WHERE contact_record_id=@id;
+                DELETE FROM social.connection_request WHERE sender_member_id=@peer;
+                DELETE FROM iam.member WHERE member_id IN (@id,@peer);
+                """);
+            cleanup.Parameters.AddWithValue("id", id);
+            cleanup.Parameters.AddWithValue("peer", peer);
+            await cleanup.ExecuteNonQueryAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("SCI_INVITATION")]
+    [InlineData("E")]
+    public async Task Inactive_senders_cannot_fill_inbox_pages_or_be_accepted_from_stale_cards(string? context)
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var sent = await service.CreateConnectionRequestAsync("A", Commit("B"), "visible", default);
+        db.MemberAccounts.Add(new MemberAccount { MemberId = "inactive", CommunityId = "olga", Status = "SUSPENDED" });
+        for (var i = 0; i < IncomingCursor.PageSize; i++)
+            db.SocialConnectionRequests.Add(new ConnectionRequest { RequestId = $"paused-{i}", SenderMemberId = "inactive",
+                RecipientMemberId = "B", ContextId = context, CreatedAt = DateTimeOffset.UtcNow.AddSeconds(1),
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(1) });
+        await db.SaveChangesAsync();
+        Assert.Equal(sent.RequestId, Assert.Single(await service.GetIncomingCommitsAsync("B", null, default)).RequestId);
+        await AssertCode("CONNECTION_REQUEST_NOT_FOUND", 404, () =>
+            service.DecideConnectionRequestAsync("B", "paused-0", new("ACCEPT"), "stale", default));
+    }
+
+    [Fact]
+    public async Task Nearby_delivery_requires_current_consent_even_after_a_successful_retry()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var id = Guid.NewGuid().ToString("D");
+        var body = new ConnectionRequestCreate("B", NearbyId: id);
+        var sent = await service.CreateConnectionRequestAsync("A", body, id, default);
+        NearbyDecisionResponse Read(string who) => Assert.Single(service.NearbyDecisions(who, [sent.RequestId], default));
+        Assert.Equal("PENDING", Read("B").Status);
+        Assert.Null(Read("B").DisplayName);
+        Assert.Equal("UNAVAILABLE", Read("A").Status);
+        Task<bool> Can(string actor, string peer, string kind) =>
+            service.CanDeliverNearbyAsync(actor, sent.RequestId, id, peer, kind, default);
+        Assert.True(await Can("A", "B", "commit"));
+        var privacy = new LivePreference { MemberId = "B", Paused = true };
+        db.Set<LivePreference>().Add(privacy);
+        await db.SaveChangesAsync();
+        Assert.False(await Can("A", "B", "commit"));
+        privacy.Paused = false;
+        var row = Assert.Single(db.SocialConnectionRequests);
+        row.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
+        Assert.False(await Can("A", "B", "commit"));
+        row.ExpiresAt = DateTimeOffset.UtcNow.AddDays(1);
+        await db.SaveChangesAsync();
+        Assert.True(await Can("A", "B", "commit"));
+        Assert.False(await Can("B", "A", "commit"));
+        Assert.False(await Can("A", "B", "name"));
+        Assert.False(await Can("B", "A", "accept"));
+        Assert.False(await service.CanDeliverNearbyAsync("A", sent.RequestId, Guid.NewGuid().ToString("D"), "B", "commit", default));
+        await service.DecideConnectionRequestAsync("B", sent.RequestId, new("ACCEPT"), id + "-answer", default);
+        Assert.False(await Can("A", "B", "commit"));
+        Assert.Equal("CONNECTED", Read("B").Status);
+        Assert.Equal("A", Read("B").DisplayName);
+        Assert.True(await Can("B", "A", "accept"));
+        Assert.True(await Can("A", "B", "name"));
+        await service.BlockAsync("B", new("A"), default);
+        Assert.False(await Can("A", "B", "name"));
+        Assert.Equal("UNAVAILABLE", Read("B").Status);
+        Assert.Null(Read("B").DisplayName);
+        Assert.False(await Can("B", "A", "accept"));
+    }
+
+    [Fact]
+    public async Task Legacy_nearby_upgrade_keeps_one_request_even_after_answer()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var old = new ConnectionRequestCreate("B", Note: "Met nearby on Ol-ga");
+        var first = await service.CreateConnectionRequestAsync("A", old, "legacy", default);
+        var key = Guid.NewGuid().ToString("D");
+        var current = old with { NearbyId = key };
+        var upgraded = await service.CreateConnectionRequestAsync("A", current, key, default);
+        Assert.Equal(first.RequestId, upgraded.RequestId);
+        Assert.Equal(key, Assert.Single(await service.GetIncomingCommitsAsync("B", null, default)).NearbyId);
+        await service.DecideConnectionRequestAsync("B", first.RequestId, new("DECLINE"), "answer", default);
+        var retry = await service.CreateConnectionRequestAsync("A", current, key, default);
+        Assert.Equal("CLOSED", Assert.Single(service.NearbyDecisions("B", [retry.RequestId], default)).Status);
+        Assert.False(await service.CanDeliverNearbyAsync("A", retry.RequestId, key, "B", "commit", default));
+        Assert.Equal(first.RequestId, retry.RequestId);
+        Assert.Equal("PENDING", retry.Status);
+        Assert.Single(db.SocialConnectionRequests);
+    }
+
+    [Fact]
+    public async Task Nearby_retry_after_decline_does_not_recreate_the_request()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var key = Guid.NewGuid().ToString("D");
+        var body = new ConnectionRequestCreate("B", NearbyId: key);
+        var first = await service.CreateConnectionRequestAsync("A", body, key, default);
+        await service.DecideConnectionRequestAsync("B", first.RequestId, new("DECLINE"), "answer", default);
+        var replay = await service.CreateConnectionRequestAsync("A", body, key, default);
+        Assert.Equal(first.RequestId, replay.RequestId);
+        Assert.Empty(await service.GetIncomingCommitsAsync("B", null, default));
+    }
+
+    [Fact]
+    public async Task Pause_ends_discovery_without_removing_sent_requests_or_reopening_on_resume()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var sent = await service.CreateConnectionRequestAsync("A", Commit("B"), "before-pause", default);
+        var status = service.LiveStatus("A");
+        Assert.Single(status.Sessions);
+        await AssertCode("LIVE_SESSION_CHANGED", 409, () => service.StopLiveModeAsync("A", "E", default, "older"));
+        await AssertCode("ETAG_MISMATCH", 412, () => service.StopLiveModeAsync("A", "E", default, status.Sessions[0].SessionId, "stale"));
+        var paused = await service.SetLivePreferenceAsync("A", new(true, "fits"), status.ETag, default);
+        Assert.Empty(paused.Sessions);
+        Assert.Equal(sent.RequestId, Assert.Single(await service.GetIncomingCommitsAsync("B", null, default)).RequestId);
+        await AssertCode("ETAG_MISMATCH", 412, () => service.SetLivePreferenceAsync("A", new(false, "fits"), status.ETag, default));
+        Assert.Empty((await service.SetLivePreferenceAsync("A", new(false, "fits"), paused.ETag, default)).Sessions);
+    }
+
+    [Fact]
     public async Task Hidden_senders_cannot_displace_a_visible_commit_from_the_inbox()
     {
         await using var db = Db();
@@ -1029,6 +1271,8 @@ public sealed class CoreServiceTests
         var sent = await service.CreateConnectionRequestAsync("A", Commit("B"), "commit-1", default);
         var replay = await service.CreateConnectionRequestAsync("A", Commit("B"), "commit-1", default);
 
+        await AssertCode("IDEMPOTENCY_KEY_REUSED", 409, () =>
+            service.CreateConnectionRequestAsync("A", Commit("B", "NEXT_BREAK"), "commit-1", default));
         Assert.Equal(("PENDING", 4, endsAt), (sent.Status, sent.CommitsRemaining, sent.ExpiresAt));
         Assert.Equal((sent.RequestId, 4), (replay.RequestId, replay.CommitsRemaining));
         Assert.Single(db.SocialConnectionRequests);
@@ -1242,9 +1486,35 @@ public sealed class CoreServiceTests
         var outgoing = (await service.GetOutgoingCommitsAsync("A", "E", default)).Single(x => x.RequestId == sent.RequestId);
         Assert.Equal(("ACCEPTED", "B", accepted.ConversationId), (outgoing.Status, outgoing.Recipient.DisplayName, outgoing.ConversationId));
         Assert.Equal("A", (await service.GetVisibleProfileAsync("B", "A", default)).DisplayName);
+        Assert.Equal(accepted, await service.DecideConnectionRequestAsync("B", sent.RequestId, new("ACCEPT"), "accept-c3", default));
         await AssertCode("COMMIT_NOT_PENDING", 409, () => service.DecideConnectionRequestAsync("B", sent.RequestId, new("ACCEPT"), "accept-c4", default));
         await AssertCode("COMMIT_EXPIRED", 409, () => service.DecideConnectionRequestAsync("C", stale.RequestId, new("ACCEPT"), "accept-c5", default));
         Assert.Empty(await service.GetIncomingCommitsAsync("C", null, default));
+    }
+
+    [Fact]
+    public async Task Invitation_is_not_an_event_and_accept_retry_only_reads_the_original_result()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var row = new ConnectionRequest { RequestId = "sci", SenderMemberId = "A", RecipientMemberId = "B",
+            ContextId = "SCI_INVITATION", ExpiresAt = DateTimeOffset.UtcNow.AddHours(1) };
+        db.SocialConnectionRequests.Add(row);
+        await db.SaveChangesAsync();
+        Assert.Null(Assert.Single(await service.GetIncomingCommitsAsync("B", null, default)).Plan);
+        Assert.Empty(await service.GetIncomingCommitsAsync("B", "E", default));
+        Assert.Null(Assert.Single(await service.GetOutgoingCommitsAsync("A", null, default)).Plan);
+        var accepted = await service.DecideConnectionRequestAsync("B", "sci", new("ACCEPT"), "accept-sci", default);
+        Assert.NotNull(accepted);
+        row.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await db.SaveChangesAsync();
+        Assert.Equal(accepted, await service.DecideConnectionRequestAsync("B", "sci", new("ACCEPT"), "accept-sci", default));
+        await AssertCode("CONNECTION_REQUEST_NOT_PENDING", 409, () => service.DecideConnectionRequestAsync("B", "sci", new("ACCEPT"), "wrong-key", default));
+        await AssertCode("CONNECTION_REQUEST_NOT_FOUND", 404, () => service.DecideConnectionRequestAsync("A", "sci", new("ACCEPT"), "accept-sci", default));
+        await service.BlockAsync("B", new("A"), default);
+        await AssertCode("CONNECTION_NOT_ALLOWED", 403, () => service.DecideConnectionRequestAsync("B", "sci", new("ACCEPT"), "accept-sci", default));
+        Assert.Single(db.SocialConnections);
+        Assert.Single(db.ChatConversations);
     }
 
     [Fact]
@@ -1260,8 +1530,9 @@ public sealed class CoreServiceTests
         Assert.NotEqual(first.RequestId, next.RequestId);
         Assert.True((await service.GetConversationAsync("B", connected.ConversationId, default)).CanSend);
         await service.SendMessageAsync("B", connected.ConversationId, new("repeat-message-2", "Sounds good"), "repeat-send-2", default);
+        await AssertCode("IDEMPOTENCY_KEY_REUSED", 409, () => service.DecideConnectionRequestAsync("B", next.RequestId, new("ACCEPT"), "repeat-accept-first", default));
         var accepted = await service.DecideConnectionRequestAsync("B", next.RequestId, new("ACCEPT"), "repeat-accept-next", default);
-        await AssertCode("COMMIT_NOT_PENDING", 409, () => service.DecideConnectionRequestAsync("B", next.RequestId, new("ACCEPT"), "repeat-accept-next", default));
+        Assert.Equal(accepted, await service.DecideConnectionRequestAsync("B", next.RequestId, new("ACCEPT"), "repeat-accept-next", default));
         Assert.Equal(connected.ConnectionId, accepted!.ConnectionId);
         Assert.Equal(connected.ConversationId, accepted.ConversationId);
         Assert.Equal(first.RequestId, Assert.Single(db.SocialConnections).AcceptedRequestId);
@@ -1596,6 +1867,7 @@ public sealed class CoreServiceTests
         SeedMembersAndEvent(db);
         SeedCommunityAccounts(db, new[] { "A", "B" }.Concat(others).ToArray());
         await db.SaveChangesAsync();
+        db.EventRecords.Single(x => x.EventId == "E").Status = "ACTIVE";
         db.MemberProfiles.Single(x => x.MemberId == "A").Headline = "A headline";
         db.MemberProfiles.Single(x => x.MemberId == "A").Sector = "SALES";
         foreach (var id in others) db.MemberProfiles.Add(new MemberProfile { MemberId = id, DisplayName = id, Status = "ACTIVE" });

@@ -304,9 +304,18 @@ POST /v1/invitations/{invitation_id}/resend
 POST /v1/invitations/{invitation_id}/revoke
 POST /v1/invitations/{token}/open       (no Idempotency-Key required)
 POST /v1/invitations/{token}/accept
-GET  /v1/me/invitations
+GET  /v1/me/invitations?limit=50&cursor={opaque_cursor}
 POST /v1/me/invitations/{invitation_id}/accept
 ```
+
+Omit the cursor on the first page. With a limit or cursor, the response contains
+`items` and an optional `next_cursor`. Send that cursor URL-encoded and unchanged
+until it is absent or null. The limit is 1–100. Calls without query parameters
+retain the original array response of up to 50 invitations for older clients.
+
+Keep the last successful page visible when a refresh fails and offer a retry.
+A pending SCI link can return to `JOINED` after request expiry. A decline stays
+private through the original expiry. The app should use the server lifecycle.
 
 Do not show an accepted member who originally imported them.
 

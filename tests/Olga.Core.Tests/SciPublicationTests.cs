@@ -1,6 +1,9 @@
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
+using Olga.Core.Application;
 using Olga.Core.Infrastructure;
 using Olga.Core.Worker;
 
@@ -109,6 +112,12 @@ public sealed class SciPublicationTests
         await using var transaction = await connection.BeginTransactionAsync();
         await using var check = new NpgsqlCommand("", connection, transaction);
         check.Parameters.AddWithValue("owner", owner);
+        async Task<bool> CanCommit()
+        {
+            await using var db = new CoreDbContext(new DbContextOptionsBuilder<CoreDbContext>().UseNpgsql(connection).Options);
+            await db.Database.UseTransactionAsync(transaction);
+            return await ((ICoreStore)db).CanReceiveCommitAsync(owner, owner + "_peer", "event", "sci", null, default);
+        }
         async Task Execute(string sql)
         {
             check.CommandText = sql;
@@ -138,9 +147,11 @@ public sealed class SciPublicationTests
             UPDATE social.sci_contact_projection SET counts_in_sci=false WHERE owner_member_id=@owner;
             UPDATE social.sci_summary_projection SET sci_count=0,potential_count=1 WHERE owner_member_id=@owner;
             """);
+        Assert.False(await CanCommit());
         await Execute(repair);
         await AssertMembership(53, true);
         check.CommandText = "SELECT row_version FROM social.sci_contact_projection WHERE owner_member_id=@owner";
+        Assert.True(await CanCommit());
         var version = await check.ExecuteScalarAsync();
         await Execute(repair);
         check.CommandText = "SELECT row_version FROM social.sci_contact_projection WHERE owner_member_id=@owner";
@@ -174,6 +185,7 @@ public sealed class SciPublicationTests
         await AssertMembership(53, false);
         check.CommandText = "SELECT layer_code IS NULL AND layer_ordinal IS NULL FROM social.sci_contact_projection WHERE owner_member_id=@owner";
         Assert.True(await check.ExecuteScalarAsync() is true);
+        Assert.False(await CanCommit());
         await transaction.RollbackAsync("before_block");
         await transaction.SaveAsync("before_confirmation");
         await Execute("UPDATE social.sci_contact_projection SET is_estimated=false,counts_in_sci=false WHERE owner_member_id=@owner");
@@ -206,13 +218,40 @@ public sealed class SciPublicationTests
             """);
         remove.Parameters.AddWithValue("owner", owner);
         Assert.True(await remove.ExecuteScalarAsync() is true);
-        await Deliver(3, "after_delete");
+        // Lose the original delivery, then race recovery passes against the same
+        // persisted completion. The scoring inputs have already been removed.
+        await using var stale = source.CreateCommand("""
+            UPDATE nlp.sci_scoring_job SET updated_at=now()-interval '15 minutes' WHERE job_id=@job;
+            INSERT INTO ops.outbox_event(outbox_event_id,aggregate_type,aggregate_id,event_type,payload_json)
+            VALUES ('sci_done_' || md5(@job),'SCI_MEMBER',@owner,'SciScoringCompleted.v1',@payload::jsonb)
+            """);
+        stale.Parameters.AddWithValue("job", owner + "3");
+        stale.Parameters.AddWithValue("owner", owner);
+        stale.Parameters.AddWithValue("payload", JsonSerializer.Serialize(Completed with
+        {
+            JobId = owner + "3", OwnerMemberId = owner, VenturePk = venture, ProcessedCount = 1
+        }));
+        await stale.ExecuteNonQueryAsync();
+        await using var services = new ServiceCollection()
+            .AddScoped(_ => new CoreDbContext(options))
+            .AddScoped<SciScoreProjectionHandler>().BuildServiceProvider();
+        using var worker = new SciMaintenanceWorker(source, services.GetRequiredService<IServiceScopeFactory>(),
+            TimeProvider.System, NullLogger<SciMaintenanceWorker>.Instance);
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => worker.RecoverPublicationsAsync(CancellationToken.None)));
+        await using var recovered = source.CreateCommand("""
+            SELECT count(*) FROM ops.sync_change WHERE resource_type='SCI_EVENT'
+                AND resource_id='sci_done_' || md5(@job)
+            """);
+        recovered.Parameters.AddWithValue("job", owner + "3");
+        Assert.Equal(1L, Assert.IsType<long>(await recovered.ExecuteScalarAsync()));
+
         await using var published = source.CreateCommand("""
             SELECT published_at IS NOT NULL AND cardinality(scored_links)=0
             FROM nlp.sci_scoring_job WHERE job_id=@owner || '3'
             """);
         published.Parameters.AddWithValue("owner", owner);
         Assert.True(await published.ExecuteScalarAsync() is true);
+        await Deliver(3, "after_delete");
     }
 
     [Theory]

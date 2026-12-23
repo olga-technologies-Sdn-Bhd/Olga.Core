@@ -15,7 +15,8 @@ public sealed class NlpCompletionConsumerWorker(
             ?? throw new InvalidOperationException("ServiceBus:IntegrationTopicName is required."),
         configuration["ServiceBus:NlpCompletionSubscriptionName"]
             ?? throw new InvalidOperationException("ServiceBus:NlpCompletionSubscriptionName is required."),
-        new ServiceBusProcessorOptions { AutoCompleteMessages = false, MaxConcurrentCalls = 4, PrefetchCount = 16 });
+        new ServiceBusProcessorOptions { AutoCompleteMessages = false, MaxConcurrentCalls = configuration.GetValue<int?>("Database:MaxPoolSize") is <= 8 ? 1 : 4,
+            PrefetchCount = configuration.GetValue<int?>("Database:MaxPoolSize") is <= 8 ? 0 : 16 });
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

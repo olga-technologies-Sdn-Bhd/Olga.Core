@@ -257,6 +257,18 @@ public sealed class AdminEventService(ICoreStore store, IIdentityProtector? iden
         row.Theme = request.Theme?.Trim();
         row.VenuePackageId = request.VenuePackageId;
         row.CustomVenueText = request.CustomVenueText?.Trim();
+        if (row.LiveModeEnabled && !request.LiveModeEnabled)
+        {
+            foreach (var session in store.LiveSessions.Where(x => x.EventId == eventId && x.Status == "ACTIVE").ToArray())
+            {
+                session.Status = "DISABLED";
+                session.UpdatedAt = DateTimeOffset.UtcNow;
+                session.RevokedAt = session.UpdatedAt;
+                store.Add(new SyncChange { CommunityId = row.CommunityId, MemberScopeId = session.MemberId, ResourceType = "LIVE_MODE", ResourceId = eventId, ChangeType = "DELETE" });
+                store.Add(new OutboxEvent { AggregateType = "LIVE_MODE", AggregateId = session.SessionId, EventType = "LiveModeChanged.v1",
+                    PayloadJson = JsonSerializer.Serialize(new { session_id = session.SessionId, event_id = eventId, member_id = session.MemberId, session.Status, ended_by = "ADMIN" }, JsonOptions) });
+            }
+        }
         row.LiveModeEnabled = request.LiveModeEnabled;
         row.UpdatedAt = DateTimeOffset.UtcNow;
         AddChange(row);

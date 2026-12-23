@@ -84,6 +84,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
     IQueryable<Venue> ICoreStore.Venues => Venues;
     IQueryable<EventMatchingPolicy> ICoreStore.MatchingPolicies => EventMatchingPolicies;
     IQueryable<EventRegistration> ICoreStore.Registrations => EventRegistrations;
+    IQueryable<LivePreference> ICoreStore.LivePreferences => Set<LivePreference>();
     IQueryable<LiveModeSession> ICoreStore.LiveSessions => LiveModeSessions;
     IQueryable<EventPresence> ICoreStore.Presence => EventPresences;
     IQueryable<ConnectionRequest> ICoreStore.ConnectionRequests => SocialConnectionRequests;
@@ -588,6 +589,59 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
+    async Task ICoreStore.LockEventResourceAsync(string eventId, CancellationToken ct)
+    {
+        // Concurrent participants share this lock. Admin changes take the exclusive event lock.
+        if (Database.CurrentTransaction is null) return;
+        var resource = "event-write:" + eventId;
+        await Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock_shared(hashtextextended({resource}, 0))", ct);
+    }
+
+    async Task<bool> ICoreStore.CanReceiveCommitAsync(string recipient, string sender, string eventId, string policy, long? matchId, CancellationToken ct)
+    {
+        if (!Database.IsRelational()) return false;
+        await using var command = CreateCommand("""
+            SELECT CASE WHEN @policy='sci' THEN EXISTS (
+                SELECT 1 FROM social.contact_link l
+                JOIN social.sci_active_connection a ON a.contact_link_pk=l.contact_link_pk AND a.owner_member_id=l.owner_member_id
+                JOIN social.sci_contact_projection p ON p.contact_link_pk=l.contact_link_pk AND p.owner_member_id=l.owner_member_id
+                WHERE l.owner_member_id=@recipient AND l.contact_member_id=@sender
+                  AND p.counts_in_sci AND p.projection_state='ACTIVE' AND p.lifecycle_state='CONNECTED')
+            WHEN @policy='above70' THEN EXISTS (
+                SELECT 1 FROM nlp.nlp_match_result m JOIN nlp.match_request r ON r.request_id=m.request_id
+                WHERE m.match_result_id=@match_id AND m.requester_id=@sender AND m.candidate_id=@recipient
+                  AND r.context_id=@event_id AND m.policy_status='ELIGIBLE' AND m.final_score>=0.70)
+            ELSE false END
+            """);
+        AddVarchar(command, "policy", policy, 16);
+        AddVarchar(command, "sender", sender, 64);
+        AddVarchar(command, "recipient", recipient, 64);
+        AddVarchar(command, "event_id", eventId, 64);
+        command.Parameters.Add("match_id", NpgsqlDbType.Bigint).Value = (object?)matchId ?? DBNull.Value;
+        var close = await OpenIfNeededAsync(ct);
+        try { return await command.ExecuteScalarAsync(ct) is true; }
+        finally { if (close) await Database.CloseConnectionAsync(); }
+    }
+
+    async Task<DateTimeOffset?> ICoreStore.ReadyUntilAsync(string memberId, string intentId, CancellationToken ct)
+    {
+        if (!Database.IsRelational()) return null;
+        await using var command = CreateCommand("""
+            SELECT expires_at FROM nlp.nlp_intent WHERE member_id=@member AND intent_id=@intent
+              AND context_id='GENERAL' AND intent_type='WANT' AND status='MATCH_READY'
+              AND expires_at>CURRENT_TIMESTAMP
+            """);
+        AddVarchar(command, "member", memberId, 64);
+        AddVarchar(command, "intent", intentId, 64);
+        var close = await OpenIfNeededAsync(ct);
+        try
+        {
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            return await reader.ReadAsync(ct) ? GetInstant(reader, "expires_at") : null;
+        }
+        finally { if (close) await Database.CloseConnectionAsync(); }
+    }
+
     async Task<IReadOnlyList<MatchScore>> ICoreStore.GetMatchScoresAsync(long[] matchResultIds, CancellationToken ct)
     {
         if (!Database.IsRelational() || matchResultIds.Length == 0) return [];
@@ -756,9 +810,16 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         model.Entity<Venue>(e => { e.ToTable("venue", "event"); e.HasKey(x => x.VenueId); e.Property(x => x.Availability).HasMaxLength(16); e.Property(x => x.VenueId).HasMaxLength(64); e.Property(x => x.CommunityId).HasMaxLength(64); e.Property(x => x.Name).HasMaxLength(200); e.Property(x => x.City).HasMaxLength(120); e.Property(x => x.Region).HasMaxLength(120); e.Property(x => x.CountryCode).HasColumnType("character(2)").IsFixedLength(); e.Property(x => x.TimezoneId).HasMaxLength(64); e.Property(x => x.Status).HasMaxLength(16); e.Property(x => x.VenueType).HasMaxLength(80); e.Property(x => x.Cuisines).HasColumnType("text[]"); e.Property(x => x.Description).HasMaxLength(500); e.Property(x => x.VenueGroup).HasMaxLength(120); e.Property(x => x.Locality).HasMaxLength(120); e.Property(x => x.Address).HasMaxLength(300); e.Property(x => x.ContactPhone).HasMaxLength(32); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.CommunityId, x.Status, x.Name }); });
         model.Entity<VenuePackage>(e => { e.ToTable("venue_package", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("venue_package_pk").UseIdentityAlwaysColumn(); e.Property(x => x.VenuePackageId).HasMaxLength(64); e.Property(x => x.VenueId).HasMaxLength(64); e.Property(x => x.Name).HasMaxLength(120); e.Property(x => x.Description).HasMaxLength(500); e.Property(x => x.Currency).HasColumnType("character(3)").IsFixedLength(); e.Property(x => x.Status).HasMaxLength(16); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => x.VenuePackageId).IsUnique(); e.HasIndex(x => new { x.VenueId, x.Status }); });
         model.Entity<EventRegistration>(e => { e.ToTable("event_registration", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("event_registration_id").UseIdentityByDefaultColumn(); e.Property(x => x.InvitedByMemberId).HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.EventId, x.MemberId }).IsUnique(); });
+        model.Entity<LivePreference>(e =>
+        {
+            e.Property(x => x.GeneralShareId).HasMaxLength(64);
+            e.ToTable("live_preference", "core");
+            e.HasKey(x => x.MemberId);
+            ConfigureVersion(e.Property(x => x.RowVersion));
+        });
         model.Entity<LiveModeSession>(e => { e.ToTable("live_mode_session", "event"); e.HasKey(x => x.SessionId); e.Property(x => x.SessionId).HasColumnName("live_session_id").HasMaxLength(64); e.Property(x => x.StartedAt).HasColumnName("activated_at"); e.Property(x => x.RevokedAt).HasColumnName("disabled_at"); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.EventId, x.MemberId, x.Status }); });
         model.Entity<EventPresence>(e => { e.ToTable("event_presence", "event"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("presence_id").UseIdentityByDefaultColumn(); e.Property(x => x.SessionId).HasColumnName("live_session_id").HasMaxLength(64); e.Property(x => x.CoarseCell).HasMaxLength(32); e.HasIndex(x => new { x.SessionId, x.ExpiresAt }); });
-        model.Entity<ConnectionRequest>(e => { e.ToTable("connection_request", "social"); e.HasKey(x => x.RequestId); e.Property(x => x.RequestId).HasColumnName("connection_request_id").HasMaxLength(64); e.Property(x => x.RepeatConnectionId).HasColumnName("repeat_connection_id").HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.RecipientMemberId, x.Status, x.ExpiresAt }); });
+        model.Entity<ConnectionRequest>(e => { e.ToTable("connection_request", "social"); e.HasKey(x => x.RequestId); e.Property(x => x.RequestId).HasColumnName("connection_request_id").HasMaxLength(64); e.Property(x => x.CreationHash).HasMaxLength(64); e.Property(x => x.NearbyId).HasMaxLength(64); e.Property(x => x.RepeatConnectionId).HasColumnName("repeat_connection_id").HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.RecipientMemberId, x.Status, x.ExpiresAt }); });
         model.Entity<Connection>(e => { e.ToTable("connection", "social"); e.HasKey(x => x.ConnectionId); e.Property(x => x.ConnectionId).HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => new { x.MemberLowId, x.MemberHighId }).IsUnique(); });
         model.Entity<MemberBlock>(e => { e.ToTable("member_block", "social"); e.HasKey(x => x.Id); e.Property(x => x.Id).HasColumnName("block_id").UseIdentityByDefaultColumn(); e.HasIndex(x => new { x.BlockerMemberId, x.BlockedMemberId }); });
         model.Entity<Conversation>(e => { e.ToTable("conversation", "chat"); e.HasKey(x => x.ConversationId); e.Property(x => x.ConversationId).HasMaxLength(64); ConfigureVersion(e.Property(x => x.RowVersion)); e.HasIndex(x => x.ConnectionId).IsUnique(); });

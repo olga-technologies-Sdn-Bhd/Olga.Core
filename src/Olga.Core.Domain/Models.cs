@@ -343,6 +343,18 @@ public sealed class EventRegistration
     public long RowVersion { get; set; } = 1;
 }
 
+public sealed class LivePreference
+{
+    public string MemberId { get; set; } = "";
+    public bool Paused { get; set; }
+    public bool PrivacyInitialized { get; set; }
+    public string CommitFrom { get; set; } = "fits";
+    public string? GeneralShareId { get; set; }
+    public DateTimeOffset? GeneralUntil { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+    public long RowVersion { get; set; } = 1;
+}
+
 public sealed class LiveModeSession
 {
     public string SessionId { get; set; } = Guid.NewGuid().ToString("N");
@@ -374,6 +386,8 @@ public sealed class ConnectionRequest
     public string SenderMemberId { get; set; } = "";
     public string RecipientMemberId { get; set; } = "";
     public string? ContextId { get; set; }
+    public string? CreationHash { get; set; }
+    public string? NearbyId { get; set; }
     public string? RepeatConnectionId { get; set; }
     public long? MatchResultId { get; set; }
     public string? Note { get; set; }

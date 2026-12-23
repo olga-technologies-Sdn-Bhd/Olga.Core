@@ -10,27 +10,50 @@ public sealed class SciMaintenanceWorker(
     TimeProvider timeProvider,
     ILogger<SciMaintenanceWorker> logger) : BackgroundService
 {
-    private static readonly TimeSpan Interval = TimeSpan.FromHours(1);
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await MaintainAsync(stoppingToken);
-        using var timer = new PeriodicTimer(Interval, timeProvider);
-        while (await timer.WaitForNextTickAsync(stoppingToken)) await MaintainAsync(stoppingToken);
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5), timeProvider);
+        var nextMaintenance = DateTimeOffset.MinValue;
+        var nextRecovery = DateTimeOffset.MinValue;
+        do
+        {
+            await ReconcileInvitationsAsync(stoppingToken);
+            var now = timeProvider.GetUtcNow();
+            if (now >= nextRecovery)
+            {
+                nextRecovery = now.AddMinutes(10);
+                try { await RecoverPublicationsAsync(stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                catch (Exception exception) { logger.LogError(exception, "SCI_PUBLICATION_RECOVERY_FAILED"); }
+            }
+            if (now >= nextMaintenance)
+            {
+                nextMaintenance = now.AddHours(1);
+                await MaintainAsync(stoppingToken);
+            }
+        } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    private async Task ReconcileInvitationsAsync(CancellationToken ct)
+    {
+        try
+        {
+            await using var connection = await dataSource.OpenConnectionAsync(ct);
+            await using var transaction = await connection.BeginTransactionAsync(ct);
+            await using var actor = new NpgsqlCommand("SELECT ops.set_audit_context('olga_sci_maintenance')", connection, transaction);
+            await actor.ExecuteNonQueryAsync(ct);
+            await using var command = new NpgsqlCommand("SELECT social.reconcile_pending_invitations(@take)", connection, transaction);
+            command.Parameters.AddWithValue("take", 500);
+            var changed = (int)(await command.ExecuteScalarAsync(ct))!;
+            await transaction.CommitAsync(ct);
+            if (changed > 0) logger.LogInformation("Reconciled {Count} pending SCI links", changed);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception exception) { logger.LogError(exception, "SCI_INVITATION_RECONCILIATION_FAILED"); }
     }
 
     private async Task MaintainAsync(CancellationToken ct)
     {
-        try
-        {
-            await RecoverPublicationsAsync(ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-        catch (Exception exception)
-        {
-            logger.LogError(exception, "SCI_PUBLICATION_RECOVERY_FAILED");
-        }
-
         try
         {
             await using var connection = await dataSource.OpenConnectionAsync(ct);
@@ -77,7 +100,7 @@ public sealed class SciMaintenanceWorker(
 
     // Replay the original completion through the same transaction if delivery
     // stalled. Never reconstruct scores or requeue a scoring job here.
-    private async Task RecoverPublicationsAsync(CancellationToken ct)
+    public async Task RecoverPublicationsAsync(CancellationToken ct)
     {
         await using var command = dataSource.CreateCommand("""
             WITH latest AS (
