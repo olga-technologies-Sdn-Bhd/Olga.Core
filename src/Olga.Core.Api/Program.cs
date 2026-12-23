@@ -272,6 +272,9 @@ builder.Services.AddScoped<ISocialCapitalService, SocialCapitalService>();
 builder.Services.AddScoped<ISciAdminRepository>(sp => new NpgsqlSciAdminRepository(
     sp.GetService<NpgsqlDataSource>() ?? throw new DomainException("DATABASE_UNAVAILABLE", 503)));
 builder.Services.AddScoped<ISciAdminService, SciAdminService>();
+builder.Services.AddScoped<IMemberEntraIdentityRepository>(sp => new NpgsqlMemberEntraIdentityRepository(
+    sp.GetService<NpgsqlDataSource>() ?? throw new DomainException("DATABASE_UNAVAILABLE", 503)));
+builder.Services.AddScoped<MemberEntraIdentityService>();
 builder.Services.Configure<InviteLinkOptions>(builder.Configuration.GetSection(InviteLinkOptions.SectionName));
 
 var app = builder.Build();
@@ -519,6 +522,7 @@ v1.MapPost("/members", async (HttpContext c, MemberCreateRequest body, ICoreServ
     if (string.IsNullOrWhiteSpace(body.Email) && (string.IsNullOrWhiteSpace(body.Phone) || string.IsNullOrWhiteSpace(body.PhoneVerificationToken)))
         throw new DomainException("MEMBER_VERIFICATION_REQUIRED", 403);
     var value = await s.RegisterMemberAsync(defaultCommunityId, body, Idempotency(c), ct);
+    if (!string.IsNullOrWhiteSpace(body.Email)) await BindVerifiedEntraAsync(c, value.MemberId, body.Email, ct);
     var session = await c.RequestServices.GetRequiredService<MemberSessionService>().IssueAsync(value.MemberId, string.IsNullOrWhiteSpace(body.Email) ? "PHONE" : "ENTRA", ct);
     value = value with { SessionToken = session.Token, SessionExpiresAt = session.ExpiresAt };
     c.Response.Headers.CacheControl = "no-store";
@@ -530,6 +534,7 @@ v1.MapPost("/members/link-email", async (HttpContext c, LinkVerifiedEmailRequest
 {
     await RequireVerifiedEmailAsync(c, body.Email);
     var value = await s.LinkVerifiedEmailAsync(body, Idempotency(c), ct);
+    if (!string.IsNullOrWhiteSpace(body.Email)) await BindVerifiedEntraAsync(c, value.MemberId, body.Email, ct);
     var session = await c.RequestServices.GetRequiredService<MemberSessionService>().IssueAsync(value.MemberId, "ENTRA", ct);
     value = value with { SessionToken = session.Token, SessionExpiresAt = session.ExpiresAt };
     c.Response.Headers.CacheControl = "no-store";
@@ -540,6 +545,7 @@ v1.MapPost("/members/lookup", async (HttpContext c, MemberLookupRequest body, IC
 {
     await RequireVerifiedEmailAsync(c, body.Email);
     var value = await s.LookupMemberByEmailAsync(body, ct, true);
+    if (!string.IsNullOrWhiteSpace(body.Email)) await BindVerifiedEntraAsync(c, value.MemberId, body.Email, ct);
     var session = await c.RequestServices.GetRequiredService<MemberSessionService>().IssueAsync(value.MemberId, "ENTRA", ct);
     value = value with { SessionToken = session.Token, SessionExpiresAt = session.ExpiresAt };
     c.Response.Headers.CacheControl = "no-store";
@@ -590,9 +596,14 @@ memberV1.MapPut("/me/contact-identity", async (HttpContext c, MemberContactUpdat
     foreach (var proof in new[] { body.Current, body.Contact })
     {
         if (proof is null) throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
-        if (proof.Provider == "EMAIL") await RequireFreshContactEmailAsync(c, proof, ct);
+        if (proof.Provider == "EMAIL")
+        {
+            await RequireFreshContactEmailAsync(c, proof, ct);
+            if (proof == body.Current) await BindVerifiedEntraAsync(c, memberId, proof.Value, ct);
+        }
     }
     var value = await s.UpdateContactAsync(memberId, body, Idempotency(c), c.Request.Headers.IfMatch.FirstOrDefault(), ct);
+    if (body.Contact.Provider == "EMAIL") await BindVerifiedEntraAsync(c, memberId, body.Contact.Value, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
 }).WithMetadata(new IfMatchMetadata()).WithName("UpdateVerifiedContact").WithTags("Members").Produces<ProfileResponse>(200).Produces<ApiError>(403).Produces<ApiError>(409);
@@ -830,7 +841,10 @@ memberV1.MapPost("/me/privacy-requests", async (HttpContext c, PrivacyRequestCre
     Results.Accepted("/v1/me/privacy-requests", await MemberEventWrite(c, "privacy.create", "privacy:" + Member(c), body, 202, async member =>
     {
         if (body.RequestType == "DELETE" && body.Proof is { Provider: "EMAIL" } proof)
+        {
             await RequireFreshContactEmailAsync(c, proof, ct);
+            await BindVerifiedEntraAsync(c, member, proof.Value, ct);
+        }
         return await s.CreatePrivacyRequestAsync(member, body, ct);
     }, ct)))
     .WithName("CreatePrivacyRequest").WithTags("Preferences and privacy").Produces<PrivacyRequestResponse>(202);
@@ -1362,6 +1376,7 @@ static async Task RequireVerifiedEmailAsync(HttpContext context, string? email)
         .Any(claim => string.Equals(claim.Value.Trim(), email.Trim(), StringComparison.OrdinalIgnoreCase));
     if (!result.Succeeded || !matches || string.Equals(result.Principal?.FindFirst("email_verified")?.Value, "false", StringComparison.OrdinalIgnoreCase))
         throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+    context.Items["VerifiedEntraIdentity"] = principal!.Identity;
 }
 
 static async Task RequireFreshContactEmailAsync(HttpContext context, MemberContactProof proof, CancellationToken ct)
@@ -1384,6 +1399,18 @@ static async Task RequireFreshContactEmailAsync(HttpContext context, MemberConta
         !long.TryParse(identity.FindFirst("iat")?.Value, out var issuedAt) || issuedAt < now - 600 || issuedAt > now + 120 ||
         (authTime is not null && (!long.TryParse(authTime, out var authenticatedAt) || authenticatedAt < now - 600 || authenticatedAt > now + 120)))
         throw new DomainException("EMAIL_VERIFICATION_REQUIRED", 403);
+    context.Items["VerifiedEntraIdentity"] = identity;
+}
+
+static async Task BindVerifiedEntraAsync(HttpContext context, string memberId, string email, CancellationToken ct)
+{
+    if (context.RequestServices.GetService<NpgsqlDataSource>() is null) return; // In-memory development host.
+    var identity = context.Items["VerifiedEntraIdentity"] as System.Security.Claims.ClaimsIdentity;
+    if (!Guid.TryParse(identity?.FindFirst("tid")?.Value, out var tenant) ||
+        !Guid.TryParse(identity?.FindFirst("oid")?.Value, out var objectId))
+        throw new DomainException("ENTRA_IDENTITY_REQUIRED", 403);
+    await context.RequestServices.GetRequiredService<MemberEntraIdentityService>()
+        .BindAsync(memberId, email, tenant, objectId, ct);
 }
 
 static bool HasScope(System.Security.Claims.ClaimsPrincipal user, string requiredScope) =>

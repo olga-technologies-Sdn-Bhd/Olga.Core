@@ -120,6 +120,10 @@ public sealed class InviteLinkTests(WebApplicationFactory<Program> factory) : IC
         Assert.Contains("data-scheme=\"olgaapp-dev\"", html);
         Assert.Contains("data-play=\"https://play.google.com/store/apps/details?id=com.olga.connect.dev\"", html);
         Assert.Contains("S.browser_fallback_url", html);
+        Assert.Contains("return to this page and tap Open Ol-ga", html);
+        Assert.DoesNotContain("allow Ol-ga to recover", html);
+        Assert.DoesNotContain("Preparing check-in", html);
+        Assert.DoesNotContain("fetch(", html);
         Assert.Equal("no-referrer", one.Headers.GetValues("Referrer-Policy").Single());
         var script = Regex.Match(html, "<script>(.*?)</script>", RegexOptions.Singleline).Groups[1].Value;
         var hash = Convert.ToBase64String(SHA256.HashData(Encoding.UTF8.GetBytes(script)));

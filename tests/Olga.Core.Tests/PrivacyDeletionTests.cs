@@ -30,7 +30,7 @@ public sealed class PrivacyDeletionTests
         db.PrivacyRequestTasks.Add(new PrivacyRequestTask
         {
             PrivacyRequestId = "request", DomainCode = "IAM", ActionType = "DELETE", Status = "COMPLETED",
-            EvidenceCode = "CORE_DELETE_V1", CompletedAt = DateTimeOffset.UtcNow
+            EvidenceCode = "CORE_DELETE_V3", CompletedAt = DateTimeOffset.UtcNow
         });
         await db.SaveChangesAsync();
         var admin = new AdminService(db);
@@ -54,12 +54,12 @@ public sealed class PrivacyDeletionTests
     [PostgreSqlFact]
     public async Task Existing_processing_request_retries_blob_failure_then_erases_and_completes_once()
     {
-        // Requires a disposable database with migration 023. Completed evidence fixtures are retained.
+        // Requires a disposable database with migrations through 025. Completed evidence fixtures are retained.
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_TEST_POSTGRES")!);
         var memberId = "delete_test_" + Guid.NewGuid().ToString("N");
         var requestId = Guid.NewGuid().ToString("N");
         var assetId = Guid.NewGuid().ToString("N");
-        var repository = new NpgsqlPrivacyDeletionRepository(source);
+        var repository = new NpgsqlPrivacyDeletionRepository(source, new NoDirectoryAccount());
         try
         {
             await using (var seed = source.CreateCommand("""
@@ -188,6 +188,81 @@ public sealed class PrivacyDeletionTests
                 await cleanup.ExecuteNonQueryAsync();
             }
         }
+    }
+
+    [PostgreSqlFact]
+    public async Task Entra_failure_keeps_local_identity_and_retries_before_completing()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_TEST_POSTGRES")!);
+        var member = "entra_test_" + Guid.NewGuid().ToString("N");
+        var request = Guid.NewGuid().ToString("N");
+        await using (var seed = source.CreateCommand("""
+            INSERT INTO iam.member (member_id, community_id, status) VALUES (@member, 'olga', 'ACTIVE');
+            INSERT INTO iam.member_identity (member_id, provider, provider_subject_hash, provider_subject_ciphertext)
+            VALUES (@member, 'EMAIL', @request || @request, decode('00', 'hex'));
+            INSERT INTO iam.member_entra_account (member_id, email_hash, tenant_id, object_id)
+            VALUES (@member, @request || @request, gen_random_uuid(), gen_random_uuid());
+            INSERT INTO consent.privacy_request (privacy_request_id, member_id, request_type, status)
+            VALUES (@request, @member, 'DELETE', 'PROCESSING');
+            """))
+        {
+            seed.Parameters.AddWithValue("member", member);
+            seed.Parameters.AddWithValue("request", request);
+            await seed.ExecuteNonQueryAsync();
+        }
+        var directory = new RetryingDirectory();
+        var repository = new NpgsqlPrivacyDeletionRepository(source, directory);
+        await repository.ProcessAsync(request, (_, _, _) => Task.CompletedTask, default);
+        await using (var read = source.CreateCommand("""
+            SELECT t.status, t.last_error_code,
+                EXISTS (SELECT 1 FROM iam.member_identity WHERE member_id = @member),
+                EXISTS (SELECT 1 FROM iam.member_entra_account WHERE member_id = @member)
+            FROM consent.privacy_request_task t WHERE privacy_request_id = @request AND domain_code = 'IAM'
+            """))
+        {
+            read.Parameters.AddWithValue("member", member);
+            read.Parameters.AddWithValue("request", request);
+            await using var rows = await read.ExecuteReaderAsync();
+            Assert.True(await rows.ReadAsync());
+            Assert.Equal("FAILED", rows.GetString(0));
+            Assert.Equal("PRIVACY_ENTRA_THROTTLED", rows.GetString(1));
+            Assert.True(rows.GetBoolean(2));
+            Assert.True(rows.GetBoolean(3));
+        }
+        await using (var retry = source.CreateCommand("UPDATE consent.privacy_request_task SET next_attempt_at = CURRENT_TIMESTAMP WHERE privacy_request_id = @request AND domain_code = 'IAM'"))
+        {
+            retry.Parameters.AddWithValue("request", request);
+            await retry.ExecuteNonQueryAsync();
+        }
+        directory.Succeed = true;
+        await repository.ProcessAsync(request, (_, _, _) => Task.CompletedTask, default);
+        await using var complete = source.CreateCommand("""
+            SELECT r.status, t.evidence_code,
+                EXISTS (SELECT 1 FROM iam.member_identity WHERE member_id = @member),
+                EXISTS (SELECT 1 FROM iam.member_entra_account WHERE member_id = @member)
+            FROM consent.privacy_request r JOIN consent.privacy_request_task t USING (privacy_request_id)
+            WHERE privacy_request_id = @request AND domain_code = 'IAM'
+            """);
+        complete.Parameters.AddWithValue("member", member);
+        complete.Parameters.AddWithValue("request", request);
+        await using var result = await complete.ExecuteReaderAsync();
+        Assert.True(await result.ReadAsync());
+        Assert.Equal("COMPLETED", result.GetString(0));
+        Assert.Equal("CORE_DELETE_V3", result.GetString(1));
+        Assert.False(result.GetBoolean(2));
+        Assert.False(result.GetBoolean(3));
+    }
+
+    private sealed class RetryingDirectory : IPrivacyDeletionDirectory
+    {
+        public bool Succeed { get; set; }
+        public Task DeleteAsync(string memberId, CancellationToken ct) => Succeed ? Task.CompletedTask :
+            Task.FromException(new PrivacyDeletionRetryException("PRIVACY_ENTRA_THROTTLED", TimeSpan.FromMinutes(15)));
+    }
+
+    private sealed class NoDirectoryAccount : IPrivacyDeletionDirectory
+    {
+        public Task DeleteAsync(string memberId, CancellationToken ct) => Task.CompletedTask;
     }
 
     private sealed class UnexpectedModeration : IImageModerationClient

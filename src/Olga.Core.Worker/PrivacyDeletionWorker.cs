@@ -24,6 +24,7 @@ public sealed class PrivacyDeletionWorker(
                         logger.LogError("Privacy deletion {RequestId} requires attention: the processor could not record progress.", id);
                     }
                 }
+                logger.LogInformation("Privacy deletion poll completed.");
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception) { logger.LogError("Could not poll privacy deletion requests; polling will retry."); }
