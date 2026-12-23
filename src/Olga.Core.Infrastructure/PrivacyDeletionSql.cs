@@ -123,6 +123,7 @@ internal static class PrivacyDeletionSql
             WHERE owner_member_id = @member_id;
             """,
         "IAM" => """
+            DELETE FROM iam.member_entra_account WHERE member_id = @member_id;
             -- Remove attempts before tokens, tokens before devices, sessions before devices.
             DELETE FROM notification.notification_delivery_attempt WHERE notification_id IN
                 (SELECT notification_id FROM notification.notification WHERE member_id = @member_id)

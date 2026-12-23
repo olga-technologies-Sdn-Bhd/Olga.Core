@@ -105,7 +105,12 @@ builder.Services.AddHostedService<SciMaintenanceWorker>();
 builder.Services.AddScoped<ICoreStore>(services => services.GetRequiredService<CoreDbContext>());
 builder.Services.AddScoped<AdminEventService>();
 builder.Services.AddHostedService<EventCompletionWorker>();
-builder.Services.AddSingleton<IPrivacyDeletionRepository, NpgsqlPrivacyDeletionRepository>();
+builder.Services.AddOptions<PrivacyDeletionOptions>().Bind(builder.Configuration.GetSection("PrivacyDeletion"))
+    .Validate(x => x.CleanupTargetMinutes > 0 && x.StuckAfterMinutes >= x.CleanupTargetMinutes,
+        "Privacy deletion stuck threshold must be at least the positive cleanup target.").ValidateOnStart();
+builder.Services.AddHttpClient<IPrivacyDeletionDirectory, EntraPrivacyDeletionDirectory>(client => client.Timeout = TimeSpan.FromSeconds(30))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddScoped<IPrivacyDeletionRepository, NpgsqlPrivacyDeletionRepository>();
 builder.Services.AddSingleton<IPrivacyDeletionStorage, AzurePrivacyDeletionStorage>();
 builder.Services.AddScoped<PrivacyDeletionService>();
 builder.Services.AddHostedService<PrivacyDeletionWorker>();

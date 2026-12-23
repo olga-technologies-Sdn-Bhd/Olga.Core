@@ -1,15 +1,17 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
 using Olga.Core.Application;
 
 namespace Olga.Core.Infrastructure;
 
-public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
-    ILogger<NpgsqlPrivacyDeletionRepository>? logger = null) : IPrivacyDeletionRepository
+public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource, IPrivacyDeletionDirectory directory,
+    ILogger<NpgsqlPrivacyDeletionRepository>? logger = null, IOptions<PrivacyDeletionOptions>? options = null) : IPrivacyDeletionRepository
 {
     public async Task<IReadOnlyList<string>> FindPendingAsync(int limit, CancellationToken ct)
     {
+        await FlagStuckAsync(ct);
         await using var command = dataSource.CreateCommand("""
             SELECT r.privacy_request_id FROM consent.privacy_request r
             WHERE r.request_type = 'DELETE' AND r.status IN ('VERIFIED', 'PROCESSING')
@@ -62,6 +64,7 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
                         if (await coverage.ExecuteScalarAsync(ct) is not true)
                             throw new InvalidOperationException("PRIVACY_ANALYTICS_MAPPING_REQUIRED");
                     }
+                    if (domain == "IAM") await directory.DeleteAsync(memberId, ct);
                     if (domain == "STORAGE")
                     {
                         var blobs = new List<DeletionBlob>();
@@ -76,7 +79,7 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
                     await using var transaction = await BeginTransactionAsync(connection, ct);
                     await ExecuteAsync(connection, transaction, PrivacyDeletionSql.ForDomain(domain), requestId, memberId, ct);
                     await using var evidence = Command(connection, transaction, """
-                        UPDATE consent.privacy_request_task SET status = 'COMPLETED', evidence_code = 'CORE_DELETE_V2',
+                        UPDATE consent.privacy_request_task SET status = 'COMPLETED', evidence_code = CASE WHEN @domain = 'IAM' THEN 'CORE_DELETE_V3' ELSE 'CORE_DELETE_V2' END,
                             completed_at = CURRENT_TIMESTAMP, last_error_code = NULL, next_attempt_at = NULL, updated_at = CURRENT_TIMESTAMP
                         WHERE privacy_request_id = @request_id AND domain_code = @domain AND action_type = 'DELETE';
                         UPDATE consent.privacy_request SET updated_at = CURRENT_TIMESTAMP WHERE privacy_request_id = @request_id;
@@ -87,7 +90,8 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception error)
                 {
-                    await RecordFailureAsync(connection, requestId, memberId, domain, ErrorCode(error), ct);
+                    await RecordFailureAsync(connection, requestId, memberId, domain, ErrorCode(error), ct,
+                        (error as PrivacyDeletionRetryException)?.RetryAfter);
                     // Unrelated domains can still finish. Dependencies fail safely and resume on the next pass.
                 }
             }
@@ -147,7 +151,7 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
             WHERE privacy_request_id = @request_id AND domain_code = @domain AND action_type = 'DELETE'
               AND (next_attempt_at IS NULL OR next_attempt_at <= CURRENT_TIMESTAMP)
               AND NOT COALESCE((status = 'COMPLETED' AND completed_at IS NOT NULL
-                AND (evidence_code IN ('CORE_DELETE_V1', 'CORE_DELETE_V2')
+                AND ((domain_code = 'IAM' AND evidence_code = 'CORE_DELETE_V3' OR domain_code <> 'IAM' AND evidence_code IN ('CORE_DELETE_V1', 'CORE_DELETE_V2'))
                     OR domain_code = 'ANALYTICS' AND evidence_code = 'EXTERNAL_ANALYTICS_ERASURE_VERIFIED')), false)
             RETURNING privacy_request_task_id
             """, requestId, memberId, domain);
@@ -156,21 +160,24 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
         return started;
     }
 
-    private async Task RecordFailureAsync(NpgsqlConnection connection, string requestId, string memberId, string domain, string code, CancellationToken ct)
+    private async Task RecordFailureAsync(NpgsqlConnection connection, string requestId, string memberId, string domain, string code, CancellationToken ct, TimeSpan? retryAfter = null)
     {
         await using var transaction = await BeginTransactionAsync(connection, ct);
         await using var failed = Command(connection, transaction, """
             UPDATE consent.privacy_request_task SET status = 'FAILED', last_error_code = @error_code,
-                next_attempt_at = CURRENT_TIMESTAMP + interval '5 minutes', updated_at = CURRENT_TIMESTAMP
+                next_attempt_at = CURRENT_TIMESTAMP + make_interval(secs => @retry_seconds), updated_at = CURRENT_TIMESTAMP
             WHERE privacy_request_id = @request_id AND domain_code = @domain AND action_type = 'DELETE';
             SELECT EXISTS (SELECT 1 FROM consent.privacy_request r JOIN consent.privacy_request_task t USING (privacy_request_id)
                 WHERE r.privacy_request_id = @request_id AND t.domain_code = @domain AND t.action_type = 'DELETE'
                   AND (t.attempt_count >= 3 OR r.due_at <= CURRENT_TIMESTAMP OR r.created_at <= CURRENT_TIMESTAMP - interval '1 day'));
             """, requestId, memberId, domain);
         failed.Parameters.AddWithValue("error_code", code);
+        failed.Parameters.AddWithValue("retry_seconds", Math.Clamp(retryAfter?.TotalSeconds ?? 300, 300, 86400));
         // Read the final SELECT explicitly: ExecuteScalar on a multi-statement command also skips non-row results.
         var needsAttention = await failed.ExecuteScalarAsync(ct) is true
-            || code is "PRIVACY_ANALYTICS_MAPPING_REQUIRED" or "PRIVACY_DELETE_SCHEMA_MISMATCH" or "PRIVACY_DELETE_PERMISSION_DENIED";
+            || code is "PRIVACY_ANALYTICS_MAPPING_REQUIRED" or "PRIVACY_DELETE_SCHEMA_MISMATCH" or "PRIVACY_DELETE_PERMISSION_DENIED"
+                or "PRIVACY_ENTRA_MAPPING_REQUIRED" or "PRIVACY_ENTRA_CONFIGURATION_REQUIRED" or "PRIVACY_ENTRA_TENANT_MISMATCH"
+                or "PRIVACY_ENTRA_PERMISSION_DENIED" or "PRIVACY_ENTRA_AUTHENTICATION_FAILED";
         var alerted = needsAttention && await AttentionAsync(connection, transaction, requestId, memberId, domain, code, ct);
         await transaction.CommitAsync(ct);
         if (needsAttention || alerted) logger?.LogError("Privacy deletion {RequestId} requires attention in {Domain}: {ErrorCode}.", requestId, domain, code);
@@ -236,8 +243,37 @@ public sealed class NpgsqlPrivacyDeletionRepository(NpgsqlDataSource dataSource,
         return await command.ExecuteNonQueryAsync(ct) > 0;
     }
 
+    private async Task FlagStuckAsync(CancellationToken ct)
+    {
+        var settings = options?.Value ?? new PrivacyDeletionOptions();
+        await using var command = dataSource.CreateCommand("""
+            WITH flagged AS (
+                UPDATE consent.privacy_request SET attention_required_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE request_type = 'DELETE' AND status IN ('VERIFIED', 'PROCESSING') AND attention_required_at IS NULL
+                  AND (COALESCE(verified_at, created_at) <= CURRENT_TIMESTAMP - make_interval(mins => @stuck)
+                       OR due_at <= CURRENT_TIMESTAMP)
+                RETURNING privacy_request_id, community_id
+            ), alerts AS (
+                INSERT INTO ops.outbox_event (outbox_event_id, aggregate_type, aggregate_id, event_type, payload_json)
+                SELECT replace(gen_random_uuid()::text, '-', ''), 'PRIVACY_REQUEST', privacy_request_id,
+                    'PrivacyDeletionAttentionRequired.v1', jsonb_build_object('privacy_request_id', privacy_request_id,
+                    'community_id', community_id, 'domain_code', 'WORKFLOW', 'error_code', 'PRIVACY_DELETE_STUCK') FROM flagged
+            )
+            SELECT count(*), count(*) FILTER (WHERE attention_required_at IS NOT NULL),
+                count(*) FILTER (WHERE COALESCE(verified_at, created_at) <= CURRENT_TIMESTAMP - make_interval(mins => @target))
+            FROM consent.privacy_request WHERE request_type = 'DELETE' AND status IN ('VERIFIED', 'PROCESSING')
+            """);
+        command.Parameters.AddWithValue("stuck", settings.StuckAfterMinutes);
+        command.Parameters.AddWithValue("target", settings.CleanupTargetMinutes);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        if (reader.GetInt64(1) > 0) logger?.LogError("Privacy deletion requires attention for {Count} requests.", reader.GetInt64(1));
+        else if (reader.GetInt64(2) > 0) logger?.LogWarning("Privacy deletion cleanup target missed for {Count} requests.", reader.GetInt64(2));
+    }
+
     private static string ErrorCode(Exception error) => error switch
     {
+        PrivacyDeletionRetryException failure => failure.Code,
         InvalidOperationException { Message: "PRIVACY_ANALYTICS_MAPPING_REQUIRED" } => "PRIVACY_ANALYTICS_MAPPING_REQUIRED",
         PostgresException { SqlState: "42P01" or "42703" } => "PRIVACY_DELETE_SCHEMA_MISMATCH",
         PostgresException { SqlState: "42501" } => "PRIVACY_DELETE_PERMISSION_DENIED",

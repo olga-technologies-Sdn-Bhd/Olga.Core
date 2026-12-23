@@ -12,7 +12,8 @@ public static class PrivacyDeletionEvidence
         var rows = tasks.ToArray();
         return Domains.All(domain => rows.Any(x => x.DomainCode == domain && x.ActionType == "DELETE" &&
             x.Status == "COMPLETED" && x.CompletedAt != null &&
-            (x.EvidenceCode is "CORE_DELETE_V1" or "CORE_DELETE_V2" || domain == "ANALYTICS" && x.EvidenceCode == "EXTERNAL_ANALYTICS_ERASURE_VERIFIED")));
+            (domain == "IAM" ? x.EvidenceCode == "CORE_DELETE_V3" :
+                x.EvidenceCode is "CORE_DELETE_V1" or "CORE_DELETE_V2" || domain == "ANALYTICS" && x.EvidenceCode == "EXTERNAL_ANALYTICS_ERASURE_VERIFIED")));
     }
 }
 
