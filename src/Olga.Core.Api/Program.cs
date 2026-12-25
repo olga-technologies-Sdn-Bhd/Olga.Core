@@ -737,13 +737,13 @@ memberV1.MapDelete("/me/primary-intent", async (HttpContext c, ICoreService s, C
         return new { removed = true };
     }, ct);
     return Results.NoContent();
-}).WithMetadata(new IfMatchMetadata()).WithName("RemovePrimaryIntent").WithTags("Social capital");
+}).WithMetadata(new IfMatchMetadata()).WithName("RemovePrimaryIntent").WithTags("Social capital").Produces(204);
 memberV1.MapPost("/sci/retry", async (HttpContext c, ICoreService s, CancellationToken ct) =>
     Results.Accepted(value: await MemberEventWrite(c, "sci-retry", "sci:" + Member(c), null, 202, async member =>
     {
         await s.RetryScoringAsync(member, ct);
-        return new { accepted = true };
-    }, ct))).WithName("RetrySci").WithTags("Social capital");
+        return new SciRetryResponse(Accepted: true);
+    }, ct))).WithName("RetrySci").WithTags("Social capital").Produces<SciRetryResponse>(202);
 memberV1.MapGet("/me/live-status", (HttpContext c, ICoreService s) =>
 {
     var value = s.LiveStatus(Member(c));

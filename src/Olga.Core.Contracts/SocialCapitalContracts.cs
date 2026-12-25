@@ -89,6 +89,7 @@ public sealed record SciGoalResponse(
     int ProgressPercent,
     DateTimeOffset? TargetAt,
     IReadOnlyList<SciGoalMilestoneResponse> Milestones);
+public sealed record SciRetryResponse(bool Accepted);
 public sealed record SciSummaryResponse(
     int SciCount,
     int PotentialCount,

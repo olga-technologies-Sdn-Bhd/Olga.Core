@@ -200,6 +200,21 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
     }
 
     [Fact]
+    public async Task Primary_intent_removal_and_sci_retry_document_their_success_responses()
+    {
+        using var document = await GetDocumentAsync();
+        var removal = Operation(document, "/v1/me/primary-intent", "delete").GetProperty("responses");
+        Assert.False(removal.TryGetProperty("200", out _));
+        if (removal.GetProperty("204").TryGetProperty("content", out var content))
+            Assert.Empty(content.EnumerateObject());
+
+        var retry = Operation(document, "/v1/sci/retry", "post").GetProperty("responses");
+        Assert.False(retry.TryGetProperty("200", out _));
+        var json = retry.GetProperty("202").GetProperty("content").GetProperty("application/json");
+        Assert.True(json.TryGetProperty("schema", out _));
+    }
+
+    [Fact]
     public async Task Event_list_response_schema_exposes_venue_and_attendance_counts()
     {
         using var document = await GetDocumentAsync();
