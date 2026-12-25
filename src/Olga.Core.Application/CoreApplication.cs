@@ -125,7 +125,7 @@ public interface ICoreService
     Task<MemberLookupResponse> LookupMemberByEmailAsync(MemberLookupRequest request, CancellationToken ct, bool emailProofVerified = false);
     Task<MemberLookupResponse> LookupMemberByPhoneAsync(PhoneMemberLookupRequest request, CancellationToken ct);
     Task<MemberLookupResponse> LinkVerifiedEmailAsync(LinkVerifiedEmailRequest request, string idempotencyKey, CancellationToken ct);
-    Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct);
+    Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct, VerifiedLogin? social = null);
     Task<PhoneVerificationStartResponse> StartPhoneVerificationAsync(PhoneVerificationStartRequest request, string idempotencyKey, CancellationToken ct);
     Task<PhoneVerificationCheckResponse> CheckPhoneVerificationAsync(PhoneVerificationCheckRequest request, string idempotencyKey, CancellationToken ct);
     Task ProvisionMemberAsync(string memberId, CancellationToken ct);
@@ -207,7 +207,7 @@ public interface ICoreService
     Task<DeviceResponse> RegisterDeviceAsync(string memberId, string deviceId, DeviceRegistrationRequest request, CancellationToken ct);
     // Sign-out: the device stops receiving pushes. 404 DEVICE_NOT_FOUND unless the device is the member's.
     Task RevokeDeviceAsync(string memberId, string deviceId, CancellationToken ct);
-    Task<PrivacyRequestResponse> CreatePrivacyRequestAsync(string memberId, PrivacyRequestCreate request, CancellationToken ct);
+    Task<PrivacyRequestResponse> CreatePrivacyRequestAsync(string memberId, PrivacyRequestCreate request, CancellationToken ct, VerifiedLogin? socialProof = null);
     Task<IReadOnlyList<PrivacyRequestResponse>> GetPrivacyRequestsAsync(string memberId, CancellationToken ct);
     // Also records a completed EXPORT privacy request so admin can see it happened.
     Task<DataExportResponse> ExportMyDataAsync(string memberId, CancellationToken ct);
@@ -254,6 +254,7 @@ public interface IIdentityProtector
     string? CreateDeferredCheckInTicket(string eventId, string token);
     string? ResolveDeferredCheckInEventId(string? ticket);
     // SubjectHash is the token's keyed fingerprint; DisplayHint is empty.
+    ProtectedIdentity ProtectSubject(string owner, string provider, string subject);
     ProtectedIdentity ProtectPushToken(string deviceId, string provider, string token);
     string Unprotect(string memberId, string provider, byte[] ciphertext);
 }
@@ -422,7 +423,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         }, ct);
     }
 
-    public async Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct)
+    public async Task<ProfileResponse> UpdateContactAsync(string memberId, MemberContactUpdateRequest request, string idempotencyKey, string? ifMatch, CancellationToken ct, VerifiedLogin? social = null)
     {
         if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
         if (string.IsNullOrWhiteSpace(ifMatch)) throw new DomainException("IF_MATCH_REQUIRED", 428);
@@ -439,7 +440,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
                 _ => throw new DomainException("MEMBER_IDENTITY_INVALID")
             };
         }
-        var current = Protect(request.Current);
+        var current = social is not null && social.Provider is ("APPLE" or "GOOGLE") && request.Current.Provider == social.Provider
+            ? identityProtector.ProtectSubject(memberId, social.Provider, social.Subject)
+            : Protect(request.Current);
         var contact = Protect(request.Contact);
         const string scope = "iam.update_contact";
         var requestHash = Hash(scope, current.Provider, current.SubjectHash, contact.Provider, contact.SubjectHash, ifMatch);
@@ -2104,7 +2107,19 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     public Task<IReadOnlyList<ConnectionResponse>> GetConnectionsAsync(string memberId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var result = store.Connections.Where(x => x.Status == "ACTIVE" && (x.MemberLowId == memberId || x.MemberHighId == memberId)).AsEnumerable().Select(x => new ConnectionResponse(x.ConnectionId, x.MemberLowId == memberId ? x.MemberHighId : x.MemberLowId, x.Status, store.Conversations.Single(c => c.ConnectionId == x.ConnectionId).ConversationId)).ToArray();
+        // A repeat meeting must not replace the original connection source.
+        var result = (from c in store.Connections
+                      where c.Status == "ACTIVE" && (c.MemberLowId == memberId || c.MemberHighId == memberId)
+                      join chat in store.Conversations on c.ConnectionId equals chat.ConnectionId
+                      join request in store.ConnectionRequests on c.AcceptedRequestId equals request.RequestId into requests
+                      from r in requests.DefaultIfEmpty()
+                      let other = c.MemberLowId == memberId ? c.MemberHighId : c.MemberLowId
+                      let eventId = r != null && r.ContextId != SciInvitation ? r.ContextId : null
+                      select new ConnectionResponse(c.ConnectionId, other, c.Status, chat.ConversationId,
+                          store.Profiles.Where(p => p.MemberId == other && p.Status == "ACTIVE").Select(p => p.DisplayName).FirstOrDefault(),
+                          eventId != null ? "EVENT" : r != null && r.ContextId == SciInvitation ? "INVITATION" :
+                          r != null && (r.NearbyId != null || r.MatchResultId != null || r.Note == "Met nearby on Ol-ga") ? "GO_LIVE" : "GENERAL",
+                          eventId, store.Events.Where(e => e.EventId == eventId).Select(e => e.Name).FirstOrDefault())).ToArray();
         return Task.FromResult<IReadOnlyList<ConnectionResponse>>(result);
     }
 
@@ -2518,7 +2533,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     private DeviceResponse MapDevice(MemberDevice x) =>
         new(x.DeviceId, x.Platform, x.AppVersion, x.Status, x.Status == "ACTIVE" && store.PushTokens.Any(t => t.DeviceId == x.DeviceId && t.Status == "ACTIVE"), x.LastSeenAt);
 
-    public async Task<PrivacyRequestResponse> CreatePrivacyRequestAsync(string memberId, PrivacyRequestCreate request, CancellationToken ct)
+    public async Task<PrivacyRequestResponse> CreatePrivacyRequestAsync(string memberId, PrivacyRequestCreate request, CancellationToken ct, VerifiedLogin? socialProof = null)
     {
         if (request.RequestType is not ("ACCESS" or "CORRECT" or "DELETE" or "EXPORT" or "CONSENT_SUPPORT")) throw new DomainException("PRIVACY_REQUEST_INVALID");
         var isDelete = request.RequestType == "DELETE";
@@ -2528,9 +2543,13 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             var proof = request.Proof;
             if (proof is null || string.IsNullOrWhiteSpace(proof.Value) || string.IsNullOrWhiteSpace(proof.VerificationToken))
                 throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
+            if (proof.Provider != "APPLE" && store.Identities.Any(x => x.MemberId == memberId && x.Provider == "APPLE" && x.Status == "ACTIVE"))
+                throw new DomainException("APPLE_VERIFICATION_REQUIRED", 403);
             // The API validates fresh email tokens; phone proofs are checked here, as with contact updates.
             var fingerprint = proof.Provider switch
             {
+                "APPLE" or "GOOGLE" when socialProof is not null && socialProof.Provider == proof.Provider =>
+                    identityProtector.ProtectSubject(memberId, proof.Provider, socialProof.Subject).SubjectHash,
                 "EMAIL" => identityProtector.EmailLookupHash(proof.Value),
                 "PHONE" when PhoneVerification().ValidateProof(proof.Value, proof.VerificationToken) => identityProtector.PhoneLookupHash(proof.Value),
                 _ => throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403)

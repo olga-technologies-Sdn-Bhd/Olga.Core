@@ -182,6 +182,7 @@ public sealed class NotificationHubPushSender(INotificationHubClient hub, ILogge
             "chat_message" => ("messages", $"chat:{Id("conversation_id") ?? "all"}"),
             "match" => (GoLive, $"live:{Id("event_id") ?? "anywhere"}"),
             "meeting_time" => (Commits, $"chat:{Id("conversation_id") ?? Id("resource_id") ?? "all"}"),
+            "meeting_confirm" when Id("resource_type") == "CONNECTION" => (Commits, $"meeting_now:{Id("resource_id")}"),
             "meeting_confirm" => (Commits, "meeting_confirm"),
             "connection_request" or "connection_accepted" or "introduction_request" => (Commits, $"{type}:{Id("request_id") ?? Id("resource_id") ?? "all"}"),
             "hosted_event_invitation" => ("events", $"event:{Id("event_id") ?? Id("resource_id") ?? "all"}"),

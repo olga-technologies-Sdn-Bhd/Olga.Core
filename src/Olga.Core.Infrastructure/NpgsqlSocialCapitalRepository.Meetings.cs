@@ -68,10 +68,12 @@ public sealed partial class NpgsqlSocialCapitalRepository
         await using (var claim = new NpgsqlCommand("""
             SELECT r.connection_request_id
             FROM social.connection_request r
-            JOIN event.event e ON e.event_id=r.context_id
+            LEFT JOIN event.event e ON e.event_id=r.context_id
             JOIN social.connection c ON c.member_low_id=LEAST(r.sender_member_id,r.recipient_member_id)
               AND c.member_high_id=GREATEST(r.sender_member_id,r.recipient_member_id) AND c.status='ACTIVE'
             WHERE r.connection_request_id=@commit_id AND r.status='ACCEPTED' AND r.responded_at IS NOT NULL
+              AND (e.event_id IS NOT NULL OR (r.context_id IS NULL AND c.accepted_request_id=r.connection_request_id
+                   AND (r.nearby_id IS NOT NULL OR r.match_result_id IS NOT NULL OR r.note='Met nearby on Ol-ga')))
               AND @member_id IN (r.sender_member_id,r.recipient_member_id)
               AND EXISTS (SELECT 1 FROM social.contact_link link WHERE link.owner_member_id=@member_id
                           AND link.contact_member_id=CASE WHEN r.sender_member_id=@member_id THEN r.recipient_member_id ELSE r.sender_member_id END

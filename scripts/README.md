@@ -1,3 +1,32 @@
+# Administrative account deletion
+
+`Remove-OlgaAccount.ps1` targets one OLGA External ID user per invocation in
+`dev` or `prod`. Use an authorized administrative login with Azure CLI access to
+the matching tenant, the API identity secret and PostgreSQL. It uses PowerShell
+7.6 and cached Npgsql and Logging.Abstractions 10.0.4 packages. Preview first.
+
+```powershell
+$dbUser = az ad signed-in-user show --query userPrincipalName -o tsv
+$target = @{ Environment = 'dev'; Email = 'member@example.com'; DatabaseUser = $dbUser }
+./scripts/Remove-OlgaAccount.ps1 @target
+```
+
+After checking the preview, repeat with `-Execute -ExpectedObjectId <guid>`.
+For a database member also pass `-ExpectedMemberId <member_id>`. If the legacy
+member has no mapping, review the exact login and email match before adding
+`-ReconcileUnmappedEmail`. Use only for authorized administrator deletions.
+
+For Apple sign-in through Entra in either environment, use the email shown
+in OLGA, including an Apple private relay address. The script checks the Apple
+issuer and requires one existing mapping matching the member, email hash,
+tenant and Entra object. An unmapped Apple login must be linked through
+verified sign-in first. `-ReconcileUnmappedEmail` cannot override this check.
+
+Other Entra-only accounts are deleted directly. Member deletions are queued for the
+privacy worker. Check the returned request ID in the privacy queue for completion
+of all nine domains, including storage. Anonymized records and provider retention
+remain. Upstream Google and Apple accounts are unaffected.
+
 # Dev account reset
 
 `Delete-DevAccount.ps1` physically deletes a member, their dependent PostgreSQL rows,

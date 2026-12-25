@@ -128,6 +128,7 @@ builder.Services.AddOpenApi(options =>
             if (!path.StartsWith("/v1/", StringComparison.Ordinal)) continue;
             if (path is "/v1/events" or "/v1/members" or "/v1/members/link-email" or "/v1/members/lookup" or "/v1/members/lookup/phone"
                 or "/v1/auth/phone/verifications" or "/v1/auth/phone/verification-checks") continue;
+            if (path is "/v1/auth/challenge" or "/v1/auth/resolve" or "/v1/auth/sign-in" or "/v1/auth/sign-up") continue;
             var scheme = path == "/v1/auth/deletion-receipt" ? "DeletionReceipt" :
                 path.StartsWith("/v1/admin", StringComparison.Ordinal) || path.StartsWith("/v1/platform-admin", StringComparison.Ordinal) ? "AdminBearer" : "MemberSession";
             if (item.Operations is null) continue;
@@ -173,6 +174,9 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy(phoneSendRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new SlidingWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
+    options.AddPolicy("InteractiveAuth", context => RateLimitPartition.GetSlidingWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6 }));
     options.AddPolicy("DeletionReceiptCheck", context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new SlidingWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6 }));
@@ -189,6 +193,8 @@ builder.Services.AddRateLimiter(options =>
         if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
             context.HttpContext.Response.Headers["Retry-After"] = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
         await Error(context.HttpContext, 429, context.HttpContext.Request.Path == "/v1/auth/deletion-receipt" ? "DELETION_RECEIPT_RATE_LIMITED" :
+            (context.HttpContext.Request.Path.StartsWithSegments("/v1/auth") && !context.HttpContext.Request.Path.StartsWithSegments("/v1/auth/phone")) ||
+            context.HttpContext.Request.Path == "/auth/apple/callback" ? "AUTH_RATE_LIMITED" :
             context.HttpContext.Request.Path.StartsWithSegments("/v1/contacts") ? "CONTACT_MATCH_RATE_LIMITED" : "PHONE_VERIFICATION_RATE_LIMITED");
     };
 });
@@ -221,6 +227,13 @@ else
 var identityMasterKey = local
     ? System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)
     : ReadIdentityMasterKey(builder.Configuration);
+builder.Services.AddSingleton(new LoginKeys(identityMasterKey));
+builder.Services.AddSingleton<SocialIdentity>();
+builder.Services.AddHttpClient("AppleRevocation", c => c.Timeout = TimeSpan.FromSeconds(10))
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+builder.Services.AddScoped<ILoginRepository>(sp => new LoginRepository(
+    sp.GetService<NpgsqlDataSource>() ?? throw new DomainException("DATABASE_UNAVAILABLE", 503)));
+builder.Services.AddScoped<InteractiveAuth>();
 builder.Services.AddSingleton<IIdentityProtector>(new AesIdentityProtector(identityMasterKey));
 var twilioOptions = builder.Configuration.GetSection(TwilioVerifyOptions.SectionName).Get<TwilioVerifyOptions>() ?? new TwilioVerifyOptions();
 if (twilioOptions.Enabled)
@@ -557,6 +570,88 @@ memberV1.MapDelete("/contacts/{linkId}", async (HttpContext c, string linkId, IS
     await s.DeleteContactAsync(Member(c), linkId, ct);
     return Results.NoContent();
 }).WithName("DeleteImportedContact").WithTags("Social capital").Produces(204).Produces<ApiError>(409);
+var loginRoutes = v1.MapGroup("/auth").AllowAnonymous().WithTags("Interactive authentication")
+    .RequireRateLimiting("InteractiveAuth");
+loginRoutes.MapPost("/challenge", (HttpContext c, LoginKeys keys, SocialIdentity social, TimeProvider clock) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    return Results.Ok(keys.Challenge(clock) with { GoogleAudience = builder.Configuration["SocialAuth:GoogleAudience"], AppleEnabled = social.AppleEnabled });
+});
+loginRoutes.MapPost("/resolve", async (HttpContext c, LoginProof proof, InteractiveAuth auth, SocialIdentity social, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    var hash = LoginKeys.TicketHash(proof.Ticket);
+    if (proof.Provider != "APPLE_WEB")
+    {
+        if (string.IsNullOrWhiteSpace(proof.VerificationToken)) throw new DomainException("VERIFICATION_REQUIRED", 403);
+        VerifiedLogin login;
+        switch (proof.Provider)
+        {
+            case "EMAIL":
+                await RequireFreshContactEmailAsync(c, new("EMAIL", proof.Value ?? "", proof.VerificationToken), ct);
+                var identity = c.Items["VerifiedEntraIdentity"] as System.Security.Claims.ClaimsIdentity;
+                if (!Guid.TryParse(identity?.FindFirst("tid")?.Value, out var tenant) ||
+                    !Guid.TryParse(identity?.FindFirst("oid")?.Value, out var objectId))
+                    throw new DomainException("ENTRA_IDENTITY_REQUIRED", 403);
+                login = new("EMAIL", proof.Value!, Tenant: tenant, ObjectId: objectId);
+                break;
+            case "PHONE":
+                if (string.IsNullOrEmpty(proof.Value) ||
+                    c.RequestServices.GetService<IPhoneVerificationProvider>()?.ValidateProof(proof.Value, proof.VerificationToken) != true)
+                    throw new DomainException("PHONE_VERIFICATION_INVALID", 403);
+                login = new("PHONE", proof.Value);
+                break;
+            case "GOOGLE" or "APPLE":
+                login = await social.VerifyAsync(proof.Provider, proof.VerificationToken, hash, proof.AuthorizationCode, false, ct);
+                break;
+            default: throw new DomainException("INVALID_PROVIDER");
+        }
+        await auth.ResolveAsync(hash, login, proof.VerificationToken, ct);
+    }
+    return Results.Ok(await auth.InspectAsync(proof.Ticket, ct));
+});
+foreach (var create in new[] { false, true })
+{
+    loginRoutes.MapPost(create ? "/sign-up" : "/sign-in", async (HttpContext c, LoginConfirmation body, InteractiveAuth auth, CancellationToken ct) =>
+    {
+        c.Response.Headers.CacheControl = "no-store";
+        var value = await auth.CompleteAsync(body, create, Idempotency(c), defaultCommunityId, ct);
+        c.Response.Headers.ETag = value.ETag;
+        return Results.Ok(value);
+    });
+}
+
+// Apple's cross-platform form_post cannot supply OLGA headers. Only the app holds the ticket.
+app.MapPost("/auth/apple/callback", async (HttpContext c, InteractiveAuth auth, SocialIdentity social,
+    LoginKeys keys, TimeProvider clock, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    if (!c.Request.HasFormContentType) return Results.BadRequest();
+    var form = await c.Request.ReadFormAsync(ct);
+    var nonce = keys.AppleNonce(form["state"].ToString(), clock);
+    var outcome = "cancel";
+    if (form["id_token"].ToString() is { Length: > 0 } token)
+    {
+        try
+        {
+            var login = await social.VerifyAsync("APPLE", token, nonce, form["code"].ToString(), true, ct);
+            await auth.ResolveAsync(nonce, login, token, ct);
+            outcome = "complete";
+        }
+        catch (DomainException e)
+        {
+            outcome = e.Code switch
+            {
+                "MEMBER_DELETION_PENDING" => "pending",
+                "MEMBER_IDENTITY_ALREADY_LINKED" => "linked",
+                _ => "failed"
+            };
+        }
+    }
+    var scheme = builder.Configuration["InviteLinks:Scheme"] == "olgaapp-dev" ? "olgaapp-dev" : "olgaapp";
+    return Results.Redirect($"{scheme}://apple/{outcome}");
+}).AllowAnonymous().RequireRateLimiting("InteractiveAuth").ExcludeFromDescription();
+
 v1.MapPost("/members", async (HttpContext c, MemberCreateRequest body, ICoreService s, CancellationToken ct) =>
 {
     if (!string.IsNullOrWhiteSpace(body.Email))
@@ -644,7 +739,11 @@ memberV1.MapPut("/me/contact-identity", async (HttpContext c, MemberContactUpdat
             if (proof == body.Current) await BindVerifiedEntraAsync(c, memberId, proof.Value, ct);
         }
     }
-    var value = await s.UpdateContactAsync(memberId, body, Idempotency(c), c.Request.Headers.IfMatch.FirstOrDefault(), ct);
+    var social = body.Current.Provider is "APPLE" or "GOOGLE"
+        ? await c.RequestServices.GetRequiredService<InteractiveAuth>().VerifyOwnerAsync("contact", memberId,
+            body.Current.Provider, body.Current.VerificationToken, Idempotency(c), ct)
+        : null;
+    var value = await s.UpdateContactAsync(memberId, body, Idempotency(c), c.Request.Headers.IfMatch.FirstOrDefault(), ct, social);
     if (body.Contact.Provider == "EMAIL") await BindVerifiedEntraAsync(c, memberId, body.Contact.Value, ct);
     c.Response.Headers.ETag = value.ETag;
     return Results.Ok(value);
@@ -976,7 +1075,15 @@ memberV1.MapPost("/me/privacy-requests", async (HttpContext c, PrivacyRequestCre
             await RequireFreshContactEmailAsync(c, proof, ct);
             await BindVerifiedEntraAsync(c, member, proof.Value, ct);
         }
-        var result = await s.CreatePrivacyRequestAsync(member, body, ct);
+        VerifiedLogin? socialProof = null;
+        if (body is { RequestType: "DELETE", Confirmed: true, Proof: { Provider: "APPLE" or "GOOGLE" } external })
+        {
+            if (external.Value != external.Provider) throw new DomainException("CONTACT_VERIFICATION_REQUIRED", 403);
+            socialProof = await c.RequestServices.GetRequiredService<InteractiveAuth>()
+                .VerifyOwnerAsync("delete", member, external.Provider, external.VerificationToken, Idempotency(c), ct);
+            await c.RequestServices.GetRequiredService<SocialIdentity>().RevokeAppleAsync(socialProof, ct);
+        }
+        var result = await s.CreatePrivacyRequestAsync(member, body, ct, socialProof);
         if (result is { RequestType: "DELETE", Status: "PROCESSING" } &&
             c.Request.Headers.TryGetValue("X-Deletion-Receipt", out var receipt))
             c.RequestServices.GetRequiredService<DeletionReceiptService>().Record(receipt.ToString(), Idempotency(c));

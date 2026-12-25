@@ -29,7 +29,7 @@ public sealed class EntraPrivacyDeletionDirectory(HttpClient client, NpgsqlDataS
             {
                 identities++;
                 var provider = reader.GetString(0);
-                if (provider == "PHONE") continue; // Phone-only accounts have no Entra user.
+                if (provider is "PHONE" or "APPLE" or "GOOGLE") continue; // Direct providers have no Entra account.
                 if (provider != "EMAIL") throw new PrivacyDeletionRetryException("PRIVACY_ENTRA_MAPPING_REQUIRED");
                 if (reader.IsDBNull(1) || reader.IsDBNull(2))
                     throw new PrivacyDeletionRetryException("PRIVACY_ENTRA_MAPPING_REQUIRED");

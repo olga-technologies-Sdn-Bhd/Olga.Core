@@ -18,6 +18,9 @@ public sealed class MemberSessionRepository(CoreDbContext db) : IMemberSessionRe
                 INSERT INTO iam.auth_session(session_id,member_id,identity_provider,token_hash,expires_at)
                 SELECT @session_id,member_id,@provider,@token_hash,@expires_at FROM iam.member
                 WHERE member_id=@member_id AND status='ACTIVE' AND deleted_at IS NULL
+                ON CONFLICT (session_id) DO UPDATE SET token_hash=EXCLUDED.token_hash
+                WHERE iam.auth_session.token_hash=EXCLUDED.token_hash AND iam.auth_session.member_id=EXCLUDED.member_id
+                  AND iam.auth_session.revoked_at IS NULL AND iam.auth_session.expires_at > now()
                 """, connection, transaction);
             command.Parameters.AddWithValue("session_id", NpgsqlDbType.Varchar, sessionId);
             command.Parameters.AddWithValue("member_id", NpgsqlDbType.Varchar, memberId);

@@ -56,7 +56,9 @@ public static class ProductPush
             "CONNECTION_ACCEPTED" => (name ?? Brand, (commit ? "Accepted your Commit" : "Accepted your request") + " · " + MeetWhen(facts.PlanWhen)),
             Match => (eventName ?? "Go Live", NewMatches(facts.Count ?? 1, eventName is not null)),
             MeetingTime => (name is null ? "Time to meet" : $"Time to meet {First(name)}", "Open your chat to find each other"),
-            MeetingConfirm => (ConfirmTitle(name, facts.Count ?? 1), "Two taps. Confirmed meetings move people inward"),
+            MeetingConfirm when resourceType == "CONNECTION" =>
+                (name is null ? "Connected via Go Live" : $"Connected with {First(name)} via Go Live", "Did you meet? Respond and add a private note."),
+            MeetingConfirm => (ConfirmTitle(name, facts.Count ?? 1), "Respond and add a private note."),
             "INTRODUCTION_REQUEST" => (Brand, "New introduction to confirm"),
             "HOSTED_EVENT_INVITATION" => (eventName ?? Brand, name is null ? "You're invited" : $"{name} invited you"),
             "EVENT_CANCELLED" => (eventName ?? Brand, "This event was cancelled"),

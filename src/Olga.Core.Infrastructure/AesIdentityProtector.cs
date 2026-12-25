@@ -56,6 +56,9 @@ public sealed class AesIdentityProtector(byte[] masterKey) : IIdentityProtector
     public string EventCheckInToken(string eventId) =>
         Convert.ToBase64String(HMACSHA256.HashData(checkInKey, Encoding.UTF8.GetBytes($"EVENT_CHECK_IN\n{eventId}"))[..16]).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
+    public ProtectedIdentity ProtectSubject(string owner, string provider, string subject) =>
+        Protect(provider, owner, subject, "", false, false);
+
     // Bound to the device, so Unprotect(deviceId, provider, ciphertext) reads it back.
     public ProtectedIdentity ProtectPushToken(string deviceId, string provider, string token) => Protect(provider, deviceId, token, "", false, false);
 

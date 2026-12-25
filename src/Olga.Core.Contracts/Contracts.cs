@@ -24,7 +24,10 @@ public sealed record MemberCreateRequest(
 public sealed record MemberRegistrationResponse(string MemberId, string? EmailHint, string? PhoneHint, string ProfileStatus, string ETag, string? SessionToken = null, DateTimeOffset? SessionExpiresAt = null);
 public sealed record MemberLookupRequest(string? Email);
 public sealed record PhoneMemberLookupRequest(string? Phone, string? VerificationToken);
-public sealed record MemberLookupResponse(string MemberId, string DisplayName, string ProfileStatus, string ETag, bool? EmailVerified = null, bool? PhoneVerified = null, string? SessionToken = null, DateTimeOffset? SessionExpiresAt = null);
+public sealed record MemberLookupResponse(string MemberId, string DisplayName, string ProfileStatus, string ETag, bool? EmailVerified = null, bool? PhoneVerified = null, string? SessionToken = null, DateTimeOffset? SessionExpiresAt = null)
+{
+    public string? SocialProvider { get; init; }
+}
 public sealed record LinkVerifiedEmailRequest(string Email, string Phone, string PhoneVerificationToken);
 public sealed record MemberContactProof(string Provider, string Value, string VerificationToken);
 public sealed record MemberContactUpdateRequest(MemberContactProof Current, MemberContactProof Contact);
@@ -102,7 +105,8 @@ public sealed record ConnectionRequestCreate(string RecipientMemberId, int Expir
 public sealed record ConnectionRequestResponse(string RequestId, string SenderMemberId, string RecipientMemberId, string Status, DateTimeOffset ExpiresAt, int? CommitsRemaining = null);
 public sealed record ConnectionDecisionRequest(string Decision);
 // display_name is the other member's name, returned once the request is accepted.
-public sealed record ConnectionResponse(string ConnectionId, string MemberId, string Status, string ConversationId, string? DisplayName = null);
+public sealed record ConnectionResponse(string ConnectionId, string MemberId, string Status, string ConversationId, string? DisplayName = null,
+    string? ConnectionSource = null, string? EventId = null, string? EventName = null);
 // where is the spot label, or THEIR_CHOICE.
 public sealed record CommitPlanResponse(string Where, string When, string? SpotId = null, string? EventId = null);
 public sealed record CommitEventSummary(string EventId, string Name);
