@@ -1,6 +1,7 @@
 using System.Data;
 using System.Text.Json;
 using Npgsql;
+using Olga.Core.Application;
 
 namespace Olga.Core.Worker;
 
@@ -18,6 +19,14 @@ public sealed class SciMaintenanceWorker(
         do
         {
             await ReconcileInvitationsAsync(stoppingToken);
+            try
+            {
+                using var scope = scopes.CreateScope();
+                await ScheduledPushWorker.QueueIntentRemindersAsync(dataSource,
+                    scope.ServiceProvider.GetService<IPushSender>() is not null, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+            catch (Exception ex) { logger.LogError(ex,"Intent reminder pass failed"); }
             var now = timeProvider.GetUtcNow();
             if (now >= nextRecovery)
             {
@@ -25,6 +34,9 @@ public sealed class SciMaintenanceWorker(
                 try { await RecoverPublicationsAsync(stoppingToken); }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
                 catch (Exception exception) { logger.LogError(exception, "SCI_PUBLICATION_RECOVERY_FAILED"); }
+                try { await RecoverInitialScoringAsync(stoppingToken); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+                catch (Exception exception) { logger.LogError(exception, "SCI_PUBLICATION_INITIAL_RECOVERY_FAILED"); }
             }
             if (now >= nextMaintenance)
             {
@@ -96,6 +108,22 @@ public sealed class SciMaintenanceWorker(
         {
             logger.LogError(exception, "SCI snapshot failed; the next hourly pass will retry.");
         }
+    }
+
+    private async Task RecoverInitialScoringAsync(CancellationToken ct)
+    {
+        await using var command = dataSource.CreateCommand("""
+            SELECT ops.set_audit_context('olga_sci_maintenance');
+            SELECT social.retry_initial_scoring(s.owner_member_id,true)
+            FROM social.sci_member_state s
+            JOIN social.vw_primary_intent i ON i.member_id=s.owner_member_id AND i.intent_status='READY'
+            WHERE s.projection_status='RECALCULATING' AND s.projection_started_at<now()-interval '10 minutes'
+              AND NOT EXISTS (SELECT 1 FROM nlp.sci_scoring_job j WHERE j.owner_member_id=s.owner_member_id
+                  AND j.projection_version=s.current_projection_version AND j.status IN ('PENDING','RUNNING','FAILED','SUCCEEDED'))
+            ORDER BY s.projection_started_at LIMIT @take FOR UPDATE OF s SKIP LOCKED
+            """);
+        command.Parameters.AddWithValue("take",50);
+        await command.ExecuteNonQueryAsync(ct);
     }
 
     // Replay the original completion through the same transaction if delivery

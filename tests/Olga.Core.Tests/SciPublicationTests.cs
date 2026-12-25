@@ -13,6 +13,105 @@ public sealed class SciPublicationTests
 {
     private static readonly SciScoringCompleted Completed = new("job", "owner", 1, 201, "sci-v2", "SCI_GLOBAL_V2");
 
+    [SciDatabaseFact]
+    public async Task Registration_without_work_setup_is_ready_until_first_intent_submission()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_SCI_TEST_POSTGRES")!);
+        await using var guard = source.CreateCommand("SELECT current_database()");
+        Assert.True(await guard.ExecuteScalarAsync() is string name && name.EndsWith("_test", StringComparison.Ordinal));
+        await using var db = new CoreDbContext(new DbContextOptionsBuilder<CoreDbContext>().UseNpgsql(source).Options);
+        var owner = $"mem_{Guid.NewGuid():N}";
+        var repository = new NpgsqlSocialCapitalRepository(source, new AesIdentityProtector(new byte[32]));
+        await ((ICoreStore)db).CreateMemberAsync(new NewMemberRegistration(
+            owner, "olga", "en", "SCI test", null, null, null, "HIDDEN", 0, []), default);
+        await using var state = source.CreateCommand("""
+            SELECT count(*) FROM social.sci_member_state WHERE owner_member_id=@owner
+              AND primary_intent_set_pk IS NULL AND current_projection_version=0 AND projection_status='READY'
+            """);
+        state.Parameters.AddWithValue("owner", owner);
+        Assert.Equal(1L, await state.ExecuteScalarAsync());
+        var baseline = await repository.GetSciSummaryAsync(owner, default);
+        Assert.Equal("READY", baseline.ProjectionStatus);
+        Assert.Null(baseline.PublishedProjectionVersion);
+        Assert.Equal("MISSING", baseline.IntentStatus);
+        var polled = await repository.GetSciSummaryAsync(owner, default);
+        Assert.Equal(baseline.AsOf, polled.AsOf);
+        Assert.Equal(baseline.ETag, polled.ETag);
+        Assert.Equal("MISSING", (await ((ICoreStore)db).ReadIntentAsync(owner, null, default)).Primary.Status);
+        await using var submit = source.CreateCommand("""
+            INSERT INTO core.venture(venture_id,owner_member_id,name) VALUES (@owner,@owner,'SCI test');
+            INSERT INTO nlp.venture_intent_set(intent_set_id,venture_pk,owner_member_id,intent_version,raw_text,
+                structured_intent_json,valid_until,status,tag_fingerprint,previewed_at)
+            SELECT @owner,venture_pk,@owner,1,'test','{}',now()+interval '1 day','PROCESSING',repeat('a',64),now()
+            FROM core.venture WHERE venture_id=@owner;
+            """);
+        submit.Parameters.AddWithValue("owner", owner);
+        await submit.ExecuteNonQueryAsync();
+        var pending = await repository.GetSciSummaryAsync(owner, default);
+        Assert.Equal("RECALCULATING", pending.ProjectionStatus);
+        Assert.Equal("PROCESSING", pending.IntentStatus);
+        Assert.NotEqual(baseline.ETag, pending.ETag);
+        await using var activate = source.CreateCommand("""
+            INSERT INTO nlp.nlp_intent(intent_id,member_id,context_id,intent_type,original_text,normalized_text,
+                normalized_hash,status,expires_at,preprocessing_version,venture_intent_set_pk)
+            SELECT @owner || kind,@owner,@owner,kind,'test','test',repeat('a',64),'MATCH_READY',
+                   now()+interval '1 day','test',venture_intent_set_pk
+            FROM nlp.venture_intent_set CROSS JOIN (VALUES ('OFFER'),('WANT')) AS kinds(kind)
+            WHERE intent_set_id=@owner;
+            SELECT nlp.activate_ready_venture_intent((@owner || 'WANT')::varchar);
+            SELECT nlp.activate_ready_venture_intent((@owner || 'OFFER')::varchar);
+            """);
+        activate.Parameters.AddWithValue("owner", owner);
+        await activate.ExecuteNonQueryAsync();
+        var scoring = await repository.GetSciSummaryAsync(owner, default);
+        Assert.Equal(1L, scoring.ProjectionVersion);
+        Assert.Equal("RECALCULATING", scoring.ProjectionStatus);
+        Assert.Equal("READY", scoring.IntentStatus);
+        var eligibility = await ((ICoreStore)db).ReadIntentAsync(owner, "different_event", default);
+        Assert.Equal("READY", eligibility.Primary.Status);
+        Assert.False(eligibility.EventReady);
+        await using var jobs = source.CreateCommand("""
+            SELECT count(*) FROM nlp.sci_scoring_job
+            WHERE owner_member_id=@owner AND projection_version=1 AND trigger_type='OWNER_INTENT_READY'
+            """);
+        jobs.Parameters.AddWithValue("owner", owner);
+        Assert.Equal(1L, await jobs.ExecuteScalarAsync());
+        Assert.False(await ((ICoreStore)db).RemovePrimaryIntentAsync(owner, "stale", default));
+        Assert.True(await ((ICoreStore)db).RemovePrimaryIntentAsync(owner, eligibility.Primary.ETag!, default));
+        var cleared = await repository.GetSciSummaryAsync(owner, default);
+        Assert.Equal("MISSING", cleared.IntentStatus);
+        Assert.True(cleared.ProjectionVersion > scoring.ProjectionVersion);
+    }
+
+    [SciDatabaseFact]
+    public async Task Legacy_member_without_state_is_idle_with_or_without_an_unpreviewed_intent()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_SCI_TEST_POSTGRES")!);
+        await using var guard = source.CreateCommand("SELECT current_database()");
+        Assert.True(await guard.ExecuteScalarAsync() is string name && name.EndsWith("_test", StringComparison.Ordinal));
+        var owner = $"mem_{Guid.NewGuid():N}";
+        var repository = new NpgsqlSocialCapitalRepository(source, new AesIdentityProtector(new byte[32]));
+        await using var setup = source.CreateCommand("""
+            INSERT INTO iam.member(member_id,community_id,status) VALUES (@owner,'olga','ACTIVE');
+            INSERT INTO core.venture(venture_id,owner_member_id,name) VALUES (@owner,@owner,'Legacy');
+            """);
+        setup.Parameters.AddWithValue("owner", owner);
+        await setup.ExecuteNonQueryAsync();
+        Assert.Equal("READY", (await repository.GetSciSummaryAsync(owner, default)).ProjectionStatus);
+        await using var legacy = source.CreateCommand("""
+            INSERT INTO nlp.venture_intent_set(intent_set_id,venture_pk,owner_member_id,intent_version,raw_text,
+                structured_intent_json,valid_until,status)
+            SELECT @owner,venture_pk,@owner,1,'test','{}',now()+interval '1 day','ACTIVE'
+            FROM core.venture WHERE venture_id=@owner;
+            """);
+        legacy.Parameters.AddWithValue("owner", owner);
+        await legacy.ExecuteNonQueryAsync();
+        var summary = await repository.GetSciSummaryAsync(owner, default);
+        Assert.Equal("READY", summary.ProjectionStatus);
+        Assert.Equal(0L, summary.ProjectionVersion);
+        Assert.Null(summary.PublishedProjectionVersion);
+    }
+
     // Provision a disposable PostgreSQL database from the full setup for this test.
     [SciDatabaseFact]
     public async Task Concurrent_completions_and_a_late_older_job_publish_only_once()
