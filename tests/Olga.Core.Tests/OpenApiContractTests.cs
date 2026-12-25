@@ -35,6 +35,9 @@ public sealed class OpenApiContractTests : IClassFixture<WebApplicationFactory<P
     {
         using var document = await GetDocumentAsync();
 
+        AssertHeader(Operation(document, "/v1/me/privacy-requests", "post"), "X-Deletion-Receipt", required: false, maxLength: 44);
+        AssertHeader(Operation(document, "/v1/auth/deletion-receipt", "get"), "Idempotency-Key", required: true, maxLength: 128);
+
         var memberRegistration = Operation(document, "/v1/members", "post");
         AssertHeader(memberRegistration, "Idempotency-Key", required: true, maxLength: 128);
         AssertNoHeader(memberRegistration, "X-Member-Id");

@@ -12,7 +12,15 @@ The member confirms deletion, verifies a registered email/phone through the exis
 }
 ```
 
-Email proof uses the existing fresh-token validation (10 minutes) and must match an active identity on this member. Phone proof uses the existing phone verification provider and the same account-binding check. A member header alone cannot authorize deletion. Tokens are never stored in privacy tasks, manifests, alerts or outbox payloads. The existing command-replay component stores a hash and the accepted response for 24 hours; deletion preserves that minimal receipt for authorized replay with the same key/body. Deactivation immediately invalidates the member session, so a lost response can instead be followed by 401. The existing mobile session-rejection handler signs out and clears the account cache; it can show a generic session-ended notice. A 401 alone is not proof that deletion was accepted.
+Email proof uses the existing fresh-token validation (10 minutes) and must match an active identity on this member. Phone proof uses the existing phone verification provider and the same account-binding check. A member header alone cannot authorize deletion. Tokens are never stored in privacy tasks, manifests, alerts or outbox payloads. The existing command-replay component stores a hash and the accepted response for 24 hours; deletion preserves that minimal receipt for authorized replay with the same key/body. Deactivation immediately invalidates the member session. A 401 alone cannot confirm deletion.
+
+## Lost responses
+
+Before sending the POST, updated mobile clients save a private receipt on the device and supply 32 random bytes in base64 as `X-Deletion-Receipt`. The command transaction records the digest and a digest of the original request key in a separate 24-hour replay entry. It contains no member identifier or identity proof. Older clients can omit the receipt header.
+
+The device checks `GET /v1/auth/deletion-receipt` with `Authorization: DeletionReceipt <secret>` and the original `Idempotency-Key`. Only 204 confirms acceptance. A missing, expired or mismatched receipt returns 404 without revealing account data. Keep both headers out of logs. A successful check confirms that deactivation started. The worker ledger tracks final erasure separately.
+
+The app checks after an uncertain response, before resubmission, when returning to the foreground, on session rejection and at startup for the same member. Recovery never automatically sends a DELETE request. A manual retry with the same proof reuses the original key. Requests submitted to an older Core version cannot acquire receipts retrospectively.
 
 New requests start in `PROCESSING`. Fresh member confirmation reuses and starts an existing `OPEN`/`VERIFIED` request. The worker automatically picks up existing `PROCESSING`/`VERIFIED` requests. Legacy `OPEN` requests can also be identity-verified by an administrator; that verification now starts processing immediately. Rejection remains possible before processing. Irreversible processing cannot be rejected or moved backwards.
 

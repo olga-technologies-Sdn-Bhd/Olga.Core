@@ -121,13 +121,15 @@ builder.Services.AddOpenApi(options =>
         document.Components ??= new OpenApiComponents();
         document.Components.SecuritySchemes ??= new Dictionary<string, IOpenApiSecurityScheme>();
         document.Components.SecuritySchemes["MemberSession"] = new OpenApiSecurityScheme { Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "opaque" };
+        document.Components.SecuritySchemes["DeletionReceipt"] = new OpenApiSecurityScheme { Type = SecuritySchemeType.Http, Scheme = "DeletionReceipt" };
         document.Components.SecuritySchemes["AdminBearer"] = new OpenApiSecurityScheme { Type = SecuritySchemeType.Http, Scheme = "bearer", BearerFormat = "JWT" };
         foreach (var (path, item) in document.Paths)
         {
             if (!path.StartsWith("/v1/", StringComparison.Ordinal)) continue;
             if (path is "/v1/events" or "/v1/members" or "/v1/members/link-email" or "/v1/members/lookup" or "/v1/members/lookup/phone"
                 or "/v1/auth/phone/verifications" or "/v1/auth/phone/verification-checks") continue;
-            var scheme = path.StartsWith("/v1/admin", StringComparison.Ordinal) || path.StartsWith("/v1/platform-admin", StringComparison.Ordinal) ? "AdminBearer" : "MemberSession";
+            var scheme = path == "/v1/auth/deletion-receipt" ? "DeletionReceipt" :
+                path.StartsWith("/v1/admin", StringComparison.Ordinal) || path.StartsWith("/v1/platform-admin", StringComparison.Ordinal) ? "AdminBearer" : "MemberSession";
             if (item.Operations is null) continue;
             foreach (var operation in item.Operations.Values)
                 operation.Security = [new OpenApiSecurityRequirement { [new OpenApiSecuritySchemeReference(scheme, document)] = [] }];
@@ -141,6 +143,11 @@ builder.Services.AddOpenApi(options =>
         if (context.Description.RelativePath?.StartsWith("v1/", StringComparison.OrdinalIgnoreCase) == true
             && method is "POST" or "PUT" or "PATCH" or "DELETE" && !metadata.OfType<NoIdempotencyMetadata>().Any())
             AddHeaderParameter(operation, idempotencyKeyHeader, true, "Unique key for this logical mutation. Reuse the same key only when retrying the same request.", 128);
+
+        if (context.Description.RelativePath == "v1/me/privacy-requests" && method == "POST")
+            AddHeaderParameter(operation, "X-Deletion-Receipt", false, "Optional 32 random bytes in base64 for deletion recovery.", 44);
+        if (context.Description.RelativePath == "v1/auth/deletion-receipt")
+            AddHeaderParameter(operation, idempotencyKeyHeader, true, "Original deletion request key.", 128);
 
         if (metadata.OfType<IfMatchMetadata>().Any())
         {
@@ -166,6 +173,9 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy(phoneSendRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new SlidingWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
+    options.AddPolicy("DeletionReceiptCheck", context => RateLimitPartition.GetSlidingWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new SlidingWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(1), SegmentsPerWindow = 6 }));
     options.AddPolicy(phoneCheckRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new SlidingWindowRateLimiterOptions { PermitLimit = 1200, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
@@ -178,7 +188,8 @@ builder.Services.AddRateLimiter(options =>
     {
         if (context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
             context.HttpContext.Response.Headers["Retry-After"] = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        await Error(context.HttpContext, 429, context.HttpContext.Request.Path.StartsWithSegments("/v1/contacts") ? "CONTACT_MATCH_RATE_LIMITED" : "PHONE_VERIFICATION_RATE_LIMITED");
+        await Error(context.HttpContext, 429, context.HttpContext.Request.Path == "/v1/auth/deletion-receipt" ? "DELETION_RECEIPT_RATE_LIMITED" :
+            context.HttpContext.Request.Path.StartsWithSegments("/v1/contacts") ? "CONTACT_MATCH_RATE_LIMITED" : "PHONE_VERIFICATION_RATE_LIMITED");
     };
 });
 // Realtime chat through Azure SignalR when SignalR:Endpoint is set (keyless, managed identity); in-process otherwise.
@@ -253,6 +264,7 @@ builder.Services.AddScoped<VenueImageService>();
 builder.Services.AddScoped<IEventAuthoringService>(sp => sp.GetRequiredService<AdminEventService>());
 builder.Services.AddScoped<IHostedEventService, HostedEventService>();
 builder.Services.AddScoped<EventCommandReplay>();
+builder.Services.AddScoped<DeletionReceiptService>();
 builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IAdminContextService, AdminContextService>();
 builder.Services.AddScoped<IAdminAuditService, AdminAuditService>();
@@ -959,14 +971,27 @@ memberV1.MapDelete("/me/devices/{deviceId}", async (HttpContext c, string device
 memberV1.MapPost("/me/privacy-requests", async (HttpContext c, PrivacyRequestCreate body, ICoreService s, CancellationToken ct) =>
     Results.Accepted("/v1/me/privacy-requests", await MemberEventWrite(c, "privacy.create", "privacy:" + Member(c), body, 202, async member =>
     {
-        if (body.RequestType == "DELETE" && body.Proof is { Provider: "EMAIL" } proof)
+        if (body is { RequestType: "DELETE", Confirmed: true, Proof: { Provider: "EMAIL" } proof })
         {
             await RequireFreshContactEmailAsync(c, proof, ct);
             await BindVerifiedEntraAsync(c, member, proof.Value, ct);
         }
-        return await s.CreatePrivacyRequestAsync(member, body, ct);
+        var result = await s.CreatePrivacyRequestAsync(member, body, ct);
+        if (result is { RequestType: "DELETE", Status: "PROCESSING" } &&
+            c.Request.Headers.TryGetValue("X-Deletion-Receipt", out var receipt))
+            c.RequestServices.GetRequiredService<DeletionReceiptService>().Record(receipt.ToString(), Idempotency(c));
+        return result;
     }, ct)))
     .WithName("CreatePrivacyRequest").WithTags("Preferences and privacy").Produces<PrivacyRequestResponse>(202);
+// The original member session is revoked on acceptance. The separate receipt
+// authorizes only this yes/no check, even after the worker has erased the account.
+v1.MapGet("/auth/deletion-receipt", (HttpContext c, DeletionReceiptService receipts) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    return receipts.WasAccepted(c.Request.Headers.Authorization.ToString(), Idempotency(c))
+        ? Results.NoContent() : Results.NotFound();
+}).AllowAnonymous().RequireRateLimiting("DeletionReceiptCheck").WithName("CheckDeletionReceipt")
+    .WithTags("Preferences and privacy").Produces(204).Produces(404).Produces(429);
 memberV1.MapGet("/me/privacy-requests", async (HttpContext c, ICoreService s, CancellationToken ct) => Results.Ok(await s.GetPrivacyRequestsAsync(Member(c), ct)))
     .WithName("ListPrivacyRequests").WithTags("Preferences and privacy").Produces<IReadOnlyList<PrivacyRequestResponse>>(200);
 memberV1.MapGet("/me/export", async (HttpContext c, ICoreService s, CancellationToken ct) =>
