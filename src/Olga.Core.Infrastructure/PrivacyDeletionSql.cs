@@ -130,6 +130,7 @@ internal static class PrivacyDeletionSql
         "IAM" => """
             DELETE FROM iam.member_entra_account WHERE member_id = @member_id;
             -- Remove attempts before tokens, tokens before devices, sessions before devices.
+            DELETE FROM notification.chat_push_delivery WHERE recipient_member_id = @member_id;
             DELETE FROM notification.notification_delivery_attempt WHERE notification_id IN
                 (SELECT notification_id FROM notification.notification WHERE member_id = @member_id)
                 OR push_token_id IN (SELECT push_token_id FROM notification.push_token WHERE device_id IN
@@ -139,6 +140,7 @@ internal static class PrivacyDeletionSql
             DELETE FROM notification.notification WHERE member_id = @member_id;
             DELETE FROM notification.push_token WHERE device_id IN (SELECT device_id FROM iam.member_device WHERE member_id = @member_id);
             DELETE FROM notification.notification_preference WHERE member_id = @member_id;
+            DELETE FROM iam.auth_confirmation WHERE member_id = @member_id;
             DELETE FROM iam.auth_session WHERE member_id = @member_id;
             DELETE FROM iam.member_device WHERE member_id = @member_id;
             DELETE FROM iam.member_identity WHERE member_id = @member_id;

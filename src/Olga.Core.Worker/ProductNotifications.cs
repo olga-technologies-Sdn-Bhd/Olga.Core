@@ -14,9 +14,14 @@ public sealed class ProductNotificationOutboxEventPublisher(
 {
     public async Task PublishAsync(ClaimedOutboxEvent outboxEvent, CancellationToken cancellationToken)
     {
-        if (Handles(outboxEvent.EventType)) await ProjectAsync(outboxEvent, cancellationToken);
+        var type = NotificationEventType(outboxEvent.EventType);
+        if (Handles(type)) await ProjectAsync(outboxEvent with { EventType = type }, cancellationToken);
         await inner.PublishAsync(outboxEvent, cancellationToken);
     }
+
+    // social.accept_connection_request writes the dotted event. Preserve it for Service Bus.
+    public static string NotificationEventType(string eventType) =>
+        eventType == "connection.accepted" ? "ConnectionAccepted.v1" : eventType;
 
     private static bool Handles(string eventType) => eventType is
         "ConnectionRequestCreated.v1" or "ConnectionAccepted.v1" or "CommitAccepted.v1" or "RelationshipIntroductionRequested.v1" or
@@ -51,12 +56,34 @@ public sealed class ProductNotificationOutboxEventPublisher(
         if (value.EventType=="ConnectionAccepted.v1")
         {
             await using var find=new NpgsqlCommand("""
-                SELECT request.sender_member_id
+                SELECT request.sender_member_id, request.recipient_member_id,
+                       request.context_id IS NULL AND (request.nearby_id IS NOT NULL OR request.match_result_id IS NOT NULL
+                           OR COALESCE(request.note,'')='Met nearby on Ol-ga')
                 FROM social.connection connection
                 JOIN social.connection_request request ON request.connection_request_id=connection.accepted_request_id
                 WHERE connection.connection_id=@resource_id
                 """,connection);
-            Add(find,"resource_id",value.AggregateId); memberId=(string?)await find.ExecuteScalarAsync(ct);
+            Add(find,"resource_id",value.AggregateId);
+            string recipient;
+            bool goLive;
+            await using (var reader=await find.ExecuteReaderAsync(ct))
+            {
+                if (!await reader.ReadAsync(ct)) return;
+                memberId=reader.GetString(0);
+                recipient=reader.GetString(1);
+                goLive=reader.GetBoolean(2);
+            }
+            if (goLive)
+            {
+                // One combined acceptance and note prompt per person, even on outbox replay.
+                foreach (var owner in new[] { memberId, recipient })
+                {
+                    var key=$"meeting_now:{value.AggregateId}:{owner}";
+                    await NotificationQueue.EnqueueAsync(connection,StableId("not",key),owner,ProductPush.MeetingConfirm,
+                        "PUSH","CONNECTION",value.AggregateId,key,requireActiveMember:true,requirePolicy:true,ct);
+                }
+                return;
+            }
         }
         if (string.IsNullOrWhiteSpace(memberId)) return;
         var attendeeChange = value.EventType is "EventCancelled.v1" or "EventDetailsChanged.v1";
@@ -470,8 +497,15 @@ public sealed class ProductNotificationDeliveryWorker(
                   SELECT 1 FROM social.vw_relationship_interaction i
                   WHERE i.owner_member_id=notification.member_id AND i.active_connection AND i.commit_id IS NOT NULL
                     AND i.own_decision IS NULL AND i.status IN ('PENDING','DENIED') AND i.confirmation_due_at>CURRENT_TIMESTAMP
-                    AND (i.occurred_at AT TIME ZONE 'Asia/Kuala_Lumpur')::date =
-                        (notification.created_at AT TIME ZONE 'Asia/Kuala_Lumpur')::date - 1))
+                    AND ((notification.resource_type='CONNECTION'
+                          -- A quiet-hours deferral must not overlap the next morning's reminder.
+                          AND CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kuala_Lumpur' <
+                              (i.occurred_at AT TIME ZONE 'Asia/Kuala_Lumpur')::date + 1 + time '09:00'
+                          AND EXISTS (SELECT 1 FROM social.connection origin WHERE origin.connection_id=notification.resource_id
+                                      AND origin.accepted_request_id=i.commit_id AND origin.status='ACTIVE'))
+                      OR (notification.resource_type='CONNECTION_REQUEST' AND
+                          (i.occurred_at AT TIME ZONE 'Asia/Kuala_Lumpur')::date =
+                          (notification.created_at AT TIME ZONE 'Asia/Kuala_Lumpur')::date - 1))))
               AND NOT EXISTS (SELECT 1 FROM notification.notification_delivery_attempt attempt
                   WHERE attempt.notification_id=notification.notification_id AND attempt.next_attempt_at>CURRENT_TIMESTAMP)
             ORDER BY notification.scheduled_at,notification.created_at
@@ -669,6 +703,15 @@ public sealed class ProductNotificationDeliveryWorker(
                 WHERE (@resource_type='CONNECTION_REQUEST' AND r.connection_request_id=@id)
                    OR (@resource_type='CONNECTION' AND c.connection_id=@id AND c.accepted_request_id=r.connection_request_id)
                 LIMIT 1
+                """,
+            ProductPush.MeetingConfirm when work.ResourceType=="CONNECTION" => """
+                SELECT i.contact_member_id, p.display_name, NULL::text, NULL::text, NULL::text, NULL::timestamptz,
+                       i.commit_id, NULL::text, 1, NULL::text
+                FROM social.connection c
+                JOIN social.vw_relationship_interaction i ON i.commit_id=c.accepted_request_id
+                LEFT JOIN core.member_profile p ON p.member_id=i.contact_member_id
+                WHERE c.connection_id=@id AND c.status='ACTIVE' AND i.owner_member_id=@member AND i.active_connection
+                  AND i.own_decision IS NULL AND i.status IN ('PENDING','DENIED') AND i.confirmation_due_at>CURRENT_TIMESTAMP
                 """,
             ProductPush.MeetingConfirm => $"""
                 SELECT i.contact_member_id, p.display_name, i.event_id, i.event_name, NULL::text, NULL::timestamptz,

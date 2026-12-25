@@ -92,6 +92,27 @@ public sealed class ProductPushTests
         Assert.Equal("Did you meet Farid and 2 others yesterday?", Text(ProductPush.MeetingConfirm, new(MemberName: "Farid Ismail", Count: 3)).Title);
     }
 
+    [Theory]
+    [InlineData("connection.accepted", "ConnectionAccepted.v1")]
+    [InlineData("ConnectionAccepted.v1", "ConnectionAccepted.v1")]
+    [InlineData("CommitAccepted.v1", "CommitAccepted.v1")]
+    public void Notification_projection_recognizes_postgres_acceptance(string emitted, string expected) =>
+        Assert.Equal(expected, ProductNotificationOutboxEventPublisher.NotificationEventType(emitted));
+
+    [Fact]
+    public void Go_live_acceptance_opens_meeting_updates_without_yesterday_wording()
+    {
+        var push = ProductPush.Content(ProductPush.MeetingConfirm, "CONNECTION", "con_1",
+            new(MemberName: "Farid Ismail", RequestId: "req_1"), Now);
+        Assert.Equal("Connected with Farid via Go Live", push.Title);
+        Assert.Contains("private note", push.Body);
+        Assert.Equal("meeting_confirm", push.Data["type"]);
+        Assert.Equal(("commit_alerts", "meeting_now:con_1"), NotificationHubPushSender.Grouping(push.Data));
+        var morning = ProductPush.Content(ProductPush.MeetingConfirm, "CONNECTION_REQUEST", "req_1", new(Count: 1), Now);
+        Assert.Equal(("commit_alerts", "meeting_confirm"), NotificationHubPushSender.Grouping(morning.Data));
+        Assert.Equal("req_1", push.Data["request_id"]);
+    }
+
     [Fact]
     public void Yesterday_is_the_malaysian_day_before()
     {

@@ -54,7 +54,7 @@ public sealed class PrivacyDeletionTests
     [PostgreSqlFact]
     public async Task Existing_processing_request_retries_blob_failure_then_erases_and_completes_once()
     {
-        // Requires a disposable database with migrations through 025. Completed evidence fixtures are retained.
+        // Requires a disposable database with migrations through 032. Completed evidence fixtures are retained.
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_TEST_POSTGRES")!);
         var memberId = "delete_test_" + Guid.NewGuid().ToString("N");
         var requestId = Guid.NewGuid().ToString("N");
@@ -92,6 +92,10 @@ public sealed class PrivacyDeletionTests
                 seed.Parameters.AddWithValue("peer", memberId + "_peer");
                 await seed.ExecuteNonQueryAsync();
             }
+            var pushes = new NpgsqlChatPushStore(source);
+            Assert.True(await pushes.TryClaimDeliveryAsync(requestId, memberId, assetId, default));
+            Assert.False(await pushes.TryClaimDeliveryAsync(requestId, memberId, assetId, default));
+            Assert.True(await pushes.TryClaimDeliveryAsync(requestId, memberId + "_peer", assetId, default));
             Assert.Contains(requestId, await repository.FindPendingAsync(100, default));
             await repository.ProcessAsync(requestId, (_, _, _) => throw new IOException("simulated blob outage"), default);
             await using (var failed = source.CreateCommand("""
@@ -143,6 +147,7 @@ public sealed class PrivacyDeletionTests
             await first;
             await repository.ProcessAsync(requestId, Delete, default);
             Assert.Equal(1, calls);
+            Assert.False(await pushes.TryClaimDeliveryAsync(assetId, memberId, assetId, default));
             await using var verify = source.CreateCommand("""
                 SELECT r.status, r.completed_at IS NOT NULL,
                     (SELECT count(*) FROM consent.privacy_request_task t WHERE t.privacy_request_id = r.privacy_request_id
@@ -156,9 +161,13 @@ public sealed class PrivacyDeletionTests
                     (SELECT count(*) FROM chat.conversation_participant WHERE conversation_id = @request),
                     EXISTS (SELECT 1 FROM chat.conversation_participant p JOIN chat.conversation c USING (conversation_id)
                         WHERE p.conversation_id = @request AND p.member_id = @member AND p.left_at IS NOT NULL
-                          AND p.muted_until IS NULL AND c.status = 'CLOSED')
+                          AND p.muted_until IS NULL AND c.status = 'CLOSED'),
+                    NOT EXISTS (SELECT 1 FROM notification.chat_push_delivery WHERE recipient_member_id = @member),
+                    EXISTS (SELECT 1 FROM notification.chat_push_delivery
+                            WHERE message_id = @request AND recipient_member_id = @member || '_peer')
                 FROM consent.privacy_request r WHERE privacy_request_id = @request
                 """);
+            verify.Parameters.AddWithValue("member", memberId);
             verify.Parameters.AddWithValue("request", requestId);
             verify.Parameters.AddWithValue("asset", assetId);
             await using var result = await verify.ExecuteReaderAsync();
@@ -174,10 +183,15 @@ public sealed class PrivacyDeletionTests
             Assert.Equal(1L, result.GetInt64(8));
             Assert.Equal(2L, result.GetInt64(9));
             Assert.True(result.GetBoolean(10));
+            Assert.True(result.GetBoolean(11));
+            Assert.True(result.GetBoolean(12));
         }
         finally
         {
             // Leave completed evidence intact in the disposable CI database; the database forbids reopening it.
+            await using var claims = source.CreateCommand("DELETE FROM notification.chat_push_delivery WHERE device_id = @device");
+            claims.Parameters.AddWithValue("device", assetId);
+            await claims.ExecuteNonQueryAsync();
             await using var state = source.CreateCommand("SELECT status FROM consent.privacy_request WHERE privacy_request_id = @request");
             state.Parameters.AddWithValue("request", requestId);
             var completed = (await state.ExecuteScalarAsync() as string) == "COMPLETED";

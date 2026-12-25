@@ -758,6 +758,11 @@ public sealed class CoreServiceTests
         Assert.False(await Can("A", "B", "commit"));
         Assert.Equal("CONNECTED", Read("B").Status);
         Assert.Equal("A", Read("B").DisplayName);
+        var sender = Assert.Single(await service.GetConnectionsAsync("B", default));
+        var recipient = Assert.Single(await service.GetConnectionsAsync("A", default));
+        Assert.Equal(("A", "GO_LIVE"), (sender.DisplayName, sender.ConnectionSource));
+        Assert.Equal(("B", "GO_LIVE"), (recipient.DisplayName, recipient.ConnectionSource));
+        Assert.Null(sender.EventId);
         Assert.True(await Can("B", "A", "accept"));
         Assert.True(await Can("A", "B", "name"));
         await service.BlockAsync("B", new("A"), default);
@@ -765,6 +770,16 @@ public sealed class CoreServiceTests
         Assert.Equal("UNAVAILABLE", Read("B").Status);
         Assert.Null(Read("B").DisplayName);
         Assert.False(await Can("B", "A", "accept"));
+    }
+
+    [Fact]
+    public async Task Legacy_nearby_acceptance_keeps_the_go_live_source()
+    {
+        await using var db = Db();
+        var service = await CommitSetupAsync(db);
+        var sent = await service.CreateConnectionRequestAsync("A", new("B", Note: "Met nearby on Ol-ga"), "legacy", default);
+        await service.DecideConnectionRequestAsync("B", sent.RequestId, new("ACCEPT"), "legacy-answer", default);
+        Assert.Equal("GO_LIVE", Assert.Single(await service.GetConnectionsAsync("B", default)).ConnectionSource);
     }
 
     [Fact]
@@ -1442,8 +1457,10 @@ public sealed class CoreServiceTests
         var sent = (await service.GetOutgoingCommitsAsync("A", null, default)).Single(x => x.RequestId == general.RequestId);
         Assert.Equal(((string?)null, "PENDING", "Hi there"), (sent.ContextId, sent.Status, sent.Note));
         Assert.Null(sent.Event); Assert.Null(sent.Plan); Assert.Null(sent.Recipient.DisplayName);
+        Assert.Empty(await service.GetConnectionsAsync("B", default));
 
         var accepted = (await service.DecideConnectionRequestAsync("B", general.RequestId, new("ACCEPT"), "gen-3", default))!;
+        Assert.Equal("GENERAL", Assert.Single(await service.GetConnectionsAsync("B", default)).ConnectionSource);
 
         Assert.Equal(("A", "A"), (accepted.MemberId, accepted.DisplayName));
         Assert.Empty(await service.GetIncomingCommitsAsync("B", null, default));
@@ -1591,7 +1608,8 @@ public sealed class CoreServiceTests
         await service.SendMessageAsync("A", connected.ConversationId, new("repeat-message-3", "Another time"), "repeat-send-3", default);
         Assert.Equal(3, (await service.GetMessagesAsync("B", connected.ConversationId, 0, 20, default)).Count);
         Assert.Equal("NEXT_BREAK", (await service.GetConversationAsync("B", connected.ConversationId, default)).Plan?.When);
-        Assert.Single(await service.GetConnectionsAsync("A", default));
+        var original = Assert.Single(await service.GetConnectionsAsync("A", default));
+        Assert.Equal(("EVENT", "E", "Event"), (original.ConnectionSource, original.EventId, original.EventName));
         await AssertCode("CONNECTION_EXISTS", 409, () => service.CreateConnectionRequestAsync("A", new("B"), "repeat-general", default));
 
         db.EventRecords.Single().Status = "COMPLETED";

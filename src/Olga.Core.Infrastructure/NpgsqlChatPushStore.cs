@@ -79,8 +79,15 @@ public sealed class NpgsqlChatPushStore(NpgsqlDataSource dataSource) : IChatPush
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         await using var command = new NpgsqlCommand("""
+            -- Serialize the claim with deactivation so a stale push target cannot
+            -- recreate a delivery record after the privacy worker has erased it.
+            WITH recipient AS (
+                SELECT member_id FROM iam.member
+                WHERE member_id = @recipient_member_id AND status = 'ACTIVE' AND deleted_at IS NULL
+                FOR SHARE
+            )
             INSERT INTO notification.chat_push_delivery (message_id, recipient_member_id, device_id)
-            VALUES (@message_id, @recipient_member_id, @device_id)
+            SELECT @message_id, member_id, @device_id FROM recipient
             ON CONFLICT (message_id, recipient_member_id, device_id) DO NOTHING
             """, connection) { CommandTimeout = CommandTimeoutSeconds };
         command.Parameters.Add("message_id", NpgsqlDbType.Varchar).Value = messageId;

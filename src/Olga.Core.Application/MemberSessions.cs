@@ -21,6 +21,15 @@ public sealed class MemberSessionService(IMemberSessionRepository repository, Ti
         await repository.CreateAsync("ses_" + Guid.NewGuid().ToString("N"), memberId, provider, Hash(token), expires, ct);
         return new(token, expires);
     }
+    // The server derives the same token only for retries of the same claimed confirmation.
+    public async Task<IssuedMemberSession> IssueConfirmedAsync(string memberId, string provider, string secret, DateTimeOffset issued, CancellationToken ct)
+    {
+        var token = "olg_" + secret;
+        var expires = issued.AddDays(options.LifetimeDays);
+        var digest = Hash(token);
+        await repository.CreateAsync("ses_" + digest[..32], memberId, provider, digest, expires, ct);
+        return new(token, expires);
+    }
     public Task<MemberSessionIdentity?> ValidateAsync(string token, CancellationToken ct) =>
         token.Length == 68 && token.StartsWith("olg_", StringComparison.Ordinal)
             ? repository.FindAsync(Hash(token), ct) : Task.FromResult<MemberSessionIdentity?>(null);
