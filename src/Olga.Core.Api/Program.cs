@@ -318,6 +318,18 @@ app.Use(async (context, next) =>
         app.Logger.LogError(ex, "Unhandled exception for {Method} {Path}; correlation ID {CorrelationId}", context.Request.Method, context.Request.Path, context.TraceIdentifier);
         await Error(context, 500, "INTERNAL_ERROR", ex, includeExceptionDetails);
     }
+    finally
+    {
+        // Include early authorization failures and replays. Never log the proof,
+        // request body, member ID, or idempotency key.
+        if (context.GetEndpoint()?.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName == "CreatePrivacyRequest")
+        {
+            var status = context.Response.StatusCode;
+            app.Logger.Log(status >= 400 ? LogLevel.Warning : LogLevel.Information,
+                "POST /v1/me/privacy-requests status {StatusCode} code {Code} correlation ID {CorrelationId}",
+                status, context.Items["PrivacyErrorCode"] ?? (status >= 400 ? "REQUEST_REJECTED" : "ACCEPTED"), context.TraceIdentifier);
+        }
+    }
 });
 app.UseAuthentication();
 // Public event listings can personalise only from a verified session.
@@ -1636,6 +1648,8 @@ static async Task Error(HttpContext context, int status, string code, Exception?
             .LogWarning("Service unavailable {Method} {Route} {Code} {TraceId}", context.Request.Method, route, code, context.TraceIdentifier);
     }
     if (context.Response.HasStarted) return;
+    if (context.GetEndpoint()?.Metadata.GetMetadata<IEndpointNameMetadata>()?.EndpointName == "CreatePrivacyRequest")
+        context.Items["PrivacyErrorCode"] = code;
     context.Response.StatusCode = status; context.Response.ContentType = "application/problem+json";
     var message = exception?.GetBaseException().Message ?? code switch
     {
