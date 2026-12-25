@@ -484,6 +484,46 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task Live_mode_requires_primary_and_event_intents_before_visibility()
+    {
+        await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
+        var service = Service(db);
+        await service.RegisterAsync("A", "E", default);
+        await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
+        db.InMemoryReadyIntents.Clear();
+        await AssertCode("PRIMARY_INTENT_REQUIRED", 409, () => service.StartLiveModeAsync("A","E",new(),default));
+        db.InMemoryReadyIntents.Add(("A","another"));
+        await AssertCode("EVENT_INTENT_NOT_READY", 409, () => service.StartLiveModeAsync("A","E",new(),default));
+        Assert.Empty(db.LiveModeSessions);
+    }
+
+    [Fact]
+    public async Task Live_duration_cannot_be_extended_beyond_two_hours()
+    {
+        await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
+        var service = Service(db);
+        await service.RegisterAsync("A", "E", default);
+        await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
+        await AssertCode("LIVE_MODE_DURATION_INVALID", 400, () => service.StartLiveModeAsync("A","E",new(121),default));
+        await service.StartLiveModeAsync("A","E",new(37),default);
+        var end = db.LiveModeSessions.Single().StartedAt.AddHours(2);
+        Assert.Equal(end, (await service.ExtendLiveModeAsync("A","E",new(120),"long",default)).ActiveUntil);
+        Assert.Equal(end, (await service.StartLiveModeAsync("A","E",new(120),default)).ActiveUntil);
+
+        // Expiry permits a fresh explicit start without extending the previous session.
+        var first = db.LiveModeSessions.Single();
+        first.ActiveUntil = DateTimeOffset.UtcNow.AddSeconds(-1);
+        first.StartedAt = first.ActiveUntil.AddHours(-2);
+        await db.SaveChangesAsync();
+        var restarted = await service.StartLiveModeAsync("A", "E", new(37), default);
+        Assert.NotEqual(first.SessionId, restarted.SessionId);
+        var current = db.LiveModeSessions.Single(x => x.Status == "ACTIVE");
+        Assert.Equal(current.StartedAt.AddMinutes(37), restarted.ActiveUntil);
+    }
+
+    [Fact]
     public async Task Live_mode_requires_registration_and_latest_consent()
     {
         await using var db = Db(); SeedMembersAndEvent(db); await db.SaveChangesAsync();
@@ -491,6 +531,7 @@ public sealed class CoreServiceTests
         await Assert.ThrowsAsync<DomainException>(() => service.StartLiveModeAsync("A", "E", new(), default));
         await service.RegisterAsync("A", "E", default);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
         var session = await service.StartLiveModeAsync("A", "E", new(30), default);
         Assert.Equal("ACTIVE", session.Status);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "WITHDRAWN"), default);
@@ -506,6 +547,7 @@ public sealed class CoreServiceTests
         var service = Service(db);
         await service.RegisterAsync("A", "E", default);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
 
         var listed = Assert.Single(await service.GetEventsAsync("A", default));
         var session = await service.StartLiveModeAsync("A", "E", new(30), default);
@@ -1568,7 +1610,11 @@ public sealed class CoreServiceTests
         await db.SaveChangesAsync();
         var service = Service(db);
         var admin = new AdminEventService(db);
-        foreach (var id in new[] { "A", "B" }) await service.RecordConsentAsync(id, new("LIVE_MODE", "1", "GRANTED"), default);
+        foreach (var id in new[] { "A", "B" })
+        {
+            await service.RecordConsentAsync(id, new("LIVE_MODE", "1", "GRANTED"), default);
+            await service.RecordConsentAsync(id, new("MATCHING", "1", "GRANTED"), default);
+        }
         var a = await service.StartLiveModeAsync("A", "E", new(60), default);
         await service.StartLiveModeAsync("B", "E", new(30), default);
 
@@ -1606,6 +1652,7 @@ public sealed class CoreServiceTests
         await db.SaveChangesAsync();
         var service = Service(db);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
         var first = await service.StartLiveModeAsync("A", "E", new(30), default);
         var latest = await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
 
@@ -1623,6 +1670,7 @@ public sealed class CoreServiceTests
         await db.SaveChangesAsync();
         var service = Service(db);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
         var started = await service.StartLiveModeAsync("A", "E", new(30), default);
         var changesBefore = db.Changes.Count();
 
@@ -1639,7 +1687,7 @@ public sealed class CoreServiceTests
         var ends = DateTimeOffset.UtcNow.AddMinutes(90);
         db.EventRecords.Single().EndsAt = ends;
         await db.SaveChangesAsync();
-        Assert.Equal(ends, (await service.ExtendLiveModeAsync("A", "E", new(240), "extend-2", default)).ActiveUntil);
+        Assert.Equal(ends, (await service.ExtendLiveModeAsync("A", "E", new(120), "extend-2", default)).ActiveUntil);
     }
 
     [Fact]
@@ -1651,9 +1699,10 @@ public sealed class CoreServiceTests
         await db.SaveChangesAsync();
         var service = Service(db);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
 
         await AssertCode("LIVE_MODE_DURATION_INVALID", 400, () => service.ExtendLiveModeAsync("A", "E", new(4), "x-1", default));
-        await AssertCode("LIVE_MODE_DURATION_INVALID", 400, () => service.ExtendLiveModeAsync("A", "E", new(241), "x-2", default));
+        await AssertCode("LIVE_MODE_DURATION_INVALID", 400, () => service.ExtendLiveModeAsync("A", "E", new(121), "x-2", default));
         await AssertCode("EVENT_NOT_FOUND", 404, () => service.ExtendLiveModeAsync("A", "nope", new(30), "x-3", default));
         await AssertCode("LIVE_MODE_NOT_ACTIVE", 409, () => service.ExtendLiveModeAsync("A", "E", new(30), "x-4", default));
 
@@ -2215,10 +2264,12 @@ public sealed class CoreServiceTests
 
         await service.RegisterAsync("A", "E", default);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
         await service.StartLiveModeAsync("A", "E", new(30), default);
 
         await service.RegisterAsync("B", "E", default);
         await service.RecordConsentAsync("B", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("B", new("MATCHING", "1", "GRANTED"), default);
         await service.StartLiveModeAsync("B", "E", new(30), default);
 
         var events = await service.GetEventsAsync(null, default);
@@ -2237,6 +2288,7 @@ public sealed class CoreServiceTests
 
         await service.RegisterAsync("A", "E", default);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
         await service.StartLiveModeAsync("A", "E", new(30), default);
         await service.StopLiveModeAsync("A", "E", default);
 
@@ -2249,7 +2301,10 @@ public sealed class CoreServiceTests
         Assert.Equal(0, result.LiveCount);
     }
 
-    private static CoreDbContext Db() => new(new DbContextOptionsBuilder<CoreDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+    private static CoreDbContext Db() => new(new DbContextOptionsBuilder<CoreDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options)
+    {
+        InMemoryReadyIntents = { ("A", "E"), ("B", "E") }
+    };
     private static CoreService Service(CoreDbContext db) => new(db, IdentityProtector, phoneVerificationProvider: new FakePhoneVerificationProvider());
 
     private sealed class FakePhoneVerificationProvider : IPhoneVerificationProvider
@@ -2343,7 +2398,9 @@ public sealed class CoreServiceTests
         await service.RegisterAsync("A", "E", default);
         await service.RegisterAsync("B", "E", default);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
         await service.RecordConsentAsync("B", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("B", new("MATCHING", "1", "GRANTED"), default);
 
         await service.StartLiveModeAsync("A", "E", new(30), default);
         await service.StartLiveModeAsync("B", "E", new(30), default);
@@ -2366,6 +2423,7 @@ public sealed class CoreServiceTests
         var service = Service(db);
         await service.RegisterAsync("A", "E", default);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
 
         var notStarted = await Assert.ThrowsAsync<DomainException>(() => service.StartLiveModeAsync("A", "E", new(30), default));
 
@@ -2595,7 +2653,9 @@ public sealed class CoreServiceTests
 
         var noConsent = await Assert.ThrowsAsync<DomainException>(() => service.StartLiveModeAsync("A", "E", new(30), default));
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
         await service.RecordConsentAsync("B", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("B", new("MATCHING", "1", "GRANTED"), default);
         var disabled = await Assert.ThrowsAsync<DomainException>(() => service.StartLiveModeAsync("A", "OFF", new(30), default));
         var notLive = await Assert.ThrowsAsync<DomainException>(() => service.StartLiveModeAsync("A", "LATER", new(30), default));
         var suspended = await Assert.ThrowsAsync<DomainException>(() => service.StartLiveModeAsync("B", "E", new(30), default));
@@ -2619,8 +2679,9 @@ public sealed class CoreServiceTests
         var service = Service(db);
         await service.RegisterAsync("A", "E", default);
         await service.RecordConsentAsync("A", new("LIVE_MODE", "1", "GRANTED"), default);
+        await service.RecordConsentAsync("A", new("MATCHING", "1", "GRANTED"), default);
 
-        var session = await service.StartLiveModeAsync("A", "E", new(240), default);
+        var session = await service.StartLiveModeAsync("A", "E", new(120), default);
 
         Assert.True(session.ActiveUntil <= evt.EndsAt);
     }

@@ -89,6 +89,7 @@ public sealed record SciGoalResponse(
     int ProgressPercent,
     DateTimeOffset? TargetAt,
     IReadOnlyList<SciGoalMilestoneResponse> Milestones);
+public sealed record SciRetryResponse(bool Accepted);
 public sealed record SciSummaryResponse(
     int SciCount,
     int PotentialCount,
@@ -105,7 +106,8 @@ public sealed record SciSummaryResponse(
     DateTimeOffset AsOf,
     SciGoalResponse? Goal,
     string ETag,
-    long? PublishedProjectionVersion = null);
+    long? PublishedProjectionVersion = null,
+    string? IntentStatus = null);
 
 // One point per UTC day that has data: the last snapshot of that day, and today's live summary.
 public sealed record SciHistoryPoint(DateOnly Date, int SciCount, int PotentialCount);

@@ -321,6 +321,14 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
             AddVarchar(profile, "visibility", member.Visibility, 20);
             profile.Parameters.Add(new NpgsqlParameter("completeness_score", NpgsqlDbType.Numeric) { Value = member.CompletenessScore });
             await profile.ExecuteNonQueryAsync(ct);
+            // Work Setup is optional. First intent activation advances this baseline to version 1.
+            await using var sci = CreateCommand("""
+                INSERT INTO social.sci_member_state(state_id, owner_member_id, projection_status, current_projection_version)
+                VALUES ('state_' || md5(@member_id), @member_id, 'READY', 0)
+                ON CONFLICT (owner_member_id) DO NOTHING
+                """, transaction);
+            AddVarchar(sci, "member_id", member.MemberId, 64);
+            await sci.ExecuteNonQueryAsync(ct);
             await transaction.CommitAsync(ct);
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation && ex.ConstraintName == "ux_member_identity_provider_subject_hash")
@@ -623,12 +631,71 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
+    // Non-relational fixtures have no NLP tables. Unknown members fail closed.
+    public HashSet<(string Member, string Event)> InMemoryReadyIntents { get; } = [];
+
+    async Task<(Contracts.PrimaryIntentStatus Primary, bool EventReady)> ICoreStore.ReadIntentAsync(string memberId, string? eventId, CancellationToken ct)
+    {
+        if (!Database.IsRelational())
+            return (new(InMemoryReadyIntents.Any(x => x.Member == memberId) ? "READY" : "MISSING"),
+                eventId is not null && InMemoryReadyIntents.Contains((memberId, eventId)));
+        await using var command = CreateCommand("""
+            SELECT i.intent_status,i.venture_id,o.original_text,w.original_text,
+                   ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof(r.structured_intent_json->'tags')='array'
+                       THEN r.structured_intent_json->'tags' ELSE '[]'::jsonb END)),
+                   coalesce((SELECT n.status='MATCH_READY' AND NOT n.contains_pii AND n.expires_at>CURRENT_TIMESTAMP
+                       FROM nlp.nlp_intent n WHERE n.member_id=@member AND n.context_id=@event AND n.intent_type='WANT'
+                         AND n.venture_intent_set_pk IS NULL ORDER BY n.updated_at DESC,n.intent_id DESC LIMIT 1),false),
+                   '"'||md5(r.intent_set_id)||'-'||r.row_version||'"'
+            FROM social.vw_primary_intent i
+            LEFT JOIN nlp.venture_intent_set r ON r.intent_set_id=i.intent_set_id AND r.owner_member_id=i.member_id
+            LEFT JOIN nlp.nlp_intent o ON o.intent_id=i.offer_id AND o.member_id=i.member_id
+            LEFT JOIN nlp.nlp_intent w ON w.intent_id=i.want_id AND w.member_id=i.member_id
+            WHERE i.member_id=@member
+            """);
+        AddVarchar(command,"member",memberId,64);
+        AddNullableVarchar(command,"event",eventId,64);
+        var close = await OpenIfNeededAsync(ct);
+        try
+        {
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) return (new("MISSING"),false);
+            var status = reader.GetString(0);
+            var venture = GetNullableString(reader,"venture_id");
+            return (status == "READY"
+                ? new Contracts.PrimaryIntentStatus(status,venture,reader.GetString(2),reader.GetString(3),reader.GetFieldValue<string[]>(4),reader.GetString(6))
+                : new Contracts.PrimaryIntentStatus(status,venture),reader.GetBoolean(5));
+        }
+        finally { if (close) await Database.CloseConnectionAsync(); }
+    }
+
+    async Task<bool> ICoreStore.RemovePrimaryIntentAsync(string memberId, string version, CancellationToken ct)
+    {
+        if (!Database.IsRelational()) return false;
+        await using var command = CreateCommand("SELECT social.remove_primary_intent(@member,@version)");
+        AddVarchar(command,"member",memberId,64);
+        command.Parameters.AddWithValue("version",NpgsqlDbType.Text,version);
+        var close = await OpenIfNeededAsync(ct);
+        try { return await command.ExecuteScalarAsync(ct) is true; }
+        finally { if (close) await Database.CloseConnectionAsync(); }
+    }
+
+    async Task<bool> ICoreStore.RetryScoringAsync(string memberId, CancellationToken ct)
+    {
+        if (!Database.IsRelational()) return false;
+        await using var command = CreateCommand("SELECT social.retry_initial_scoring(@member,false)");
+        AddVarchar(command,"member",memberId,64);
+        var close = await OpenIfNeededAsync(ct);
+        try { return await command.ExecuteScalarAsync(ct) is true; }
+        finally { if (close) await Database.CloseConnectionAsync(); }
+    }
+
     async Task<DateTimeOffset?> ICoreStore.ReadyUntilAsync(string memberId, string intentId, CancellationToken ct)
     {
         if (!Database.IsRelational()) return null;
         await using var command = CreateCommand("""
             SELECT expires_at FROM nlp.nlp_intent WHERE member_id=@member AND intent_id=@intent
-              AND context_id='GENERAL' AND intent_type='WANT' AND status='MATCH_READY'
+              AND context_id='GENERAL' AND intent_type='WANT' AND status='MATCH_READY' AND NOT contains_pii AND venture_intent_set_pk IS NULL
               AND expires_at>CURRENT_TIMESTAMP
             """);
         AddVarchar(command, "member", memberId, 64);
@@ -676,13 +743,20 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
-    async Task<IReadOnlyList<Contracts.ExportIntent>> ICoreStore.GetMemberIntentsAsync(string memberId, CancellationToken ct)
+    async Task<IReadOnlyList<Contracts.ExportIntent>> ICoreStore.GetMemberIntentsAsync(string memberId, CancellationToken ct, bool sharingOnly)
     {
         if (!Database.IsRelational()) return [];
         await using var command = CreateCommand("""
             SELECT intent_id, context_id, intent_type, original_text, status, category, industry, geography, expires_at, created_at
-            FROM nlp.nlp_intent WHERE member_id = @member_id ORDER BY created_at DESC
+            FROM nlp.nlp_intent n WHERE member_id = @member_id AND (NOT @sharing_only OR
+                (n.venture_intent_set_pk IS NULL AND NOT n.contains_pii AND (
+                    (n.context_id='GENERAL' AND EXISTS (SELECT 1 FROM core.live_preference p
+                        WHERE p.member_id=n.member_id AND NOT p.paused AND p.general_until>CURRENT_TIMESTAMP))
+                    OR EXISTS (SELECT 1 FROM event.live_mode_session l WHERE l.member_id=n.member_id
+                        AND l.event_id=n.context_id AND l.status='ACTIVE' AND l.active_until>CURRENT_TIMESTAMP))))
+            ORDER BY created_at DESC
             """);
+        command.Parameters.AddWithValue("sharing_only",sharingOnly);
         AddVarchar(command, "member_id", memberId, 64);
         var close = await OpenIfNeededAsync(ct);
         try

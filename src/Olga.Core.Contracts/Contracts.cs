@@ -86,8 +86,10 @@ public sealed record LiveStatusResponse(bool Paused, string CommitFrom, DateTime
     LiveModeResponse[] Sessions, string ETag, DateTimeOffset ServerTime, bool PrivacyInitialized = false, string? GeneralShareId = null);
 public sealed record LivePreferenceUpdate(bool Paused, string CommitFrom);
 public sealed record ShareIntentRequest(string IntentId, DateTimeOffset Until, string? ShareId = null);
+public sealed record PrimaryIntentStatus(string Status, string? VentureId = null, string? OfferText = null,
+    string? WantText = null, string[]? Tags = null, string? ETag = null);
 public sealed record LiveModeRequest(int DurationMinutes = 60);
-// Adds duration_minutes (5-240) to the current active_until, capped at the event's end.
+// Adds duration_minutes (5-120) to active_until, bounded by event end and two hours from activation.
 public sealed record LiveModeExtendRequest(int DurationMinutes, string? SessionId = null);
 public sealed record LiveModeResponse(string SessionId, string EventId, string Status, DateTimeOffset ActiveUntil, string? ETag = null);
 public sealed record PresenceRequest(string CoarseCell, DateTimeOffset ObservedAt, string Source = "FOREGROUND_GEO");

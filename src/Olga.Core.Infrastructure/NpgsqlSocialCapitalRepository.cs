@@ -528,19 +528,28 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
                    COALESCE(summary.core_count,0),COALESCE(summary.month_change,0),COALESCE(summary.intent_update_count,0),
                    summary.goal_id, summary.goal_value, summary.goal_sequence,
                    summary.goal_source, summary.goal_owner_type, summary.goal_target_at, summary.primary_context_changed_at,
-                   COALESCE(state.projection_status,'RECALCULATING'),COALESCE(state.current_projection_version,0),summary.scorer_version,
-                   summary.scoring_config_id,COALESCE(summary.as_of,CURRENT_TIMESTAMP),COALESCE(summary.row_version,0),COALESCE(state.row_version,0),u.total,
-                   CASE WHEN state.published_job_pk IS NOT NULL THEN summary.projection_version END
+                   CASE WHEN coalesce(state.current_projection_version,0)=0
+                             AND state.primary_intent_set_pk IS NULL
+                             AND coalesce(state.projection_status,'EMPTY') IN ('EMPTY','READY')
+                        THEN CASE WHEN intent.intent_status='PROCESSING' THEN 'RECALCULATING' ELSE 'READY' END
+                        ELSE state.projection_status END,
+                   COALESCE(state.current_projection_version,0),summary.scorer_version,
+                   summary.scoring_config_id,COALESCE(summary.as_of,state.updated_at,
+                       (SELECT m.created_at FROM iam.member m WHERE m.member_id=owner.member_id),CURRENT_TIMESTAMP),
+                   COALESCE(summary.row_version,0),COALESCE(state.row_version,0),u.total,
+                   CASE WHEN state.published_job_pk IS NOT NULL THEN summary.projection_version END,
+                   coalesce(intent.intent_status,'MISSING')
             FROM (SELECT @owner_member_id AS member_id) owner
             LEFT JOIN social.vw_sci_summary_v2 summary ON summary.owner_member_id=owner.member_id
             LEFT JOIN social.sci_member_state state ON state.owner_member_id=owner.member_id
+            LEFT JOIN social.vw_primary_intent intent ON intent.member_id=owner.member_id
             CROSS JOIN (SELECT count(*)::int AS total {UnscoredSciLinks}) u
             """, connection, snapshot))
         {
             Add(command, "owner_member_id", ownerMemberId);
             await using var reader = await command.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct))
-                return new(0, 0, 0, 0, 0, 0, 0, 0, "RECALCULATING", 0, null, null, DateTimeOffset.UtcNow, null, "\"0\"");
+                throw new InvalidOperationException("SCI summary query returned no owner row.");
             sciCount = reader.GetInt32(1); goalId = NullableString(reader, 9);
             goalValue = reader.IsDBNull(10) ? 0 : reader.GetInt32(10);
             goalSequence = reader.IsDBNull(11) ? 0 : reader.GetInt32(11);
@@ -548,8 +557,8 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             goalTargetAt = reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14);
             summary = new(sciCount, reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt32(6),
                 reader.GetInt32(7), reader.GetInt32(8), reader.GetString(16), reader.GetInt64(17), NullableString(reader, 18),
-                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}-{reader.GetInt32(23):x}\"",
-                reader.IsDBNull(24) ? null : reader.GetInt64(24));
+                NullableString(reader, 19), reader.GetFieldValue<DateTimeOffset>(20), null, $"\"{reader.GetInt64(21):x}-{reader.GetInt64(22):x}-{reader.GetInt32(23):x}-{reader.GetString(16)}-{reader.GetString(25)}\"",
+                reader.IsDBNull(24) ? null : reader.GetInt64(24), reader.GetString(25));
         }
         if (goalId is null) return summary;
         var milestones = new List<SciGoalMilestoneResponse>();
@@ -1235,6 +1244,8 @@ public sealed partial class NpgsqlSocialCapitalRepository : ISocialCapitalReposi
             LEFT JOIN core.member_profile profile ON profile.member_id=waitlist.contact_member_id
             WHERE n.member_id=@member_id AND n.channel='IN_APP' AND n.status<>'SUPPRESSED'
               AND n.expires_at>CURRENT_TIMESTAMP
+              AND (n.purpose_code NOT IN ('INTENT_MISSING','INTENT_REVIEW') OR EXISTS (
+                  SELECT 1 FROM notification.vw_intent_reminder r WHERE r.notification_id=n.notification_id))
               AND (n.purpose_code NOT IN ('SCI_WAITLIST_ENTERED','SCI_WAITLIST_EXITED') OR waitlist.link_id IS NOT NULL)
               AND (n.purpose_code<>'MEETING_CONFIRM' OR (meeting.active_connection AND meeting.own_decision IS NULL
                   AND meeting.status IN ('PENDING','DENIED') AND meeting.confirmation_due_at>CURRENT_TIMESTAMP))

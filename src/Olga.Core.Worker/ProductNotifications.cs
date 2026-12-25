@@ -216,6 +216,29 @@ public sealed class ScheduledPushWorker(NpgsqlDataSource dataSource,TimeProvider
         }
     }
 
+    internal static async Task QueueIntentRemindersAsync(NpgsqlDataSource dataSource, bool pushEnabled, CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await using var lease = new NpgsqlCommand("SELECT pg_try_advisory_xact_lock(hashtextextended('olga_intent_reminders',0))",connection,transaction);
+        if (await lease.ExecuteScalarAsync(ct) is not true) return;
+        await using var command = new NpgsqlCommand("""
+            SELECT ops.set_audit_context('olga_intent_reminders');
+            WITH due AS MATERIALIZED (
+                SELECT r.* FROM notification.vw_intent_reminder r
+                WHERE (r.channel='IN_APP' OR @push) AND NOT EXISTS (SELECT 1 FROM notification.notification n WHERE n.notification_id=r.notification_id)
+                ORDER BY r.notification_id LIMIT @take
+            )
+            SELECT count(*) FROM due d CROSS JOIN LATERAL notification.try_enqueue(
+                d.notification_id::varchar,d.member_id,d.purpose_code::varchar,d.channel::varchar,
+                'MEMBER',d.member_id,d.purpose_code::varchar,d.notification_id::varchar,'GENERAL',NULL) queued
+            """,connection,transaction);
+        command.Parameters.AddWithValue("push",pushEnabled);
+        command.Parameters.AddWithValue("take",100);
+        await command.ExecuteNonQueryAsync(ct);
+        await transaction.CommitAsync(ct);
+    }
+
     // Continue past a failing row instead of repeatedly selecting the same first 50.
     private string recoveryAfter = "";
 
@@ -430,6 +453,8 @@ public sealed class ProductNotificationDeliveryWorker(
             JOIN notification.notification_policy policy ON policy.notification_policy_id=notification.notification_policy_id
             WHERE notification.channel='PUSH' AND notification.status='PENDING'
               AND notification.scheduled_at<=CURRENT_TIMESTAMP AND notification.expires_at>CURRENT_TIMESTAMP
+              AND (notification.purpose_code NOT IN ('INTENT_MISSING','INTENT_REVIEW') OR EXISTS (
+                  SELECT 1 FROM notification.vw_intent_reminder r WHERE r.notification_id=notification.notification_id))
               AND (notification.purpose_code<>'CONNECTION_REQUEST' OR EXISTS (
                   SELECT 1 FROM social.connection_request r
                   WHERE r.connection_request_id=notification.resource_id AND r.recipient_member_id=notification.member_id
@@ -591,6 +616,8 @@ public sealed class ProductNotificationDeliveryWorker(
 
     private async Task<PushContent> ContentAsync(NotificationWork work,CancellationToken ct)
     {
+        if (work.Purpose is "INTENT_MISSING" or "INTENT_REVIEW")
+            return ProductPush.Content(work.Purpose,work.ResourceType,work.ResourceId,new(),timeProvider.GetUtcNow());
         ProductPushFacts facts;
         try { facts=await FactsAsync(work,ct); }
         catch (Exception exception) when (exception is NpgsqlException or InvalidCastException)

@@ -722,6 +722,28 @@ memberV1.MapPost("/events/{eventId}/register", async (HttpContext c, string even
     .WithName("RegisterForEvent").WithTags("Events").Produces<RegistrationResponse>(200);
 memberV1.MapPost("/events/{eventId}/check-in", async (HttpContext c, string eventId, EventCheckInRequest body, ICoreService s, CancellationToken ct) => Results.Ok(await s.CheckInAsync(Member(c), eventId, body, ct)))
     .WithName("CheckInToEvent").WithTags("Events").Produces<RegistrationResponse>(200).Produces<ApiError>(400).Produces<ApiError>(403).Produces<ApiError>(404).Produces<ApiError>(409);
+memberV1.MapGet("/me/primary-intent", async (HttpContext c, ICoreService s, CancellationToken ct) =>
+{
+    c.Response.Headers.CacheControl = "no-store";
+    var goals = await s.PrimaryIntentAsync(Member(c), ct);
+    if (goals.ETag is not null) c.Response.Headers.ETag = goals.ETag;
+    return Results.Ok(goals);
+}).WithName("GetPrimaryIntent").WithTags("Social capital").Produces<PrimaryIntentStatus>();
+memberV1.MapDelete("/me/primary-intent", async (HttpContext c, ICoreService s, CancellationToken ct) =>
+{
+    await MemberEventWrite(c, "intent-remove", "live:" + Member(c), null, 204, async member =>
+    {
+        await s.RemovePrimaryIntentAsync(member, c.Request.Headers.IfMatch.ToString(), ct);
+        return new { removed = true };
+    }, ct);
+    return Results.NoContent();
+}).WithMetadata(new IfMatchMetadata()).WithName("RemovePrimaryIntent").WithTags("Social capital").Produces(204);
+memberV1.MapPost("/sci/retry", async (HttpContext c, ICoreService s, CancellationToken ct) =>
+    Results.Accepted(value: await MemberEventWrite(c, "sci-retry", "sci:" + Member(c), null, 202, async member =>
+    {
+        await s.RetryScoringAsync(member, ct);
+        return new SciRetryResponse(Accepted: true);
+    }, ct))).WithName("RetrySci").WithTags("Social capital").Produces<SciRetryResponse>(202);
 memberV1.MapGet("/me/live-status", (HttpContext c, ICoreService s) =>
 {
     var value = s.LiveStatus(Member(c));

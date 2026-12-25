@@ -59,6 +59,9 @@ public interface ICoreStore
     IQueryable<LivePreference> LivePreferences { get; }
     Task LockEventResourceAsync(string eventId, CancellationToken ct);
     Task<bool> CanReceiveCommitAsync(string recipient, string sender, string eventId, string policy, long? matchId, CancellationToken ct);
+    Task<(PrimaryIntentStatus Primary, bool EventReady)> ReadIntentAsync(string memberId, string? eventId, CancellationToken ct);
+    Task<bool> RemovePrimaryIntentAsync(string memberId, string version, CancellationToken ct);
+    Task<bool> RetryScoringAsync(string memberId, CancellationToken ct);
     Task<DateTimeOffset?> ReadyUntilAsync(string memberId, string intentId, CancellationToken ct);
     IQueryable<LiveModeSession> LiveSessions { get; }
     IQueryable<EventPresence> Presence { get; }
@@ -100,7 +103,7 @@ public interface ICoreStore
     // Reads nlp.nlp_match_result scores; empty when the store has no NLP data.
     Task<IReadOnlyList<MatchScore>> GetMatchScoresAsync(long[] matchResultIds, CancellationToken ct);
     // Reads the member's own nlp.nlp_intent rows; empty when the store has no NLP data.
-    Task<IReadOnlyList<ExportIntent>> GetMemberIntentsAsync(string memberId, CancellationToken ct);
+    Task<IReadOnlyList<ExportIntent>> GetMemberIntentsAsync(string memberId, CancellationToken ct, bool sharingOnly = false);
     Task<IReadOnlyList<string>> GetActiveVentureIdsAsync(string memberId, CancellationToken ct);
     // Distinct eligible NLP match pairs found in an event; null when the store has no NLP data or no read access.
     Task<IReadOnlyList<(string RequesterId, string CandidateId)>?> GetEventMatchPairsAsync(string eventId, CancellationToken ct);
@@ -150,6 +153,9 @@ public interface ICoreService
     Task<RegistrationResponse> RegisterAsync(string memberId, string eventId, CancellationToken ct);
     Task<RegistrationResponse> CheckInAsync(string memberId, string eventId, EventCheckInRequest request, CancellationToken ct);
     Task<EventAttendeesResponse> GetEventAttendeesAsync(string memberId, string eventId, CancellationToken ct);
+    Task<PrimaryIntentStatus> PrimaryIntentAsync(string memberId, CancellationToken ct);
+    Task RemovePrimaryIntentAsync(string memberId, string version, CancellationToken ct);
+    Task RetryScoringAsync(string memberId, CancellationToken ct);
     LiveStatusResponse LiveStatus(string memberId);
     Task<LiveStatusResponse> SetLivePreferenceAsync(string memberId, LivePreferenceUpdate body, string version, CancellationToken ct);
     Task<LiveStatusResponse> ShareIntentAsync(string memberId, ShareIntentRequest body, string version, CancellationToken ct);
@@ -596,7 +602,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         // The intent is left out entirely (never null) unless this viewer may see it, so its existence is not revealed.
         if (self || connected && !IsBlocked(actorId, memberId) && FieldAudience(memberId, IntentField) == "CONNECTED")
         {
-            var intent = LatestIntent(await store.GetMemberIntentsAsync(memberId, ct));
+            var intent = LatestIntent(await store.GetMemberIntentsAsync(memberId, ct, sharingOnly: true));
             if (intent is not null) mapped = mapped with { Intent = intent };
         }
         return mapped;
@@ -1398,6 +1404,31 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         return new(row.EventId, row.MemberId, row.Status, row.RegisteredAt, row.CheckedInAt);
     }
 
+    public async Task<PrimaryIntentStatus> PrimaryIntentAsync(string memberId, CancellationToken ct) =>
+        (await store.ReadIntentAsync(memberId, null, ct)).Primary;
+
+    private async Task RequireIntentAsync(string memberId, string? eventId, CancellationToken ct)
+    {
+        var (primary, eventReady) = await store.ReadIntentAsync(memberId, eventId, ct);
+        if (primary.Status != "READY")
+            throw new DomainException(primary.Status == "MISSING" ? "PRIMARY_INTENT_REQUIRED" : "PRIMARY_INTENT_NOT_READY", 409);
+        if (eventId is not null && !eventReady) throw new DomainException("EVENT_INTENT_NOT_READY", 409);
+    }
+
+    public async Task RemovePrimaryIntentAsync(string memberId, string version, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(version)) throw new DomainException("IF_MATCH_REQUIRED", 428);
+        if (LiveStatus(memberId) is { GeneralUntil: not null } or { Sessions.Length: > 0 })
+            throw new DomainException("STOP_LIVE_FIRST", 409);
+        if (!await store.RemovePrimaryIntentAsync(memberId, version, ct)) throw new DomainException("ETAG_MISMATCH", 412);
+    }
+
+    public async Task RetryScoringAsync(string memberId, CancellationToken ct)
+    {
+        await RequireIntentAsync(memberId, null, ct);
+        if (!await store.RetryScoringAsync(memberId, ct)) throw new DomainException("SCI_RETRY_NOT_AVAILABLE", 409);
+    }
+
     public LiveStatusResponse LiveStatus(string memberId)
     {
         var now = DateTimeOffset.UtcNow;
@@ -1453,15 +1484,21 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (pref.Paused) throw new DomainException("VISIBILITY_PAUSED", 409);
         if (!HasConsent(memberId, "MATCHING") && !HasConsent(memberId, "MATCH"))
             throw new DomainException("MATCHING_CONSENT_REQUIRED", 403);
+        await RequireIntentAsync(memberId, null, ct);
         var readyUntil = await store.ReadyUntilAsync(memberId, body.IntentId, ct);
         if (readyUntil is null || body.Until <= DateTimeOffset.UtcNow) throw new DomainException("INTENT_NOT_READY", 409);
         if (body.ShareId is not null && !Guid.TryParseExact(body.ShareId, "D", out _))
             throw new DomainException("SHARE_ID_INVALID");
-        if (pref.GeneralUntil is null || pref.GeneralUntil <= DateTimeOffset.UtcNow || pref.GeneralShareId is null)
+        var now = DateTimeOffset.UtcNow;
+        if (body.Until > now.AddHours(2)) throw new DomainException("LIVE_MODE_DURATION_INVALID");
+        if (pref.GeneralUntil is null || pref.GeneralUntil <= now || pref.GeneralShareId is null)
+        {
             pref.GeneralShareId = body.ShareId ?? Guid.NewGuid().ToString("D");
+            pref.GeneralUntil = body.Until;
+        }
         else if (body.ShareId is not null && pref.GeneralShareId != body.ShareId)
             throw new DomainException("SHARING_CHANGED", 409);
-        pref.GeneralUntil = Min(readyUntil.Value, body.Until);
+        pref.GeneralUntil = Min(pref.GeneralUntil.Value, Min(readyUntil.Value, body.Until));
         await store.SaveAsync(ct);
         return LiveStatus(memberId);
     }
@@ -1470,7 +1507,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         await store.LockEventResourceAsync(eventId, ct);
         var evt = FindEventFor(memberId, eventId);
-        if (request.DurationMinutes is < 5 or > 240) throw new DomainException("LIVE_MODE_DURATION_INVALID");
+        if (request.DurationMinutes is < 5 or > 120) throw new DomainException("LIVE_MODE_DURATION_INVALID");
         if (store.LivePreferences.Any(x => x.MemberId == memberId && x.Paused)) throw new DomainException("VISIBILITY_PAUSED", 409);
         if (store.LiveSessions.Any(x => x.EventId != eventId && x.MemberId == memberId && x.Status == "ACTIVE" && x.ActiveUntil > DateTimeOffset.UtcNow))
             throw new DomainException("ANOTHER_EVENT_LIVE", 409);
@@ -1484,6 +1521,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (now < evt.StartsAt || evt.EndsAt <= now) throw new DomainException("EVENT_NOT_LIVE", 409);
         if (!evt.LiveModeEnabled) throw new DomainException("LIVE_MODE_DISABLED", 409);
         var consent = LatestGrantedConsent(memberId, "LIVE_MODE") ?? throw new DomainException("LIVE_MODE_CONSENT_REQUIRED", 403);
+        await RequireIntentAsync(memberId, eventId, ct);
+        if (!HasConsent(memberId, "MATCHING") && !HasConsent(memberId, "MATCH"))
+            throw new DomainException("MATCHING_CONSENT_REQUIRED", 403);
         // A published event becomes ACTIVE once it has started; the database only allows Live Mode
         // sessions (and matching eligibility) for ACTIVE events with an active matching policy.
         // Saved before the session so the session insert sees the ACTIVE event.
@@ -1499,8 +1539,8 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         }
         // Extending also moves the session to the latest grant: the database rejects an active
         // session that points at an older LIVE_MODE consent (the app records one before each Go Live).
-        if (existing is not null) { existing.ActiveUntil = Min(now.AddMinutes(request.DurationMinutes), evt.EndsAt); existing.ConsentRecordId = consent.Id; await store.SaveAsync(ct); return Map(existing); }
-        var row = new LiveModeSession { EventId = eventId, MemberId = memberId, ConsentRecordId = consent.Id, ActiveUntil = Min(now.AddMinutes(request.DurationMinutes), evt.EndsAt) };
+        if (existing is not null) { existing.ActiveUntil = Min(existing.StartedAt.AddHours(2), Min(now.AddMinutes(request.DurationMinutes), evt.EndsAt)); existing.ConsentRecordId = consent.Id; await store.SaveAsync(ct); return Map(existing); }
+        var row = new LiveModeSession { EventId = eventId, MemberId = memberId, ConsentRecordId = consent.Id, StartedAt = now, ActiveUntil = Min(now.AddMinutes(request.DurationMinutes), evt.EndsAt) };
         store.Add(row);
         AddChange(memberId, "LIVE_MODE", eventId, "UPSERT", new { row.SessionId, event_id = eventId, row.Status, row.ActiveUntil });
         AddOutbox("LIVE_MODE", row.SessionId, "LiveModeChanged.v1", new { session_id = row.SessionId, event_id = eventId, member_id = memberId, row.Status, row.ActiveUntil });
@@ -1515,7 +1555,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     private async Task<LiveModeResponse> ExtendLockedAsync(string memberId, string eventId, LiveModeExtendRequest request, string idempotencyKey, CancellationToken ct, string? version)
     {
         if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 128) throw new DomainException("IDEMPOTENCY_KEY_REQUIRED");
-        if (request.DurationMinutes is < 5 or > 240) throw new DomainException("LIVE_MODE_DURATION_INVALID");
+        if (request.DurationMinutes is < 5 or > 120) throw new DomainException("LIVE_MODE_DURATION_INVALID");
         await store.LockEventResourceAsync(eventId, ct);
         var evt = FindEventFor(memberId, eventId);
         EnsureNotDeletionPending(memberId);
@@ -1536,8 +1576,11 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         if (!evt.LiveModeEnabled) throw new DomainException("LIVE_MODE_DISABLED", 409);
         // Same rule as Go Live: the database rejects an active session on an older or withdrawn LIVE_MODE consent.
         var consent = LatestGrantedConsent(memberId, "LIVE_MODE") ?? throw new DomainException("LIVE_MODE_CONSENT_REQUIRED", 403);
+        await RequireIntentAsync(memberId, eventId, ct);
+        if (!HasConsent(memberId, "MATCHING") && !HasConsent(memberId, "MATCH"))
+            throw new DomainException("MATCHING_CONSENT_REQUIRED", 403);
         // Only active_until moves: no new match request, so the member keeps the same matches.
-        session.ActiveUntil = Min(session.ActiveUntil.AddMinutes(request.DurationMinutes), evt.EndsAt);
+        session.ActiveUntil = Min(session.StartedAt.AddHours(2), Min(session.ActiveUntil.AddMinutes(request.DurationMinutes), evt.EndsAt));
         session.ConsentRecordId = consent.Id;
         store.Add(new IdempotencyRecord { Scope = scope, IdempotencyKey = idempotencyKey, ActorId = memberId, RequestHash = requestHash, StatusCode = 200, ResponseRef = session.SessionId, ExpiresAt = now.AddHours(24) });
         AddChange(memberId, "LIVE_MODE", eventId, "UPSERT", new { session.SessionId, event_id = eventId, session.Status, session.ActiveUntil });

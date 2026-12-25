@@ -148,7 +148,7 @@ Idempotency-Key: intentset_<client-generated-id>
   "want_intent_id": "intent_want_<stable-id>",
   "offer_text": "I help manufacturers automate procurement.",
   "want_text": "I want introductions to regional manufacturers.",
-  "expires_at": "2027-11-22T10:00:00Z",
+  "expires_at": "9999-12-31T00:00:00Z",
   "structured_intent": {
     "tags": ["malaysia", "manufacturing", "procurement"]
   },
@@ -191,8 +191,9 @@ Use the response ETag for caching. Important fields:
 
 - `sci_count`: active connections in the Network band, including estimated matches of 30 or above.
 - `potential_count`, `waitlist_count`, `repository_count`, `total_contact_count`, `core_count`.
-- `projection_status`: show recalculation state when not `READY`.
+- Read `intent_status` first. Offer setup for MISSING, wait for PROCESSING, and offer a review for FAILED. Only show score refresh for a pending save or RECALCULATING. When scoring has FAILED, POST `/v1/sci/retry` with an Idempotency-Key.
 - `projection_version`: use to detect a completed refresh.
+- `READY` at version `0` with a null `published_projection_version` is the initial state before scoring. Work Setup is optional. After the first Offer and Want submission, wait for a newer ready version before clearing the pending save.
 - `goal`: null for company/event-organiser ownership; otherwise render server-provided value and milestones.
 - Never cap the displayed SCI at 1,500. Display `1,742` as `1,742`.
 
@@ -527,9 +528,9 @@ These are backend/API gaps, not mobile workarounds:
 
 1. The notification feed returns template/resource metadata but no display title/body, and there is no read/dismiss mutation. Mobile cannot implement a complete notification inbox without an agreed local template catalogue or an API enhancement.
 2. Accepted Commit confirmations and contact interaction history now have member-facing retrieval and response endpoints. See [Meeting outcomes and contact interaction history](MEETING_OUTCOMES_MOBILE_INTEGRATION.md) for the separate mobile contract. Manually created outcomes are available in the contact history through their outcome IDs.
-3. Primary-intent history returns metadata only; there is no endpoint returning the full current intent set. Mobile cannot reconstruct the current edit form after reinstall/logout unless it retains the intent IDs and reads both underlying intents.
-4. `expires_at` is required from mobile although the approved business rules do not define a primary-intent expiry. Backend/product must define a server-managed value or an approved duration; mobile must not invent policy.
-5. Notification preferences support update but no read/list endpoint for all current preferences or supported purpose codes.
+3. GET `/v1/me/primary-intent` returns the signed-in member's status and, when ready, the saved Offer, Want, venture, tags and ETag. DELETE on this route requires If-Match and Idempotency-Key. Stop sharing before removal.
+4. Primary submission keeps the timestamp field for compatibility. NLP assigns 9999-12-31 UTC independently of session expiry. Only saving primary goals activates SCI. Temporary Want edits never call the venture endpoint.
+5. Notification purposes INTENT_MISSING and INTENT_REVIEW route to Your goals. Reviews require explicit opt-in. The inbox excludes resolved reminders.
 6. Security is enforced through Core-issued member sessions. Never substitute a caller-supplied member ID for authentication.
 
 Do not hide these gaps with client-only state. Complete the affected screens after the corresponding API contracts are agreed.

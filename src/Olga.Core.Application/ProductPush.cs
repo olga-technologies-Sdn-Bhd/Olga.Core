@@ -63,6 +63,8 @@ public static class ProductPush
             "EVENT_DETAILS_CHANGED" => (eventName ?? Brand, "Time or place changed · tap for details"),
             EventReminder => (eventName ?? Brand, WithVenue(StartsIn(facts.StartsAt, now), facts.VenueName)),
             EventStarted => (eventName ?? Brand, WithVenue("Happening now", facts.VenueName)),
+            "INTENT_MISSING" => ("Complete your networking intent", "Add what you offer and who you want to meet to start matching."),
+            "INTENT_REVIEW" => ("Review your networking intent", "Are you still looking for the same opportunities?"),
             "SCI_GOAL_MILESTONE" => (Brand, "You reached a Social Capital Index milestone"),
             "SCI_HIGH_MATCH" => (Brand, "A relevant contact is ready"),
             _ => (Brand, "You have an Ol-ga update")
