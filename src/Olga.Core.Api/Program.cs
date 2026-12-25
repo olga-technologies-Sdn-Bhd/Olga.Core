@@ -576,7 +576,7 @@ loginRoutes.MapPost("/challenge", (HttpContext c, LoginKeys keys, SocialIdentity
 {
     c.Response.Headers.CacheControl = "no-store";
     return Results.Ok(keys.Challenge(clock) with { GoogleAudience = builder.Configuration["SocialAuth:GoogleAudience"], AppleEnabled = social.AppleEnabled });
-});
+}).WithName("CreateLoginChallenge").Produces<LoginChallenge>(200);
 loginRoutes.MapPost("/resolve", async (HttpContext c, LoginProof proof, InteractiveAuth auth, SocialIdentity social, CancellationToken ct) =>
 {
     c.Response.Headers.CacheControl = "no-store";
@@ -609,7 +609,7 @@ loginRoutes.MapPost("/resolve", async (HttpContext c, LoginProof proof, Interact
         await auth.ResolveAsync(hash, login, proof.VerificationToken, ct);
     }
     return Results.Ok(await auth.InspectAsync(proof.Ticket, ct));
-});
+}).WithName("ResolveLoginIdentity").Produces<LoginResolution>(200);
 foreach (var create in new[] { false, true })
 {
     loginRoutes.MapPost(create ? "/sign-up" : "/sign-in", async (HttpContext c, LoginConfirmation body, InteractiveAuth auth, CancellationToken ct) =>
@@ -618,7 +618,7 @@ foreach (var create in new[] { false, true })
         var value = await auth.CompleteAsync(body, create, Idempotency(c), defaultCommunityId, ct);
         c.Response.Headers.ETag = value.ETag;
         return Results.Ok(value);
-    });
+    }).WithName(create ? "ConfirmSignUp" : "ConfirmSignIn").Produces<MemberLookupResponse>(200);
 }
 
 // Apple's cross-platform form_post cannot supply OLGA headers. Only the app holds the ticket.
