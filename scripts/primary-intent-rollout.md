@@ -16,7 +16,7 @@ The phone schedules a local warning five minutes before expiry and shows an in-a
 
 - Record the approved commits, previous API and worker revision names and image digests. Confirm a usable Azure PostgreSQL restore point and record the UTC cutover time. Keep writes quiet during migration and repair. Check push configuration and who is eligible to receive notifications.
 - Complete the CI checks below. Rehearse the 030 to 031 upgrade in staging. Use the full setup only for a new test database. Production-target guards on the repair scripts are intentional.
-- Both backend repositories deploy to PRD on a push to `main`. Hold those merges until the appropriate step. Pull request checks can run first. Manual dispatch of `build-test-deploy.yml` defaults to `dev`. Choose the approved ref and `prd` if using manual dispatch. Use one deployment trigger per service.
+- Both backend production deployments are manual. At each rollout step, run `build-test-deploy.yml` once from the approved `main` revision and select `prd`. The default is `dev`.
 - Use a fresh DBeaver connection to the writable PostgreSQL 17 database `olga_connect_prod` as the migration identity with TLS verification. Use Execute SQL Script (Alt+X), stop on the first error, show results and notices, and allow the SQL files to manage their own transactions. Disable any client setting that commits after individual statements. Start each script with no transaction open.
 
 ### Database
