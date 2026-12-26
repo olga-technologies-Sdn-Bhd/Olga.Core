@@ -24,6 +24,22 @@ public sealed class SocialIdentity(IConfiguration config, IHttpClientFactory cli
         !string.IsNullOrWhiteSpace(config["SocialAuth:AppleBundleId"]) &&
         !string.IsNullOrWhiteSpace(config["SocialAuth:AppleServiceId"]);
 
+    private sealed record AppleUser(AppleName? Name);
+    private sealed record AppleName(string? FirstName, string? LastName);
+
+    // Apple posts this optional, editable suggestion separately from the verified identity.
+    public static string? AppleDisplayName(string? user)
+    {
+        if (string.IsNullOrWhiteSpace(user) || user.Length > 4096) return null;
+        try
+        {
+            var name = JsonSerializer.Deserialize<AppleUser>(user, JsonSerializerOptions.Web)?.Name;
+            var display = $"{name?.FirstName?.Trim()} {name?.LastName?.Trim()}".Trim();
+            return display.Length is > 0 and <= 150 && !display.Any(char.IsControl) ? display : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
     public Task<VerifiedLogin> VerifyAsync(string provider, string token, string nonce, string? code, bool web, CancellationToken ct)
         => ValidateAsync(provider, token, nonce, code, web, null, ct);
 
