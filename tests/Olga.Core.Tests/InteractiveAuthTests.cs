@@ -8,6 +8,16 @@ namespace Olga.Core.Tests;
 
 public sealed class InteractiveAuthTests
 {
+    [Theory]
+    [InlineData("""{"name":{"firstName":" Ada ","lastName":" Lovelace "}}""", "Ada Lovelace")]
+    [InlineData("""{"name":{"lastName":"Chen"}}""", "Chen")]
+    [InlineData("""{"name":{"firstName":" "}}""", null)]
+    [InlineData("""{"name":{"firstName":42}}""", null)]
+    [InlineData("invalid", null)]
+    [InlineData(null, null)]
+    public void Apple_web_name_is_an_optional_suggestion(string? user, string? expected)
+        => Assert.Equal(expected, Olga.Core.Api.SocialIdentity.AppleDisplayName(user));
+
     private readonly LoginKeys keys = new(new byte[32]);
     private readonly AesIdentityProtector protector = new(new byte[32]);
     private readonly TestMemberSessions sessions = new();

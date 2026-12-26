@@ -635,6 +635,8 @@ app.MapPost("/auth/apple/callback", async (HttpContext c, InteractiveAuth auth, 
         try
         {
             var login = await social.VerifyAsync("APPLE", token, nonce, form["code"].ToString(), true, ct);
+            if (string.IsNullOrWhiteSpace(login.Name))
+                login = login with { Name = SocialIdentity.AppleDisplayName(form["user"].ToString()) };
             await auth.ResolveAsync(nonce, login, token, ct);
             outcome = "complete";
         }
