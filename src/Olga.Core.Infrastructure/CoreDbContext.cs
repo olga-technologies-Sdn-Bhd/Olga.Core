@@ -115,7 +115,52 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
         return SaveChangesAsync(ct);
     }
 
-    async Task<T> ICoreStore.RunEventWriteAsync<T>(string resourceLock, string? replayLock, Func<Task<T>> action, CancellationToken ct)
+    async Task<TimeSpan> ICoreStore.ReservePhoneAttemptAsync(string phoneHash, PhoneAttemptLimit limit, DateTimeOffset now, CancellationToken ct)
+    {
+        // Serialize only the reservation. Never hold the database lock while calling Twilio.
+        async Task<TimeSpan> ReserveAsync()
+        {
+            var attempts = await IdempotencyRecords
+                .Where(x => x.Scope == limit.Scope && x.ActorId == phoneHash)
+                .OrderBy(x => x.ExpiresAt).ToListAsync(ct);
+            var active = attempts.Where(x => x.ExpiresAt > now).ToArray();
+            if (active.Length > 0)
+            {
+                var next = active[^1].CreatedAt + limit.Cooldown;
+                if (active.Length >= limit.Permits && active[^limit.Permits].ExpiresAt > next)
+                    next = active[^limit.Permits].ExpiresAt;
+                if (next > now) return next - now;
+            }
+
+            // Reuse expired slots so storage is bounded by the per-number allowance.
+            var slot = attempts.FirstOrDefault(x => x.ExpiresAt <= now);
+            if (slot is null)
+            {
+                slot = new IdempotencyRecord
+                {
+                    Scope = limit.Scope, ActorId = phoneHash, RequestHash = phoneHash,
+                    IdempotencyKey = Guid.NewGuid().ToString("N")
+                };
+                IdempotencyRecords.Add(slot);
+            }
+            slot.CreatedAt = now;
+            slot.ExpiresAt = now + PhoneAttemptLimit.Window;
+            await SaveChangesAsync(ct);
+            return TimeSpan.Zero;
+        }
+
+        if (Database.IsRelational())
+            return await RunLockedWriteAsync($"{limit.Scope}:{phoneHash}", null, ReserveAsync, ct);
+
+        await IdempotencyGate.WaitAsync(ct);
+        try { return await ReserveAsync(); }
+        finally { IdempotencyGate.Release(); }
+    }
+
+    Task<T> ICoreStore.RunEventWriteAsync<T>(string resourceLock, string? replayLock, Func<Task<T>> action, CancellationToken ct) =>
+        RunLockedWriteAsync(resourceLock, replayLock, action, ct);
+
+    private async Task<T> RunLockedWriteAsync<T>(string resourceLock, string? replayLock, Func<Task<T>> action, CancellationToken ct)
     {
         if (!Database.IsRelational()) return await action();
         var retry = false;

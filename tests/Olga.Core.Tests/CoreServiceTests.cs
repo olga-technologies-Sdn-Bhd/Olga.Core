@@ -314,6 +314,46 @@ public sealed class CoreServiceTests
     }
 
     [Fact]
+    public async Task A_new_send_key_cannot_bypass_the_cooldown_or_block_an_idempotent_replay()
+    {
+        await using var db = Db();
+        var provider = new FakePhoneVerificationProvider();
+        var service = new CoreService(db, IdentityProtector, phoneVerificationProvider: provider);
+
+        await service.StartPhoneVerificationAsync(new("+60123456789"), "first-send", default);
+        var blocked = await Assert.ThrowsAsync<DomainException>(() =>
+            service.StartPhoneVerificationAsync(new("+60123456789"), "second-send", default));
+        Assert.Equal(("PHONE_VERIFICATION_RATE_LIMITED", 429), (blocked.Code, blocked.StatusCode));
+        Assert.InRange(Assert.IsType<PhoneRetryAfter>(blocked.Details).Seconds, 1, 60);
+
+        await service.StartPhoneVerificationAsync(new("+60123456789"), "first-send", default);
+        Assert.Equal(1, provider.StartCount);
+        await service.StartPhoneVerificationAsync(new("+60123456780"), "other-send", default);
+        Assert.Equal(2, provider.StartCount);
+    }
+
+    [Theory]
+    [InlineData("PHONE_VERIFICATION_BLOCKED", 422)]
+    [InlineData("PHONE_VERIFICATION_UNAVAILABLE", 503)]
+    public async Task Failed_sends_consume_one_attempt_without_automatic_resubmission(string code, int status)
+    {
+        await using var db = Db();
+        var provider = new FakePhoneVerificationProvider { SendFailure = new DomainException(code, status) };
+        var service = new CoreService(db, IdentityProtector, phoneVerificationProvider: provider);
+
+        var failure = await Assert.ThrowsAsync<DomainException>(() =>
+            service.StartPhoneVerificationAsync(new("+60123456789"), "send", default));
+        Assert.Equal((code, status), (failure.Code, failure.StatusCode));
+        var duplicate = await Assert.ThrowsAsync<DomainException>(() =>
+            service.StartPhoneVerificationAsync(new("+60123456789"), "send", default));
+        Assert.Equal(status == 422 ? code : "PHONE_VERIFICATION_RATE_LIMITED", duplicate.Code);
+        var blocked = await Assert.ThrowsAsync<DomainException>(() =>
+            service.StartPhoneVerificationAsync(new("+60123456789"), "new-send", default));
+        Assert.Equal(429, blocked.StatusCode);
+        Assert.Equal(1, provider.StartCount);
+    }
+
+    [Fact]
     public async Task Checking_phone_verification_replays_the_proof_without_calling_twilio_again()
     {
         await using var db = Db();
@@ -2329,7 +2369,12 @@ public sealed class CoreServiceTests
     {
         public int StartCount { get; private set; }
         public int CheckCount { get; private set; }
-        public Task StartAsync(string phone, string channel, string rateLimitValue, CancellationToken ct) { StartCount++; return Task.CompletedTask; }
+        public DomainException? SendFailure { get; init; }
+        public Task StartAsync(string phone, string channel, string rateLimitValue, CancellationToken ct)
+        {
+            StartCount++;
+            return SendFailure is null ? Task.CompletedTask : Task.FromException(SendFailure);
+        }
         public Task<PhoneVerificationProof> CheckAsync(string phone, string code, CancellationToken ct) { CheckCount++; var expires = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds()); return Task.FromResult(new PhoneVerificationProof("verified", expires)); }
         public PhoneVerificationProof RestoreProof(string phone, DateTimeOffset expiresAt) => new("verified", expiresAt);
         public bool ValidateProof(string phone, string token) => token == "verified";

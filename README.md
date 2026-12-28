@@ -187,9 +187,11 @@ Set `Twilio__Enabled=true` only after the environment's credentials exist. An en
 
 The Azure/Terraform repository that owns the Container App must add those environment-variable bindings and map `Twilio__ApiKeySecret` to the existing Key Vault secret `twilio-api-key-secret`; this repository does not own that infrastructure definition.
 
-`Twilio__RateLimitName` is optional and blank by default. When an operator configures a matching Programmable Rate Limit on the Verify Service, set this value and Core will pass a keyed phone fingerprint for its buckets. Core always keeps Twilio risk checks enabled and independently limits each source address to five send attempts and twenty code checks per ten minutes.
+`Twilio__RateLimitName` is optional and blank by default. When an operator configures a matching Programmable Rate Limit on the Verify Service, set this value and Core will pass a keyed phone fingerprint for its buckets. Core omits the per-request `RiskCheck` override. Manage Fraud Guard and country permissions in Twilio Verify.
 
-Phone send and check retries reserve the existing `ops.idempotency_record` before calling Twilio. Concurrent requests with the same key return `PHONE_VERIFICATION_IN_PROGRESS`; completed sends replay `PENDING`, completed checks regenerate the same signed proof, and the OTP itself is never persisted.
+Core calls Twilio once per admitted phone action. Each number has a 60-second send cooldown and separate rolling ten-minute limits of five sends and ten code checks across replicas. The API returns HTTP 429 with `Retry-After` when a local phone limit is reached. A provider delivery block returns HTTP 422 with `PHONE_VERIFICATION_BLOCKED`.
+
+Core uses separate scopes in `ops.idempotency_record` for request replay and for short-lived attempt reservations keyed by a phone fingerprint. A failed or timed-out provider call still consumes an attempt. Concurrent requests with the same key return `PHONE_VERIFICATION_IN_PROGRESS`. Completed sends replay `PENDING` and completed checks regenerate the same signed proof without consuming another attempt. Core never persists the OTP.
 
 ## Profile-image storage configuration
 

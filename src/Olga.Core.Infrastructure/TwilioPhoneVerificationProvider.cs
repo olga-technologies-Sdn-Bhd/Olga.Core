@@ -36,8 +36,7 @@ public sealed class TwilioPhoneVerificationProvider(
         var values = new Dictionary<string, string>
         {
             ["To"] = normalized,
-            ["Channel"] = channel,
-            ["RiskCheck"] = "enable"
+            ["Channel"] = channel
         };
         if (!string.IsNullOrWhiteSpace(options.RateLimitName))
             values[$"RateLimits[{options.RateLimitName}]"] = rateLimitValue;
@@ -131,7 +130,7 @@ public sealed class TwilioPhoneVerificationProvider(
     private async Task<DomainException> ProviderErrorAsync(HttpResponseMessage response, bool checkingCode, CancellationToken ct)
     {
         var providerCode = await TryReadProviderCodeAsync(response, ct);
-        if (providerCode == 21608 || response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        if (providerCode is 21608 or 60410 or 60412 or 60605 || response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
             logger.LogWarning(
                 "Twilio Verify rejected {Operation} with HTTP {StatusCode} and provider code {ProviderCode}",
@@ -140,8 +139,11 @@ public sealed class TwilioPhoneVerificationProvider(
 
         return (response.StatusCode, providerCode, checkingCode) switch
         {
-            (HttpStatusCode.TooManyRequests, _, _) => new("PHONE_VERIFICATION_RATE_LIMITED", 429),
-            (_, 21608, false) => new("PHONE_VERIFICATION_RECIPIENT_NOT_ALLOWED", 422),
+            // Verify can return 403 for a blocked destination even with valid credentials.
+            (_, 60410 or 60412 or 60605, false) => new("PHONE_VERIFICATION_BLOCKED", 422),
+            (_, 21608 or 60205, false) => new("PHONE_VERIFICATION_RECIPIENT_NOT_ALLOWED", 422),
+            (_, 60202 or 60203 or 60212, _) or (HttpStatusCode.TooManyRequests, _, _) => new("PHONE_VERIFICATION_RATE_LIMITED", 429),
+            (_, 60217 or 60223, _) => new("PHONE_VERIFICATION_CONFIGURATION_ERROR", 503),
             (HttpStatusCode.BadRequest or HttpStatusCode.NotFound, _, true) => new("PHONE_VERIFICATION_CODE_INVALID"),
             (HttpStatusCode.BadRequest or HttpStatusCode.NotFound, _, false) => new("PHONE_VERIFICATION_REJECTED", 422),
             (HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden, _, _) => new("PHONE_VERIFICATION_CONFIGURATION_ERROR", 503),
@@ -154,7 +156,9 @@ public sealed class TwilioPhoneVerificationProvider(
         try
         {
             using var payload = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
-            return payload.RootElement.TryGetProperty("code", out var code) && code.TryGetInt32(out var value) ? value : null;
+            return payload.RootElement.ValueKind == JsonValueKind.Object
+                && payload.RootElement.TryGetProperty("code", out var code)
+                && code.ValueKind == JsonValueKind.Number && code.TryGetInt32(out var value) ? value : null;
         }
         catch (JsonException) { return null; }
     }
