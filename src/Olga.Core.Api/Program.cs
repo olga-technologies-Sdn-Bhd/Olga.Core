@@ -166,11 +166,10 @@ builder.Services.AddOpenApi(options =>
     });
 });
 builder.Services.AddHealthChecks();
-builder.Services.AddSingleton<PhoneVerificationRateLimiter>();
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    // Wider connection limits protect the gateway; endpoint filters enforce per-phone allowances.
+    // Keep the gateway ceiling separate from shared per-phone limits in CoreService.
     options.AddPolicy(phoneSendRateLimit, context => RateLimitPartition.GetSlidingWindowLimiter(
         context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
         _ => new SlidingWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(10), SegmentsPerWindow = 10, QueueLimit = 0, QueueProcessingOrder = QueueProcessingOrder.OldestFirst, AutoReplenishment = true }));
@@ -228,6 +227,8 @@ var identityMasterKey = local
     ? System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)
     : ReadIdentityMasterKey(builder.Configuration);
 builder.Services.AddSingleton(new LoginKeys(identityMasterKey));
+builder.Services.AddSingleton(sp => new AppReviewAccess(builder.Configuration["AppReview:MemberId"],
+    builder.Configuration["AppReview:Code"], sp.GetRequiredService<LoginKeys>(), sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<SocialIdentity>();
 builder.Services.AddHttpClient("AppleRevocation", c => c.Timeout = TimeSpan.FromSeconds(10))
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
@@ -572,16 +573,23 @@ memberV1.MapDelete("/contacts/{linkId}", async (HttpContext c, string linkId, IS
 }).WithName("DeleteImportedContact").WithTags("Social capital").Produces(204).Produces<ApiError>(409);
 var loginRoutes = v1.MapGroup("/auth").AllowAnonymous().WithTags("Interactive authentication")
     .RequireRateLimiting("InteractiveAuth");
-loginRoutes.MapPost("/challenge", (HttpContext c, LoginKeys keys, SocialIdentity social, TimeProvider clock) =>
+loginRoutes.MapPost("/challenge", (HttpContext c, LoginKeys keys, SocialIdentity social, TimeProvider clock, AppReviewAccess review) =>
 {
     c.Response.Headers.CacheControl = "no-store";
-    return Results.Ok(keys.Challenge(clock) with { GoogleAudience = builder.Configuration["SocialAuth:GoogleAudience"], AppleEnabled = social.AppleEnabled });
+    return Results.Ok(keys.Challenge(clock) with
+    {
+        GoogleAudience = builder.Configuration["SocialAuth:GoogleAudience"],
+        AppleEnabled = social.AppleEnabled,
+        AppReviewEnabled = c.Request.Query["app_review"] == "true" ? review.Enabled : null
+    });
 }).WithName("CreateLoginChallenge").Produces<LoginChallenge>(200);
 loginRoutes.MapPost("/resolve", async (HttpContext c, LoginProof proof, InteractiveAuth auth, SocialIdentity social, CancellationToken ct) =>
 {
     c.Response.Headers.CacheControl = "no-store";
     var hash = LoginKeys.TicketHash(proof.Ticket);
-    if (proof.Provider != "APPLE_WEB")
+    if (proof.Provider == AppReviewAccess.Provider)
+        await auth.ResolveReviewAsync(hash, proof.Value, proof.VerificationToken, ct);
+    else if (proof.Provider != "APPLE_WEB")
     {
         if (string.IsNullOrWhiteSpace(proof.VerificationToken)) throw new DomainException("VERIFICATION_REQUIRED", 403);
         VerifiedLogin login;
@@ -1776,7 +1784,8 @@ static async Task Error(HttpContext context, int status, string code, Exception?
 {
     if (status == 503 && !context.Response.HasStarted)
     {
-        context.Response.Headers["Retry-After"] = "2";
+        if (!context.Request.Path.StartsWithSegments("/v1/auth/phone"))
+            context.Response.Headers["Retry-After"] = "2";
         var route = (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText;
         context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("Availability")
             .LogWarning("Service unavailable {Method} {Route} {Code} {TraceId}", context.Request.Method, route, code, context.TraceIdentifier);
@@ -1795,6 +1804,8 @@ static async Task Error(HttpContext context, int status, string code, Exception?
         "CONTACT_ACCOUNT_MISMATCH" => "The contact you verified does not belong to this account.",
         "CONTACT_VERIFICATION_REQUIRED" => "Verify your registered contact and the contact you want to save.",
         "MEMBER_IDENTITY_REVOKED" => "This email or phone number has been revoked and can't be used to sign in.",
+        "PHONE_VERIFICATION_BLOCKED" => "We can't send a code to this number right now. Please try again later.",
+        "PHONE_VERIFICATION_RATE_LIMITED" => "Too many verification requests. Please wait before trying again.",
         "PHONE_VERIFICATION_RECIPIENT_NOT_ALLOWED" => "This phone number cannot receive a verification code in the current environment.",
         "PHONE_VERIFICATION_CONFIGURATION_ERROR" or "PHONE_VERIFICATION_UNAVAILABLE" => "Phone verification is temporarily unavailable.",
         "RESOURCE_REFERENCE_NOT_FOUND" => "A referenced resource does not exist.",

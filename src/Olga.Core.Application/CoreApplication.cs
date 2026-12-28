@@ -84,6 +84,7 @@ public interface ICoreStore
     IQueryable<ModerationCase> ModerationCases { get; }
     IQueryable<MemberReport> MemberReports { get; }
     IQueryable<IdempotencyRecord> IdempotencyRecords { get; }
+    Task<TimeSpan> ReservePhoneAttemptAsync(string phoneHash, PhoneAttemptLimit limit, DateTimeOffset now, CancellationToken ct);
     Task<IdempotencyClaim> ClaimIdempotencyAsync(string scope, string actorId, string idempotencyKey, string requestHash, DateTimeOffset now, DateTimeOffset leaseExpiresAt, CancellationToken ct);
     Task CompleteIdempotencyAsync(string scope, string actorId, string idempotencyKey, string requestHash, short statusCode, string? responseRef, DateTimeOffset expiresAt, CancellationToken ct);
     Task ReleaseIdempotencyAsync(string scope, string actorId, string idempotencyKey, string requestHash, CancellationToken ct);
@@ -117,6 +118,15 @@ public sealed record ConnectedContactSeed(
     byte[] LabelCiphertext);
 
 public sealed record MatchScore(long MatchResultId, string RequesterId, string CandidateId, decimal Score);
+public sealed record PhoneRetryAfter(int Seconds);
+
+public sealed record PhoneAttemptLimit(string Scope, int Permits, TimeSpan Cooldown)
+{
+    public static readonly PhoneAttemptLimit Send = new("iam.phone_verification.send_limit", 5, TimeSpan.FromMinutes(1));
+    public static readonly PhoneAttemptLimit Check = new("iam.phone_verification.check_limit", 10, TimeSpan.Zero);
+    public static readonly TimeSpan Window = TimeSpan.FromMinutes(10);
+}
+
 public sealed record IdempotencyClaim(bool Acquired, string RequestHash, short? StatusCode, string? ResponseRef, DateTimeOffset ExpiresAt);
 
 public interface ICoreService
@@ -518,7 +528,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var providerCompleted = false;
         try
         {
-            await PhoneVerification().StartAsync(request.Phone, channel, phoneHash, ct);
+            var provider = PhoneVerification();
+            await ReservePhoneAttemptAsync(phoneHash, PhoneAttemptLimit.Send, ct);
+            await provider.StartAsync(request.Phone, channel, phoneHash, ct);
             providerCompleted = true;
             await store.CompleteIdempotencyAsync(scope, actor, idempotencyKey, requestHash, 202, "PENDING", now.AddHours(24), CancellationToken.None);
             return new("PENDING");
@@ -559,7 +571,9 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         var providerCompleted = false;
         try
         {
-            var proof = await PhoneVerification().CheckAsync(request.Phone, request.Code, ct);
+            var provider = PhoneVerification();
+            await ReservePhoneAttemptAsync(identityProtector.PhoneLookupHash(request.Phone), PhoneAttemptLimit.Check, ct);
+            var proof = await provider.CheckAsync(request.Phone, request.Code, ct);
             providerCompleted = true;
             await store.CompleteIdempotencyAsync(scope, actor, idempotencyKey, requestHash, 200, proof.ExpiresAt.ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture), proof.ExpiresAt, CancellationToken.None);
             return new(proof.Token, proof.ExpiresAt);
@@ -3022,6 +3036,17 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     {
         if (!string.Equals(claim.RequestHash, requestHash, StringComparison.Ordinal)) throw new DomainException("IDEMPOTENCY_KEY_REUSED", 409);
     }
+    private async Task ReservePhoneAttemptAsync(string phoneHash, PhoneAttemptLimit limit, CancellationToken ct)
+    {
+        // Only new actions consume quota. A timeout may still have delivered an SMS.
+        var delay = await store.ReservePhoneAttemptAsync(phoneHash, limit, DateTimeOffset.UtcNow, ct);
+        if (delay > TimeSpan.Zero)
+            throw new DomainException("PHONE_VERIFICATION_RATE_LIMITED", 429)
+            {
+                Details = new PhoneRetryAfter((int)Math.Ceiling(delay.TotalSeconds))
+            };
+    }
+
     private static DomainException ReplayFailure(IdempotencyClaim claim) => claim.StatusCode is null
         ? new DomainException("PHONE_VERIFICATION_IN_PROGRESS", 409)
         : new DomainException(claim.ResponseRef ?? "PHONE_VERIFICATION_REJECTED", claim.StatusCode ?? 409);

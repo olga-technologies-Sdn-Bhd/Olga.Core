@@ -26,9 +26,75 @@ public sealed class InteractiveAuthTests
     private static CoreDbContext Database() => new(new DbContextOptionsBuilder<CoreDbContext>()
         .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
 
-    private InteractiveAuth Service(CoreDbContext db) => new(db, protector, new Tickets(),
-        new MemberSessionService(sessions, TimeProvider.System, new MemberSessionOptions()),
-        new MemberEntraIdentityService(bindings, protector), keys, TimeProvider.System);
+    private MemberSessionService SessionService(AppReviewAccess? review = null) =>
+        new(sessions, TimeProvider.System, new MemberSessionOptions(), review);
+
+    private InteractiveAuth Service(CoreDbContext db, AppReviewAccess? review = null, Tickets? tickets = null) =>
+        new(db, protector, tickets ?? new Tickets(), SessionService(review),
+            new MemberEntraIdentityService(bindings, protector), keys, TimeProvider.System, review);
+
+    [Fact]
+    public async Task Review_signin_is_pinned_to_an_existing_verified_member_and_cannot_prove_ownership()
+    {
+        await using var db = Database();
+        var regular = Service(db);
+        var email = new VerifiedLogin("EMAIL", AppReviewAccess.Email, Tenant: Guid.NewGuid(), ObjectId: Guid.NewGuid());
+        var member = await regular.CompleteAsync(new(await Resolve(regular, email), "Demo", true), true, "create", "demo", default);
+        var code = new string('0', 8);
+        var review = new AppReviewAccess(member.MemberId, code, keys, TimeProvider.System);
+        var tickets = new Tickets();
+        var auth = Service(db, review, tickets);
+
+        async Task<string> ReviewTicket()
+        {
+            var challenge = keys.Challenge(TimeProvider.System);
+            await auth.ResolveReviewAsync(challenge.Nonce, AppReviewAccess.Email, code, default);
+            return challenge.Ticket;
+        }
+
+        var ticket = await ReviewTicket();
+        Assert.Equal("EXISTING_MEMBER", (await auth.InspectAsync(ticket, default)).Status);
+        var signedIn = await auth.CompleteAsync(new(ticket), false, "signin", "demo", default);
+        Assert.Equal(member.MemberId, signedIn.MemberId);
+        Assert.Equal(signedIn.SessionToken, (await auth.CompleteAsync(new(ticket), false, "signin", "demo", default)).SessionToken);
+        Assert.NotNull(await SessionService(review).ValidateAsync(signedIn.SessionToken!, default));
+        Assert.Null(await SessionService().ValidateAsync(signedIn.SessionToken!, default));
+        Assert.NotNull(await SessionService().ValidateAsync(member.SessionToken!, default));
+
+        var rotated = new AppReviewAccess(member.MemberId, new string('1', 8), keys, TimeProvider.System);
+        Assert.Null(await SessionService(rotated).ValidateAsync(signedIn.SessionToken!, default));
+        var pending = await ReviewTicket();
+        await Assert.ThrowsAsync<DomainException>(() => Service(db, rotated, tickets).CompleteAsync(new(pending), false, "signin", "demo", default));
+        var owner = await ReviewTicket();
+        await Assert.ThrowsAsync<DomainException>(() => auth.VerifyOwnerAsync("delete", member.MemberId, "EMAIL", owner, "delete", default));
+        var signup = await ReviewTicket();
+        await Assert.ThrowsAsync<DomainException>(() => auth.CompleteAsync(new(signup, "New", true), true, "signup", "demo", default));
+
+        var wrong = new AppReviewAccess("mem_other", code, keys, TimeProvider.System);
+        await Assert.ThrowsAsync<DomainException>(() => Service(db, wrong).ResolveReviewAsync(keys.Challenge(TimeProvider.System).Nonce, AppReviewAccess.Email, code, default));
+        var identity = Assert.Single(db.MemberIdentities);
+        identity.VerifiedAt = null;
+        await db.SaveChangesAsync();
+        await Assert.ThrowsAsync<DomainException>(ReviewTicket);
+        Assert.Single(db.MemberAccounts);
+    }
+
+    [Fact]
+    public async Task Review_fails_closed_and_throttles_failed_guesses()
+    {
+        await using var db = Database();
+        var code = new string('0', 8);
+        Assert.False(new AppReviewAccess(null, code, keys, TimeProvider.System).Enabled);
+        Assert.False(new AppReviewAccess("mem_demo", "invalid!", keys, TimeProvider.System).Enabled);
+        var review = new AppReviewAccess("mem_demo", code, keys, TimeProvider.System);
+        var hash = keys.Challenge(TimeProvider.System).Nonce;
+        await Assert.ThrowsAsync<DomainException>(() => Service(db, review).ResolveReviewAsync(hash, AppReviewAccess.Email, code, default));
+        Assert.Empty(db.MemberAccounts);
+        Assert.Throws<DomainException>(() => review.Verify("other@example.org", code));
+        for (var i = 0; i < 5; i++)
+            Assert.Equal("REVIEW_CODE_INVALID", Assert.Throws<DomainException>(() => review.Verify(AppReviewAccess.Email, new string('1', 8))).Code);
+        Assert.Equal("AUTH_RATE_LIMITED", Assert.Throws<DomainException>(() => review.Verify(AppReviewAccess.Email, code)).Code);
+    }
 
     private async Task<string> Resolve(InteractiveAuth auth, VerifiedLogin login)
     {
@@ -38,14 +104,19 @@ public sealed class InteractiveAuthTests
     }
 
     [Theory]
-    [InlineData("APPLE", "apple-subject")]
-    [InlineData("GOOGLE", "google-subject")]
-    [InlineData("PHONE", "+60123456789")]
-    [InlineData("EMAIL", "user@example.org")]
-    public async Task Verification_waits_for_confirmation_and_retries_do_not_duplicate_accounts(string provider, string subject)
+    [InlineData("APPLE", "apple-subject", false)]
+    [InlineData("GOOGLE", "google-subject", false)]
+    [InlineData("PHONE", "+60123456789", false)]
+    [InlineData("EMAIL", "user@example.org", false)]
+    [InlineData("APPLE", "apple-subject", true)]
+    [InlineData("GOOGLE", "google-subject", true)]
+    [InlineData("PHONE", "+60123456789", true)]
+    [InlineData("EMAIL", "user@example.org", true)]
+    public async Task Verification_waits_for_confirmation_and_retries_do_not_duplicate_accounts(string provider, string subject, bool reviewEnabled)
     {
         await using var db = Database();
-        var auth = Service(db);
+        var review = reviewEnabled ? new AppReviewAccess("mem_demo", new string('0', 8), keys, TimeProvider.System) : null;
+        var auth = Service(db, review);
         var login = new VerifiedLogin(provider, subject, Tenant: Guid.NewGuid(), ObjectId: Guid.NewGuid());
         var ticket = await Resolve(auth, login);
         Assert.Equal("NEW_MEMBER", (await auth.InspectAsync(ticket, default)).Status);
@@ -68,6 +139,8 @@ public sealed class InteractiveAuthTests
         var signedIn = await auth.CompleteAsync(new(existing), false, "signin", "community", default);
         Assert.Equal(created.MemberId, signedIn.MemberId);
         Assert.NotEqual(created.SessionToken, signedIn.SessionToken);
+        Assert.NotNull(await SessionService(review).ValidateAsync(signedIn.SessionToken!, default));
+        Assert.NotNull(await SessionService().ValidateAsync(signedIn.SessionToken!, default));
         Assert.Single(db.MemberIdentities);
     }
 

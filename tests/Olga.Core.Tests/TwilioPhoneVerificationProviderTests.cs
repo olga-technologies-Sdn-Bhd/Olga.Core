@@ -32,7 +32,7 @@ public sealed class TwilioPhoneVerificationProviderTests
         Assert.Equal("Basic", handler.Authorization?.Scheme);
         Assert.Equal("SK00000000000000000000000000000000:secret",
             Encoding.ASCII.GetString(Convert.FromBase64String(handler.Authorization!.Parameter!)));
-        Assert.Equal("To=%2B60123456789&Channel=sms&RiskCheck=enable", handler.Body);
+        Assert.Equal("To=%2B60123456789&Channel=sms", handler.Body);
     }
 
     [Fact]
@@ -59,6 +59,36 @@ public sealed class TwilioPhoneVerificationProviderTests
 
         Assert.Equal("PHONE_VERIFICATION_RECIPIENT_NOT_ALLOWED", error.Code);
         Assert.Equal(422, error.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Forbidden, 60410, "PHONE_VERIFICATION_BLOCKED", 422)]
+    [InlineData(HttpStatusCode.BadRequest, 60412, "PHONE_VERIFICATION_BLOCKED", 422)]
+    [InlineData(HttpStatusCode.Forbidden, 60605, "PHONE_VERIFICATION_BLOCKED", 422)]
+    [InlineData(HttpStatusCode.BadRequest, 60205, "PHONE_VERIFICATION_RECIPIENT_NOT_ALLOWED", 422)]
+    [InlineData(HttpStatusCode.BadRequest, 60203, "PHONE_VERIFICATION_RATE_LIMITED", 429)]
+    [InlineData(HttpStatusCode.TooManyRequests, 20429, "PHONE_VERIFICATION_RATE_LIMITED", 429)]
+    [InlineData(HttpStatusCode.BadRequest, 60223, "PHONE_VERIFICATION_CONFIGURATION_ERROR", 503)]
+    public async Task Send_errors_distinguish_blocked_numbers_from_limits_and_configuration(
+        HttpStatusCode status, int code, string expectedCode, int expectedStatus)
+    {
+        var provider = Provider(new RecordingHandler(status, $"{{\"code\":{code}}}"));
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            provider.StartAsync("+60123456789", "sms", "phone-hash", default));
+
+        Assert.Equal((expectedCode, expectedStatus), (error.Code, error.StatusCode));
+    }
+
+    [Fact]
+    public async Task Check_attempt_limit_is_not_an_invalid_code()
+    {
+        var provider = Provider(new RecordingHandler(HttpStatusCode.BadRequest, "{\"code\":60202}"));
+
+        var error = await Assert.ThrowsAsync<DomainException>(() =>
+            provider.CheckAsync("+60123456789", "123456", default));
+
+        Assert.Equal(("PHONE_VERIFICATION_RATE_LIMITED", 429), (error.Code, error.StatusCode));
     }
 
     [Fact]

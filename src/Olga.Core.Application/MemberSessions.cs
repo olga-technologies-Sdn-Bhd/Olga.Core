@@ -11,7 +11,7 @@ public interface IMemberSessionRepository
     Task<MemberSessionIdentity?> FindAsync(string tokenHash, CancellationToken ct);
     Task RevokeAsync(string memberId, string sessionId, CancellationToken ct);
 }
-public sealed class MemberSessionService(IMemberSessionRepository repository, TimeProvider time, MemberSessionOptions options)
+public sealed class MemberSessionService(IMemberSessionRepository repository, TimeProvider time, MemberSessionOptions options, AppReviewAccess? review = null)
 {
     public async Task<IssuedMemberSession> IssueAsync(string memberId, string provider, CancellationToken ct)
     {
@@ -27,12 +27,20 @@ public sealed class MemberSessionService(IMemberSessionRepository repository, Ti
         var token = "olg_" + secret;
         var expires = issued.AddDays(options.LifetimeDays);
         var digest = Hash(token);
-        await repository.CreateAsync("ses_" + digest[..32], memberId, provider, digest, expires, ct);
+        var prefix = provider == AppReviewAccess.Provider
+            ? review?.SessionPrefix(memberId) ?? throw new InvalidOperationException("Review access is disabled.")
+            : "ses_";
+        await repository.CreateAsync(prefix + digest[..32], memberId, provider, digest, expires, ct);
         return new(token, expires);
     }
-    public Task<MemberSessionIdentity?> ValidateAsync(string token, CancellationToken ct) =>
-        token.Length == 68 && token.StartsWith("olg_", StringComparison.Ordinal)
-            ? repository.FindAsync(Hash(token), ct) : Task.FromResult<MemberSessionIdentity?>(null);
+    public async Task<MemberSessionIdentity?> ValidateAsync(string token, CancellationToken ct)
+    {
+        if (token.Length != 68 || !token.StartsWith("olg_", StringComparison.Ordinal)) return null;
+        var session = await repository.FindAsync(Hash(token), ct);
+        if (session != null && session.SessionId.StartsWith(AppReviewAccess.SessionMarker, StringComparison.Ordinal)
+            && review?.AcceptsSession(session) != true) return null;
+        return session;
+    }
     public Task RevokeAsync(string memberId, string sessionId, CancellationToken ct) => repository.RevokeAsync(memberId, sessionId, ct);
     private static string Hash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 }

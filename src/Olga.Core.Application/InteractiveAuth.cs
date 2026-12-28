@@ -8,7 +8,11 @@ namespace Olga.Core.Application;
 
 public sealed record VerifiedLogin(string Provider, string Subject, string? Name = null, Guid? Tenant = null,
     Guid? ObjectId = null, string? Code = null, string? Audience = null, string? ClaimedEmail = null);
-public sealed record PendingLogin(VerifiedLogin Identity, string? MemberId);
+public sealed record PendingLogin(VerifiedLogin Identity, string? MemberId)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ReviewBinding { get; init; }
+}
 public sealed record LoginRow(byte[] Ciphertext, DateTimeOffset ExpiresAt);
 public interface ILoginRepository
 {
@@ -43,7 +47,7 @@ public sealed class LoginKeys(byte[] secret)
 }
 
 public sealed class InteractiveAuth(ICoreStore store, IIdentityProtector protector, ILoginRepository repository,
-    MemberSessionService sessions, MemberEntraIdentityService entra, LoginKeys keys, TimeProvider clock)
+    MemberSessionService sessions, MemberEntraIdentityService entra, LoginKeys keys, TimeProvider clock, AppReviewAccess? review = null)
 {
     private string NewMemberId(string hash) => "mem_" + keys.Derive("member:" + hash)[..32];
 
@@ -73,9 +77,24 @@ public sealed class InteractiveAuth(ICoreStore store, IIdentityProtector protect
         if (member is null && login.ClaimedEmail is { Length: > 0 } email &&
             Find(new VerifiedLogin("EMAIL", email)) is not null)
             throw new DomainException("MEMBER_IDENTITY_ALREADY_LINKED", 409);
-        var pending = new PendingLogin(login, member?.MemberId);
+        await SaveAsync(hash, new PendingLogin(login, member?.MemberId), proof, ct);
+    }
+
+    public async Task ResolveReviewAsync(string hash, string? email, string? code, CancellationToken ct)
+    {
+        if (review is null) throw new DomainException("REVIEW_CODE_INVALID", 403);
+        review.Verify(email, code);
+        var login = new VerifiedLogin("EMAIL", AppReviewAccess.Email);
+        var identity = Find(login);
+        review.RequireMember(identity);
+        var binding = review.Binding(hash);
+        await SaveAsync(hash, new PendingLogin(login, identity!.MemberId) { ReviewBinding = binding }, binding, ct);
+    }
+
+    private async Task SaveAsync(string hash, PendingLogin pending, string proof, CancellationToken ct)
+    {
         var encrypted = protector.ProtectSubject(hash, "LOGIN", JsonSerializer.Serialize(pending));
-        await repository.SaveAsync(pending.MemberId ?? NewMemberId(hash), hash, keys.Derive("proof:" + login.Provider + ":" + proof),
+        await repository.SaveAsync(pending.MemberId ?? NewMemberId(hash), hash, keys.Derive("proof:" + pending.Identity.Provider + ":" + proof),
             encrypted.SubjectCiphertext, clock.GetUtcNow().AddMinutes(5), ct);
     }
 
@@ -97,7 +116,7 @@ public sealed class InteractiveAuth(ICoreStore store, IIdentityProtector protect
         var hash = LoginKeys.TicketHash(ticket);
         var row = await repository.GetAsync(hash, LoginKeys.Hash(purpose + ":" + member + ":" + key), ct);
         var p = Read(hash, row);
-        if (p.Identity.Provider != provider || p.MemberId != member || Find(p.Identity)?.MemberId != member)
+        if (p.ReviewBinding != null || p.Identity.Provider != provider || p.MemberId != member || Find(p.Identity)?.MemberId != member)
             throw new DomainException("CONTACT_ACCOUNT_MISMATCH", 403);
         return p.Identity;
     }
@@ -123,12 +142,23 @@ public sealed class InteractiveAuth(ICoreStore store, IIdentityProtector protect
         }
         var verified = Find(login);
         if (verified is null || verified.MemberId != memberId) throw new DomainException("IDENTITY_CHANGED", 409);
-        if (verified.VerifiedAt is null) await store.MarkIdentityVerifiedAsync(verified.Id, memberId, ct);
-        if (login.Provider == "EMAIL") await entra.BindAsync(memberId, login.Subject, login.Tenant!.Value, login.ObjectId!.Value, ct);
+        var provider = login.Provider;
+        if (pending.ReviewBinding is not null)
+        {
+            if (review is null || review.Binding(hash) != pending.ReviewBinding)
+                throw new DomainException("VERIFICATION_EXPIRED", 403);
+            review.RequireMember(verified);
+            provider = AppReviewAccess.Provider;
+        }
+        else
+        {
+            if (verified.VerifiedAt is null) await store.MarkIdentityVerifiedAsync(verified.Id, memberId, ct);
+            if (login.Provider == "EMAIL") await entra.BindAsync(memberId, login.Subject, login.Tenant!.Value, login.ObjectId!.Value, ct);
+        }
         var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
         var contacts = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE" && x.VerifiedAt != null)
             .Select(x => x.Provider).ToArray();
-        var session = await sessions.IssueConfirmedAsync(memberId, login.Provider, keys.Derive("session:" + hash + operation), row.ExpiresAt.AddMinutes(-5), ct);
+        var session = await sessions.IssueConfirmedAsync(memberId, provider, keys.Derive("session:" + hash + operation), row.ExpiresAt.AddMinutes(-5), ct);
         return new(memberId, profile.DisplayName, profile.Status, $"\"{profile.Version}\"",
             contacts.Contains("EMAIL"), contacts.Contains("PHONE"), session.Token, session.ExpiresAt) { SocialProvider = contacts.FirstOrDefault(x => x is "APPLE" or "GOOGLE") };
     }
