@@ -14,6 +14,109 @@ public sealed class SciPublicationTests
     private static readonly SciScoringCompleted Completed = new("job", "owner", 1, 201, "sci-v2", "SCI_GLOBAL_V2");
 
     [SciDatabaseFact]
+    public async Task Late_phone_verification_keeps_one_connected_person_and_honors_discovery_choices()
+    {
+        await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_SCI_TEST_POSTGRES")!);
+        await using var guard = source.CreateCommand("SELECT current_database()");
+        Assert.True(await guard.ExecuteScalarAsync() is string name && name.EndsWith("_test", StringComparison.Ordinal));
+        await using var db = new CoreDbContext(new DbContextOptionsBuilder<CoreDbContext>().UseNpgsql(source).Options);
+        var protector = new AesIdentityProtector(new byte[32]);
+        var repository = new NpgsqlSocialCapitalRepository(source, protector);
+        foreach (var verifiedBeforeAcceptance in new[] { true, false })
+        {
+            var owner = Guid.NewGuid().ToString("N");
+            var peer = owner + "_peer";
+            var phoneHash = owner + owner;
+            await using var setup = source.CreateCommand("""
+                INSERT INTO iam.member(member_id,community_id,status)
+                VALUES (@owner,'olga','ACTIVE'),(@peer,'olga','ACTIVE');
+                INSERT INTO core.member_profile(member_id,display_name,headline,profile_status,visibility)
+                VALUES (@peer,'Member','Testing','ACTIVE','MEMBERS');
+                INSERT INTO social.connection_request(connection_request_id,sender_member_id,recipient_member_id,status,expires_at)
+                VALUES (@owner,@owner,@peer,'PENDING',now()+interval '1 day');
+                """);
+            setup.Parameters.AddWithValue("owner", owner);
+            setup.Parameters.AddWithValue("peer", peer);
+            await setup.ExecuteNonQueryAsync();
+            await repository.ImportContactsAsync(owner, [new(owner, owner, protector.ProtectContactLabel(owner, owner, "Phone contact"),
+                null, phoneHash, null, null, null, null)], 30, default);
+            var lookup = new ContactIdentityHash("a", "PHONE", phoneHash);
+            Assert.Empty((await repository.MatchContactsAsync(owner, [lookup], default)).IneligibleRefs);
+
+            async Task VerifyPhone()
+            {
+                await using var verify = source.CreateCommand("""
+                    INSERT INTO iam.member_identity(member_id,provider,provider_subject_hash,provider_subject_ciphertext,verified_at)
+                    VALUES (@peer,'PHONE',@hash,decode('01','hex'),now())
+                    """);
+                verify.Parameters.AddWithValue("peer", peer);
+                verify.Parameters.AddWithValue("hash", phoneHash);
+                await verify.ExecuteNonQueryAsync();
+            }
+
+            if (verifiedBeforeAcceptance) await VerifyPhone();
+            var connected = owner + "_connected";
+            await ((ICoreStore)db).AcceptConnectionRequestAsync(owner, peer, owner, owner, owner, phoneHash,
+                [new(connected, connected, owner, peer, protector.ProtectContactLabel(owner, connected, "Member"))], default);
+            if (!verifiedBeforeAcceptance)
+            {
+                Assert.Equal(2, (await repository.GetSciSummaryAsync(owner, default)).TotalContactCount);
+                await VerifyPhone();
+            }
+            var person = Assert.Single((await repository.GetSciAsync(owner, null, 10, default)).Items);
+            Assert.Equal(verifiedBeforeAcceptance ? owner : connected, person.LinkId);
+            var refreshed = Assert.Single((await repository.GetSciAsync(owner, null, 1, default, linkId: person.LinkId)).Items);
+            Assert.Equal("CONNECTED", refreshed.LifecycleState);
+            var reminder = await repository.GetSciAsync(owner, null, 1, default, linkId: owner);
+            Assert.Equal(person.LinkId, Assert.Single(reminder.Items).LinkId);
+            Assert.Equal(verifiedBeforeAcceptance ? null : owner, reminder.ResolvedFromLinkId);
+            Assert.Empty((await repository.GetSciAsync(owner, null, 1, default, linkId: "missing")).Items);
+            Assert.Empty((await repository.GetSciAsync(peer, null, 1, default, linkId: person.LinkId)).Items);
+            Assert.Equal(peer, person.ContactMemberId);
+            Assert.Equal("CONNECTED", person.LifecycleState);
+            Assert.False(person.CanInvite);
+            Assert.Equal(1, (await repository.GetSciSummaryAsync(owner, default)).TotalContactCount);
+            // The old phone entry may still have its pre-acceptance score,
+            // whether it became the connection or was hidden as a duplicate.
+            await using (var score = source.CreateCommand("""
+                    INSERT INTO core.venture(venture_id,owner_member_id,name) VALUES (@owner,@owner,'SCI test');
+                    INSERT INTO social.sci_member_state(state_id,owner_member_id,projection_status,current_projection_version)
+                    VALUES (@owner,@owner,'READY',1) ON CONFLICT (owner_member_id) DO NOTHING;
+                    INSERT INTO social.sci_contact_projection(projection_id,owner_member_id,contact_link_pk,
+                        primary_venture_pk,lifecycle_state,match_score,band,is_estimated,projection_version)
+                    SELECT @owner,@owner,l.contact_link_pk,v.venture_pk,'ESTIMATED',20,'WAITLIST',true,1
+                    FROM social.contact_link l JOIN core.venture v ON v.venture_id=@owner WHERE l.link_id=@owner;
+                    SELECT social.refresh_sci_totals(ARRAY[@owner]::varchar[]);
+                    """))
+            {
+                score.Parameters.AddWithValue("owner", owner);
+                await score.ExecuteNonQueryAsync();
+                var current = Assert.Single((await repository.GetSciAsync(owner, null, 1, default, linkId: owner)).Items);
+                Assert.Equal(person.LinkId, current.LinkId);
+                Assert.Equal("CONNECTED", current.LifecycleState);
+                Assert.Null(current.Score);
+            }
+            if (!verifiedBeforeAcceptance)
+            {
+                var summary = await repository.GetSciSummaryAsync(owner, default);
+                Assert.Equal(1, summary.TotalContactCount);
+                Assert.Equal(0, summary.WaitlistCount);
+                Assert.Empty((await repository.GetSciAsync(owner, null, 10, default, "WAITLIST")).Items);
+                Assert.Equal(connected, Assert.Single((await repository.GetSciAsync(owner, null, 10, default)).Items).LinkId);
+            }
+            Assert.Equal("CONNECTED", Assert.Single((await repository.MatchContactsAsync(owner, [lookup], default)).Matches).Relationship);
+            var preferences = await repository.GetDiscoveryPreferenceAsync(peer, default);
+            Assert.True(preferences.FindByPhone && preferences.FindByEmail);
+            await repository.SaveDiscoveryPreferenceAsync(peer, new(false, true), preferences.ETag, default);
+            var hidden = await repository.MatchContactsAsync(owner, [lookup], default);
+            Assert.Empty(hidden.Matches);
+            Assert.Equal("a", Assert.Single(hidden.IneligibleRefs));
+            await Assert.ThrowsAsync<Olga.Core.Domain.DomainException>(() =>
+                repository.CreateInviteBatchAsync(owner, new(owner, null, [owner]), owner, default));
+        }
+    }
+
+    [SciDatabaseFact]
     public async Task Registration_without_work_setup_is_ready_until_first_intent_submission()
     {
         await using var source = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_SCI_TEST_POSTGRES")!);

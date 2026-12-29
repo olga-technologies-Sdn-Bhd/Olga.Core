@@ -214,6 +214,7 @@ The in-app notification feed includes `SCI_WAITLIST_ENTERED` and `SCI_WAITLIST_E
 ```text
 GET /v1/sci/contacts?limit=50&cursor=<opaque_cursor>
 GET /v1/sci/contacts?contact_member_id=<member_id>&limit=1
+GET /v1/sci/contacts?link_id=<link_id>&limit=1
 ```
 
 Use `band=WAITLIST`, `band=NETWORK` or `band=REPOSITORY` to page active contacts in that band directly. Reset the cursor when the band changes. Omit `band` for the complete contact list, including applicable history.
@@ -228,6 +229,7 @@ Use response flags as the authority:
 - `layer_code`, `layer_ordinal`, `outcome_points`, `last_activity_at`
 
 The optional `contact_member_id` filter returns only the caller's active connection to that member. Keep discovery relevance separate from SCI. An empty result provides no SCI score.
+Use `link_id` to refresh a saved reminder from the caller's current SCI list, including imported contacts without a member ID. If a verified duplicate is hidden, `resolved_from_link_id` identifies the original import and the item contains the active connection. Keep private reminder notes under their original key. An empty result means the saved link is no longer visible.
 
 Supported lifecycle values are `ESTIMATED`, `INVITED`, `JOINED`, `REQUEST_PENDING`, `CONNECTED`, and `REMOVED`. Removed/blocked history may remain visible as frozen history but must not be treated as active.
 
@@ -423,7 +425,7 @@ There is no WhatsApp or SMS notification channel in Phase 1.
 
 ## 9. Discovery privacy — Core
 
-Default is off. Read before editing:
+Phone and email discovery both default to on when no preference exists. Saved choices take precedence. Read before editing.
 
 ```text
 GET /v1/me/discovery-preference
@@ -440,10 +442,18 @@ If-Match: "<etag>"
 
 ```json
 {
-  "find_by_phone": false,
-  "find_by_email": false
+  "find_by_phone": true,
+  "find_by_email": true
 }
 ```
+
+### Contact matching and invitation eligibility
+
+Before displaying the invitation picker, call `POST /v1/contacts/matches` with an `Idempotency-Key` and up to 500 contact references per call. Send every usable phone number and email, including secondary entries. Show profiles only from `matches`. Remove every contact associated with any `ineligible_refs` entry from the picker, including duplicates. These references can include suppressed contacts or members who cannot be displayed. Never label them as members based on exclusion alone. If the check fails, retry before offering invitations.
+
+Google and Apple sign-in can supply a verified email, including an Apple relay address. The API retains a masked hint and lookup hash without enabling email login. An explicitly registered email takes precedence. Existing accounts acquire the hint on their next sign-in with a verified provider email.
+
+For a request from a phone address-book match, send `from_phone_contact: true`. Use `GET /v1/connections` for the original `connected_at` and `connection_source` values. The source can be `PHONE_CONTACT`, `EVENT`, `GO_LIVE`, `INVITATION` or `GENERAL`. Use `event_name` when available. Later meetings belong in the interaction history.
 
 ### Intent visibility ("My intent – shown to people I've met")
 
@@ -530,7 +540,7 @@ These are backend/API gaps, not mobile workarounds:
 2. Accepted Commit confirmations and contact interaction history now have member-facing retrieval and response endpoints. See [Meeting outcomes and contact interaction history](MEETING_OUTCOMES_MOBILE_INTEGRATION.md) for the separate mobile contract. Manually created outcomes are available in the contact history through their outcome IDs.
 3. GET `/v1/me/primary-intent` returns the signed-in member's status and, when ready, the saved Offer, Want, venture, tags and ETag. DELETE on this route requires If-Match and Idempotency-Key. Stop sharing before removal.
 4. Primary submission keeps the timestamp field for compatibility. NLP assigns 9999-12-31 UTC independently of session expiry. Only saving primary goals activates SCI. Temporary Want edits never call the venture endpoint.
-5. Notification purposes INTENT_MISSING and INTENT_REVIEW route to Your goals. Reviews require explicit opt-in. The inbox excludes resolved reminders.
+5. Notification purposes INTENT_MISSING and INTENT_REVIEW route to Your goals. Review reminders default to on and respect saved opt-outs. The inbox excludes resolved reminders.
 6. Security is enforced through Core-issued member sessions. Never substitute a caller-supplied member ID for authentication.
 
 Do not hide these gaps with client-only state. Complete the affected screens after the corresponding API contracts are agreed.

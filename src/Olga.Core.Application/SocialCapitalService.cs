@@ -27,10 +27,10 @@ public interface ISocialCapitalRepository : IExportContactRepository
     Task<IReadOnlyList<VentureResponse>> ListVenturesAsync(string ownerMemberId, CancellationToken ct);
     Task<VentureResponse?> GetVentureAsync(string ownerMemberId, string ventureId, CancellationToken ct);
     Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, IReadOnlyList<ProtectedContactImport> contacts, int retentionDays, CancellationToken ct);
-    Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct);
+    Task<ContactMatchListResponse> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null, string? linkId = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -62,7 +62,7 @@ public interface ISocialCapitalService
     Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct);
     Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct);
     Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct);
-    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null);
+    Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null, string? linkId = null);
     Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct);
     Task<SciHistoryResponse> GetSciHistoryAsync(string ownerMemberId, string? range, CancellationToken ct);
     Task<SciReachOutPage> GetReachOutAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct);
@@ -141,7 +141,7 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
         return repository.ImportContactsAsync(ownerMemberId, protectedContacts, request.RetentionDays, ct);
     }
 
-    // Which of the caller's contacts are members who chose to be found by that phone or email.
+    // Return profiles only where discovery is allowed. Invitation eligibility is separate.
     // Read-only: contacts are hashed for the lookup and never stored or logged.
     public async Task<ContactMatchListResponse> MatchContactsAsync(string memberId, ContactMatchRequest request, CancellationToken ct)
     {
@@ -156,7 +156,7 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
             Add(item.Ref, "EMAIL", item.Email, identityProtector.EmailLookupHash);
             Add(item.Ref, "PHONE", item.Phone, identityProtector.PhoneLookupHash);
         }
-        return new(identities.Count == 0 ? [] : await repository.MatchContactsAsync(memberId, identities, ct));
+        return identities.Count == 0 ? new([], []) : await repository.MatchContactsAsync(memberId, identities, ct);
 
         // An address book holds odd values: one that isn't a valid email or phone matches nobody.
         void Add(string contactRef, string type, string? value, Func<string, string> hash)
@@ -181,12 +181,14 @@ public sealed class SocialCapitalService(ISocialCapitalRepository repository, II
         return repository.AcceptInvitationAsync(recipientMemberId, token.ToLowerInvariant(), idempotencyKey, ct);
     }
 
-    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null)
+    public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null, string? linkId = null)
     {
         if (limit is < 1 or > 100 || band is not (null or "NETWORK" or "WAITLIST" or "REPOSITORY")) throw new DomainException("SCI_QUERY_INVALID");
         if (contactMemberId is not null && (string.IsNullOrWhiteSpace(contactMemberId) || contactMemberId.Length > 64))
             throw new DomainException("SCI_QUERY_INVALID");
-        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct, band, contactMemberId);
+        if (linkId is not null && (string.IsNullOrWhiteSpace(linkId) || linkId.Length > 64))
+            throw new DomainException("SCI_QUERY_INVALID");
+        return repository.GetSciAsync(ownerMemberId, cursor, limit, ct, band, contactMemberId, linkId);
     }
 
     public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) =>

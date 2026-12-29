@@ -44,7 +44,7 @@ public sealed record ContactMatchItem(string Ref, string? Email = null, string? 
 public sealed record ContactMatchRequest(IReadOnlyList<ContactMatchItem> Contacts);
 // Relationship: NONE, REQUESTED (by the caller) or CONNECTED. A request from them reads as NONE: senders stay anonymous until accepted.
 public sealed record ContactMatchResponse(string Ref, string MemberId, string DisplayName, string? Headline, string Relationship);
-public sealed record ContactMatchListResponse(IReadOnlyList<ContactMatchResponse> Matches);
+public sealed record ContactMatchListResponse(IReadOnlyList<ContactMatchResponse> Matches, IReadOnlyList<string> IneligibleRefs);
 
 public sealed record InviteBatchCreateRequest(string BatchId, string? VentureId, IReadOnlyList<string> LinkIds, int ExpiresInDays = 14);
 public sealed record InvitationDispatch(string InvitationId, string LinkId, string Token, DateTimeOffset ExpiresAt);
@@ -76,9 +76,10 @@ public sealed record SciContactResponse(
     long ProjectionVersion,
     DateTimeOffset AsOf,
     string ETag,
-    RelationshipInteractionResponse? LastInteraction = null);
+    RelationshipInteractionResponse? LastInteraction = null,
+    bool CanInvite = false);
 
-public sealed record SciContactPage(IReadOnlyList<SciContactResponse> Items, string? NextCursor);
+public sealed record SciContactPage(IReadOnlyList<SciContactResponse> Items, string? NextCursor, string? ResolvedFromLinkId = null);
 
 public sealed record SciGoalMilestoneResponse(short Percent, DateTimeOffset ReachedAt);
 public sealed record SciGoalResponse(
@@ -169,7 +170,8 @@ public sealed record RelationshipInteractionResponse(
     string? ResultType,
     bool CanRespond,
     string? ETag);
-public sealed record RelationshipInteractionPage(IReadOnlyList<RelationshipInteractionResponse> Items, string? NextCursor);
+public sealed record RelationshipInteractionPage(IReadOnlyList<RelationshipInteractionResponse> Items, string? NextCursor,
+    RelationshipInteractionResponse? LatestConfirmedMeeting = null);
 public sealed record RelationshipOutcomeResponse(
     string OutcomeId,
     string OutcomeType,
@@ -198,7 +200,8 @@ public sealed record ImportedContactResponse(
     DateTimeOffset? InvitationExpiresAt,
     DateTimeOffset ImportedAt,
     DateTimeOffset ExpiresAt,
-    RelationshipInteractionResponse? LastInteraction = null);
+    RelationshipInteractionResponse? LastInteraction = null,
+    bool CanInvite = false);
 public sealed record ImportedContactPage(IReadOnlyList<ImportedContactResponse> Items, string? NextCursor);
 
 public sealed record InvitationStatusResponse(

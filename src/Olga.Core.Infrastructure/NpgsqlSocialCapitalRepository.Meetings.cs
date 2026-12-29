@@ -46,10 +46,29 @@ public sealed partial class NpgsqlSocialCapitalRepository
         Add(command,"after_id",afterId);
         command.Parameters.AddWithValue("take",limit+1);
         var rows = new List<RelationshipInteractionResponse>();
-        await using var reader = await command.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) rows.Add(ReadInteraction(reader,0));
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct)) rows.Add(ReadInteraction(reader,0));
         var page = rows.Take(limit).ToArray();
-        return new(page,rows.Count>limit ? EncodeNotificationCursor(page[^1].OccurredAt,page[^1].InteractionId) : null);
+        RelationshipInteractionResponse? latest = null;
+        if (contactMemberId is not null && !pendingOnly && afterDate is null)
+        {
+            latest = rows.FirstOrDefault(x => x.OutcomeType == "MEETING" && x.Status == "VERIFIED");
+            // Keep the history cursor independent of an older confirmed meeting.
+            if (latest is null && rows.Count > limit)
+            {
+                await using var meeting = dataSource.CreateCommand($"""
+                    SELECT {InteractionColumns}
+                    FROM ({InteractionSource}) i
+                    WHERE i.contact_member_id=@contact_member_id AND i.outcome_type='MEETING'
+                      AND i.status='VERIFIED' AND (i.valid_until IS NULL OR i.valid_until>CURRENT_TIMESTAMP)
+                    ORDER BY i.occurred_at DESC, i.interaction_id DESC LIMIT 1
+                    """);
+                Add(meeting,"member_id",memberId); Add(meeting,"contact_member_id",contactMemberId);
+                await using var reader = await meeting.ExecuteReaderAsync(ct);
+                if (await reader.ReadAsync(ct)) latest = ReadInteraction(reader,0);
+            }
+        }
+        return new(page,rows.Count>limit ? EncodeNotificationCursor(page[^1].OccurredAt,page[^1].InteractionId) : null,latest);
     }
 
     public async Task<RelationshipInteractionResponse?> GetMeetingAsync(string memberId, string commitId, CancellationToken ct)

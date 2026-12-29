@@ -1478,12 +1478,14 @@ public sealed class CoreServiceTests
         Assert.Equal("SPAM", (await service.ReportIncomingCommitAsync("B", sent.RequestId, new("SPAM"), default)).Category);
     }
 
-    [Fact]
-    public async Task General_request_without_an_event_shows_in_both_lists_and_can_be_accepted()
+    [Theory]
+    [InlineData(false, "GENERAL")]
+    [InlineData(true, "PHONE_CONTACT")]
+    public async Task General_request_without_an_event_shows_in_both_lists_and_can_be_accepted(bool fromPhone, string expectedSource)
     {
         await using var db = Db();
         var service = await CommitSetupAsync(db, "C");
-        var general = await service.CreateConnectionRequestAsync("A", new("B", Note: " Hi there "), "gen-1", default);
+        var general = await service.CreateConnectionRequestAsync("A", new("B", Note: " Hi there ", FromPhoneContact: fromPhone), "gen-1", default);
         var commit = await service.CreateConnectionRequestAsync("A", Commit("C"), "gen-2", default);
 
         var incoming = Assert.Single(await service.GetIncomingCommitsAsync("B", null, default));
@@ -1500,7 +1502,11 @@ public sealed class CoreServiceTests
         Assert.Empty(await service.GetConnectionsAsync("B", default));
 
         var accepted = (await service.DecideConnectionRequestAsync("B", general.RequestId, new("ACCEPT"), "gen-3", default))!;
-        Assert.Equal("GENERAL", Assert.Single(await service.GetConnectionsAsync("B", default)).ConnectionSource);
+        var connection = Assert.Single(await service.GetConnectionsAsync("B", default));
+        Assert.Equal(expectedSource, connection.ConnectionSource);
+        Assert.Equal(db.SocialConnections.Single(x => x.ConnectionId == connection.ConnectionId).ConnectedAt, connection.ConnectedAt);
+        Assert.Null(connection.EventVenue);
+        Assert.Null(connection.EventVenueCity);
 
         Assert.Equal(("A", "A"), (accepted.MemberId, accepted.DisplayName));
         Assert.Empty(await service.GetIncomingCommitsAsync("B", null, default));
@@ -1621,6 +1627,7 @@ public sealed class CoreServiceTests
     {
         await using var db = Db();
         var service = await CommitSetupAsync(db);
+        db.EventRecords.Single().CustomVenueText = "Conference Hall";
         var first = await service.CreateConnectionRequestAsync("A", Commit("B"), "repeat-create-first", default);
         var connected = (await service.DecideConnectionRequestAsync("B", first.RequestId, new("ACCEPT"), "repeat-accept-first", default))!;
         await service.SendMessageAsync("A", connected.ConversationId, new("repeat-message-1", "See you again"), "repeat-send-1", default);
@@ -1650,6 +1657,9 @@ public sealed class CoreServiceTests
         Assert.Equal("NEXT_BREAK", (await service.GetConversationAsync("B", connected.ConversationId, default)).Plan?.When);
         var original = Assert.Single(await service.GetConnectionsAsync("A", default));
         Assert.Equal(("EVENT", "E", "Event"), (original.ConnectionSource, original.EventId, original.EventName));
+        Assert.Equal("Conference Hall", original.EventVenue);
+        Assert.Null(original.EventVenueCity);
+        Assert.Equal(db.SocialConnections.Single(x => x.ConnectionId == original.ConnectionId).ConnectedAt, original.ConnectedAt);
         await AssertCode("CONNECTION_EXISTS", 409, () => service.CreateConnectionRequestAsync("A", new("B"), "repeat-general", default));
 
         db.EventRecords.Single().Status = "COMPLETED";
@@ -1658,6 +1668,7 @@ public sealed class CoreServiceTests
         Assert.True((await service.GetConversationAsync("B", connected.ConversationId, default)).CanSend);
         await service.SendMessageAsync("B", connected.ConversationId, new("repeat-message-4", "Let's meet at the next event"), "repeat-send-4", default);
         Assert.Equal(4, (await service.GetMessagesAsync("A", connected.ConversationId, 0, 20, default)).Count);
+        Assert.Equal("Conference Hall", Assert.Single(await service.GetConnectionsAsync("B", default)).EventVenue);
     }
 
     [Fact]

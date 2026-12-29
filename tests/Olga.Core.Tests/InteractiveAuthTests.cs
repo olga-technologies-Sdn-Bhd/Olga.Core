@@ -130,6 +130,11 @@ public sealed class InteractiveAuthTests
         Assert.Equal(created.SessionToken, retry.SessionToken);
         Assert.Single(db.MemberAccounts);
         Assert.Equal(provider == "EMAIL", bindings.Bound);
+        var profile = await new CoreService(db, protector).GetOwnProfileAsync(created.MemberId, default);
+        Assert.Equal(provider == "EMAIL", profile.EmailVerified);
+        Assert.Equal(provider == "PHONE", profile.PhoneVerified);
+        Assert.Equal(provider == "EMAIL", !string.IsNullOrEmpty(profile.EmailHint));
+        Assert.Equal(provider == "PHONE", !string.IsNullOrEmpty(profile.PhoneHint));
         await Assert.ThrowsAsync<DomainException>(() => auth.CompleteAsync(request, true, "different", "community", default));
 
         var existing = await Resolve(auth, login);
@@ -142,6 +147,66 @@ public sealed class InteractiveAuthTests
         Assert.NotNull(await SessionService(review).ValidateAsync(signedIn.SessionToken!, default));
         Assert.NotNull(await SessionService().ValidateAsync(signedIn.SessionToken!, default));
         Assert.Single(db.MemberIdentities);
+    }
+
+    [Theory]
+    [InlineData("APPLE", "relay@privaterelay.appleid.com")]
+    [InlineData("GOOGLE", "member@example.org")]
+    public async Task Verified_social_email_is_a_profile_contact_without_creating_an_email_login(string provider, string email)
+    {
+        await using var db = Database();
+        var auth = Service(db);
+        var login = new VerifiedLogin(provider, "provider-subject", ClaimedEmail: email);
+        var created = await auth.CompleteAsync(new(await Resolve(auth, login), "Member", true), true, "create", "demo", default);
+        Assert.True(created.EmailVerified);
+        var profile = await new CoreService(db, protector).GetOwnProfileAsync(created.MemberId, default);
+        Assert.True(profile.EmailVerified);
+        Assert.Equal(protector.ProtectEmail(created.MemberId, email, false).DisplayHint, profile.EmailHint);
+        var identity = Assert.Single(db.MemberIdentities);
+        Assert.Equal(provider, identity.Provider);
+        Assert.Equal(protector.EmailLookupHash(email), identity.ProviderEmailHash);
+        Assert.False(bindings.Bound);
+    }
+
+    [Theory]
+    [InlineData("APPLE")]
+    [InlineData("GOOGLE")]
+    public async Task Existing_social_member_gets_contact_on_next_verified_sign_in(string provider)
+    {
+        await using var db = Database();
+        var auth = Service(db);
+        var login = new VerifiedLogin(provider, "provider-subject");
+        var created = await auth.CompleteAsync(new(await Resolve(auth, login), "Member", true), true, "create", "demo", default);
+        Assert.False(created.EmailVerified);
+        var ticket = await Resolve(auth, login with { ClaimedEmail = "member@example.org" });
+        var signedIn = await auth.CompleteAsync(new(ticket), false, "signin", "demo", default);
+        Assert.Equal(created.MemberId, signedIn.MemberId);
+        Assert.True(signedIn.EmailVerified);
+        Assert.Single(db.MemberIdentities);
+    }
+
+    [SciDatabaseFact]
+    public async Task First_verified_social_login_can_save_email_after_the_database_advances_the_identity_version()
+    {
+        await using var source = Npgsql.NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OLGA_SCI_TEST_POSTGRES")!);
+        await using var guard = source.CreateCommand("SELECT current_database()");
+        Assert.True(await guard.ExecuteScalarAsync() is string name && name.EndsWith("_test", StringComparison.Ordinal));
+        foreach (var provider in new[] { "APPLE", "GOOGLE" })
+        {
+            await using var db = new CoreDbContext(new DbContextOptionsBuilder<CoreDbContext>().UseNpgsql(source).Options);
+            var id = Guid.NewGuid().ToString("N");
+            var email = id + "@example.org";
+            var identity = protector.ProtectSubject(id, provider, id) with { IsPrimary = true, IsVerified = false };
+            await ((ICoreStore)db).CreateMemberAsync(new(id, "olga", "en", "Member", null, null, null, "MEMBERS", 25m, [identity]), default);
+            var auth = Service(db);
+            var ticket = await Resolve(auth, new(provider, id, ClaimedEmail: email));
+            var signedIn = await auth.CompleteAsync(new(ticket), false, "signin", "olga", default);
+            Assert.Equal(id, signedIn.MemberId);
+            Assert.True(signedIn.EmailVerified);
+            var saved = await db.MemberIdentities.AsNoTracking().SingleAsync(x => x.MemberId == id);
+            Assert.NotNull(saved.VerifiedAt);
+            Assert.Equal(protector.EmailLookupHash(email), saved.ProviderEmailHash);
+        }
     }
 
     [Theory]

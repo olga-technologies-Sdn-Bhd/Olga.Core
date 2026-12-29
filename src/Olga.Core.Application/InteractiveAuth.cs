@@ -154,12 +154,24 @@ public sealed class InteractiveAuth(ICoreStore store, IIdentityProtector protect
         {
             if (verified.VerifiedAt is null) await store.MarkIdentityVerifiedAsync(verified.Id, memberId, ct);
             if (login.Provider == "EMAIL") await entra.BindAsync(memberId, login.Subject, login.Tenant!.Value, login.ObjectId!.Value, ct);
+            if (login.Provider is "GOOGLE" or "APPLE" && login.ClaimedEmail is { Length: > 0 } address)
+            {
+                // Only the signed, email_verified claim is supplied here. Never
+                // turn a contact hint into an EMAIL login or an Entra account.
+                var email = protector.ProtectEmail(memberId, address, false);
+                if (verified.ProviderEmailHash != email.SubjectHash || verified.DisplayHint != email.DisplayHint)
+                {
+                    verified.ProviderEmailHash = email.SubjectHash;
+                    verified.DisplayHint = email.DisplayHint;
+                    await store.SaveAsync(ct);
+                }
+            }
         }
         var profile = store.Profiles.SingleOrDefault(x => x.MemberId == memberId) ?? throw new DomainException("PROFILE_NOT_FOUND", 404);
         var contacts = store.Identities.Where(x => x.MemberId == memberId && x.Status == "ACTIVE" && x.VerifiedAt != null)
             .Select(x => x.Provider).ToArray();
         var session = await sessions.IssueConfirmedAsync(memberId, provider, keys.Derive("session:" + hash + operation), row.ExpiresAt.AddMinutes(-5), ct);
         return new(memberId, profile.DisplayName, profile.Status, $"\"{profile.Version}\"",
-            contacts.Contains("EMAIL"), contacts.Contains("PHONE"), session.Token, session.ExpiresAt) { SocialProvider = contacts.FirstOrDefault(x => x is "APPLE" or "GOOGLE") };
+            contacts.Contains("EMAIL") || verified.ProviderEmailHash != null, contacts.Contains("PHONE"), session.Token, session.ExpiresAt) { SocialProvider = contacts.FirstOrDefault(x => x is "APPLE" or "GOOGLE") };
     }
 }
