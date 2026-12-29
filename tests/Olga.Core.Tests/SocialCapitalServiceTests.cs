@@ -175,8 +175,8 @@ public sealed class SocialCapitalServiceTests
         public IReadOnlyList<ContactIdentityHash> Identities { get; private set; } = [];
         private static readonly DateTimeOffset Now = DateTimeOffset.UnixEpoch;
 
-        public Task<IReadOnlyList<ContactMatchResponse>> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct)
-        { Identities = identities; return Task.FromResult<IReadOnlyList<ContactMatchResponse>>([]); }
+        public Task<ContactMatchListResponse> MatchContactsAsync(string memberId, IReadOnlyList<ContactIdentityHash> identities, CancellationToken ct)
+        { Identities = identities; return Task.FromResult(new ContactMatchListResponse([], [])); }
 
         public Task<ImportedContactPage> ListContactsAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct)
         { Calls.Add(("ListContacts", ownerMemberId, cursor)); return Task.FromResult(new ImportedContactPage([], null)); }
@@ -197,7 +197,7 @@ public sealed class SocialCapitalServiceTests
         public Task<ContactImportResponse> ImportContactsAsync(string ownerMemberId, IReadOnlyList<ProtectedContactImport> contacts, int retentionDays, CancellationToken ct) => throw new NotSupportedException();
         public Task<InviteBatchResponse> CreateInviteBatchAsync(string ownerMemberId, InviteBatchCreateRequest request, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
         public Task<InvitationAcceptResponse> AcceptInvitationAsync(string recipientMemberId, string token, string idempotencyKey, CancellationToken ct) => throw new NotSupportedException();
-        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null) => throw new NotSupportedException();
+        public Task<SciContactPage> GetSciAsync(string ownerMemberId, string? cursor, int limit, CancellationToken ct, string? band = null, string? contactMemberId = null, string? linkId = null) => throw new NotSupportedException();
         public Task<SciSummaryResponse> GetSciSummaryAsync(string ownerMemberId, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<SciHistoryPoint>> GetSciHistoryAsync(string ownerMemberId, DateOnly from, CancellationToken ct)
         { Calls.Add(("SciHistory", ownerMemberId, from.ToString("yyyy-MM-dd"))); return Task.FromResult<IReadOnlyList<SciHistoryPoint>>([new(from, 1, 2)]); }
@@ -212,7 +212,7 @@ public sealed class SocialCapitalServiceTests
         public Task RemoveConnectionAsync(string memberId, string connectionId, CancellationToken ct)
         { Calls.Add(("RemoveConnection", memberId, connectionId)); return Task.CompletedTask; }
         public Task<MemberDiscoveryPreferenceResponse> GetDiscoveryPreferenceAsync(string memberId, CancellationToken ct) =>
-            Task.FromResult(new MemberDiscoveryPreferenceResponse(false,false,"\"0\"",Now));
+            Task.FromResult(new MemberDiscoveryPreferenceResponse(true,true,"\"0\"",Now));
         public Task<MemberDiscoveryPreferenceResponse> SaveDiscoveryPreferenceAsync(string memberId, MemberDiscoveryPreferenceRequest request, string expectedETag, CancellationToken ct) =>
             Task.FromResult(new MemberDiscoveryPreferenceResponse(request.FindByPhone,request.FindByEmail,"\"1\"",Now));
         public Task<RelationshipInteractionPage> GetInteractionsAsync(string memberId, string? contactMemberId, bool pendingOnly, string? cursor, int limit, CancellationToken ct) => throw new NotSupportedException();

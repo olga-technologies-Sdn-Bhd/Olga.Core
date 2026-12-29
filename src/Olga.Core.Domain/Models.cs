@@ -320,6 +320,7 @@ public sealed class MemberIdentity
     public string MemberId { get; set; } = "";
     public string Provider { get; set; } = "";
     public string ProviderSubjectHash { get; set; } = "";
+    public string? ProviderEmailHash { get; set; }
     public byte[] ProviderSubjectCiphertext { get; set; } = [];
     public string? DisplayHint { get; set; }
     public bool IsPrimary { get; set; }
@@ -382,6 +383,7 @@ public sealed class EventPresence
 
 public sealed class ConnectionRequest
 {
+    public bool FromPhoneContact { get; set; }
     public string RequestId { get; set; } = Guid.NewGuid().ToString("N");
     public string SenderMemberId { get; set; } = "";
     public string RecipientMemberId { get; set; } = "";

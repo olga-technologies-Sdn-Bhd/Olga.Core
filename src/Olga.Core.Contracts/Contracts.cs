@@ -100,13 +100,15 @@ public sealed record PresenceRequest(string CoarseCell, DateTimeOffset ObservedA
 // where.type: THEIR_CHOICE or SPOT (with spot_id); when: NOW, IN_10_MIN, NEXT_BREAK or AFTER_SESSION.
 public sealed record CommitPlanWhere(string Type, string? SpotId = null);
 public sealed record CommitPlan(CommitPlanWhere? Where, string? When);
-public sealed record ConnectionRequestCreate(string RecipientMemberId, int ExpiresInDays = 14, string? ContextId = null, long? MatchResultId = null, string? Note = null, CommitPlan? Plan = null, string? NearbyId = null);
+public sealed record ConnectionRequestCreate(string RecipientMemberId, int ExpiresInDays = 14, string? ContextId = null, long? MatchResultId = null, string? Note = null, CommitPlan? Plan = null, string? NearbyId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool FromPhoneContact = false);
 // commits_remaining is set for Commits only.
 public sealed record ConnectionRequestResponse(string RequestId, string SenderMemberId, string RecipientMemberId, string Status, DateTimeOffset ExpiresAt, int? CommitsRemaining = null);
 public sealed record ConnectionDecisionRequest(string Decision);
 // display_name is the other member's name, returned once the request is accepted.
 public sealed record ConnectionResponse(string ConnectionId, string MemberId, string Status, string ConversationId, string? DisplayName = null,
-    string? ConnectionSource = null, string? EventId = null, string? EventName = null);
+    string? ConnectionSource = null, string? EventId = null, string? EventName = null, DateTimeOffset? ConnectedAt = null,
+    string? EventVenue = null, string? EventVenueCity = null);
 // where is the spot label, or THEIR_CHOICE.
 public sealed record CommitPlanResponse(string Where, string When, string? SpotId = null, string? EventId = null);
 public sealed record CommitEventSummary(string EventId, string Name);

@@ -455,6 +455,49 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
             await transaction.CommitAsync(ct);
         }
         finally { if (close) await Database.CloseConnectionAsync(); }
+
+        // Verification above runs outside EF and advances the identity's row version.
+        // A social login can save its verified email on this same tracked instance.
+        var social = MemberIdentities.Local.FirstOrDefault(x => x.Id == identityId && x.Provider is "APPLE" or "GOOGLE");
+        if (social is not null)
+        {
+            await Entry(social).ReloadAsync(ct);
+            if (Entry(social).State == EntityState.Detached || social.MemberId != memberId ||
+                social.Status != "ACTIVE" || social.VerifiedAt is null)
+                throw new DomainException("IDENTITY_CHANGED", 409);
+        }
+    }
+
+    async Task<HashSet<string>> ICoreStore.GetPhoneContactConnectionsAsync(string memberId, CancellationToken ct)
+    {
+        // Older requests have no source flag. A later import or a later meeting
+        // must not rewrite how the two members originally connected.
+        await using var command = CreateCommand("""
+            SELECT DISTINCT c.connection_id
+            FROM social.connection c
+            JOIN social.connection_request r ON r.connection_request_id=c.accepted_request_id
+            JOIN social.contact_link l ON l.owner_member_id=CASE WHEN r.context_id='SCI_INVITATION'
+                THEN r.recipient_member_id ELSE r.sender_member_id END AND l.origin_type='IMPORT'
+            JOIN social.contact_identifier ci ON ci.contact_record_pk=l.contact_record_pk
+                AND ci.identifier_type='PHONE' AND ci.hash_key_version='identity-v1' AND ci.created_at<=r.created_at
+            JOIN iam.member_identity mi ON mi.provider='PHONE' AND mi.provider_subject_hash=ci.identifier_hash
+                AND mi.status='ACTIVE' AND mi.verified_at<=c.connected_at
+                AND mi.member_id=CASE WHEN r.context_id='SCI_INVITATION' THEN r.sender_member_id ELSE r.recipient_member_id END
+            WHERE c.status='ACTIVE' AND @member_id IN (c.member_low_id,c.member_high_id)
+              AND (r.context_id IS NULL OR r.context_id='SCI_INVITATION')
+              AND (l.connection_id=c.connection_id OR l.contact_member_id IS NULL)
+              AND l.lifecycle_state<>'REMOVED'
+            """, null);
+        AddVarchar(command, "member_id", memberId, 64);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var close = await OpenIfNeededAsync(ct);
+        try
+        {
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct)) ids.Add(reader.GetString(0));
+            return ids;
+        }
+        finally { if (close) await Database.CloseConnectionAsync(); }
     }
 
     async Task<(string ConnectionId, string ConversationId)> ICoreStore.AcceptConnectionRequestAsync(
@@ -509,7 +552,25 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
             }
             foreach (var contact in contacts)
             {
-                await using var ensureContact = CreateCommand("""
+                await using var ensureContact = CreateCommand($"""
+                    -- Prefer the owner's original import when the peer verified
+                    -- their phone or email between import and acceptance.
+                    UPDATE social.contact_link target
+                    SET contact_member_id=@contact_member_id, connection_id=@connection_id,
+                        lifecycle_state='CONNECTED', consent_at=CURRENT_TIMESTAMP, joined_at=CURRENT_TIMESTAMP,
+                        last_transition_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP
+                    WHERE target.contact_link_pk=(
+                        SELECT matched.contact_link_pk FROM ({NpgsqlSocialCapitalRepository.MatchedImports}) matched
+                        JOIN social.contact_link l ON l.contact_link_pk=matched.contact_link_pk
+                        JOIN social.contact_record r ON r.contact_record_pk=l.contact_record_pk
+                        WHERE matched.member_id=@contact_member_id AND r.status='ACTIVE'
+                          AND (r.expires_at IS NULL OR r.expires_at>CURRENT_TIMESTAMP)
+                        ORDER BY (l.lifecycle_state='INVITED') DESC, l.contact_link_pk LIMIT 1)
+                      AND target.owner_member_id=@owner_member_id AND target.contact_member_id IS NULL
+                      AND target.lifecycle_state IN ('ESTIMATED','INVITED')
+                      AND NOT EXISTS (SELECT 1 FROM social.contact_link
+                          WHERE owner_member_id=@owner_member_id AND contact_member_id=@contact_member_id);
+
                     WITH created_record AS (
                         INSERT INTO social.contact_record (
                             contact_record_id, owner_member_id, label_ciphertext, source_type, expires_at)
@@ -970,6 +1031,7 @@ public sealed class CoreDbContext(DbContextOptions<CoreDbContext> options) : DbC
             ConfigureVersion(e.Property(x => x.RowVersion));
         });
 
+        model.Entity<MemberIdentity>().Property(x => x.ProviderEmailHash).HasColumnType("character(64)").IsFixedLength();
         foreach (var entity in model.Model.GetEntityTypes())
             foreach (var property in entity.GetProperties())
                 if (property.GetColumnName() == property.Name) property.SetColumnName(ToSnakeCase(property.Name));

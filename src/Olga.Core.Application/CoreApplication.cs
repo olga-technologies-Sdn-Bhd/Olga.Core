@@ -67,6 +67,7 @@ public interface ICoreStore
     IQueryable<EventPresence> Presence { get; }
     IQueryable<ConnectionRequest> ConnectionRequests { get; }
     IQueryable<Connection> Connections { get; }
+    Task<HashSet<string>> GetPhoneContactConnectionsAsync(string memberId, CancellationToken ct);
     IQueryable<MemberBlock> Blocks { get; }
     IQueryable<Conversation> Conversations { get; }
     IQueryable<ConversationParticipant> ConversationParticipants { get; }
@@ -1078,15 +1079,17 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
     private ProfileResponse WithContactHints(ProfileResponse profile)
     {
         var hints = store.Identities
-            .Where(x => x.MemberId == profile.MemberId && x.Status == "ACTIVE" && x.DisplayHint != null)
+            .Where(x => x.MemberId == profile.MemberId && x.Status == "ACTIVE")
             .OrderByDescending(x => x.IsPrimary)
-            .Select(x => new { x.Provider, x.DisplayHint, x.VerifiedAt })
+            .Select(x => new { x.Provider, x.DisplayHint, x.VerifiedAt, x.ProviderEmailHash })
             .ToList();
+        var email = hints.FirstOrDefault(x => x.Provider == "EMAIL")
+            ?? hints.FirstOrDefault(x => x.Provider is "GOOGLE" or "APPLE" && x.ProviderEmailHash != null && x.VerifiedAt.HasValue);
         return profile with
         {
-            EmailHint = hints.FirstOrDefault(x => x.Provider == "EMAIL")?.DisplayHint,
+            EmailHint = email?.DisplayHint,
             PhoneHint = hints.FirstOrDefault(x => x.Provider == "PHONE")?.DisplayHint,
-            EmailVerified = hints.Any(x => x.Provider == "EMAIL" && x.VerifiedAt.HasValue),
+            EmailVerified = email?.VerifiedAt != null,
             PhoneVerified = hints.Any(x => x.Provider == "PHONE" && x.VerifiedAt.HasValue)
         };
     }
@@ -1791,6 +1794,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
             await store.SaveAsync(ct);
         }
         var row = new ConnectionRequest { RequestId = requestId, CreationHash = fingerprint, NearbyId = request.NearbyId, SenderMemberId = senderId, RecipientMemberId = request.RecipientMemberId, ContextId = request.ContextId, MatchResultId = request.MatchResultId, Note = request.Note?.Trim(), ExpiresAt = DateTimeOffset.UtcNow.AddDays(Math.Clamp(request.ExpiresInDays, 1, 30)) };
+        row.FromPhoneContact = request.FromPhoneContact && !nearby && request.MatchResultId is null;
         store.Add(row);
         AddChange(request.RecipientMemberId, "CONNECTION_REQUEST", row.RequestId, "UPSERT", new { row.RequestId, row.SenderMemberId, row.Status, row.ExpiresAt, request.NearbyId });
         AddOutbox("CONNECTION_REQUEST", row.RequestId, "ConnectionRequestCreated.v1", new { request_id = row.RequestId, sender_member_id = senderId, recipient_member_id = request.RecipientMemberId });
@@ -2118,7 +2122,7 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
         await store.SaveAsync(ct);
     }
 
-    public Task<IReadOnlyList<ConnectionResponse>> GetConnectionsAsync(string memberId, CancellationToken ct)
+    public async Task<IReadOnlyList<ConnectionResponse>> GetConnectionsAsync(string memberId, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         // A repeat meeting must not replace the original connection source.
@@ -2129,12 +2133,26 @@ public sealed class CoreService(ICoreStore store, IIdentityProtector identityPro
                       from r in requests.DefaultIfEmpty()
                       let other = c.MemberLowId == memberId ? c.MemberHighId : c.MemberLowId
                       let eventId = r != null && r.ContextId != SciInvitation ? r.ContextId : null
+                      join original in store.Events on eventId equals original.EventId into originalEvents
+                      from original in originalEvents.DefaultIfEmpty()
+                      join venue in store.Venues on (original == null ? null : original.VenueId) equals venue.VenueId into venues
+                      from venue in venues.DefaultIfEmpty()
                       select new ConnectionResponse(c.ConnectionId, other, c.Status, chat.ConversationId,
                           store.Profiles.Where(p => p.MemberId == other && p.Status == "ACTIVE").Select(p => p.DisplayName).FirstOrDefault(),
                           eventId != null ? "EVENT" : r != null && r.ContextId == SciInvitation ? "INVITATION" :
-                          r != null && (r.NearbyId != null || r.MatchResultId != null || r.Note == "Met nearby on Ol-ga") ? "GO_LIVE" : "GENERAL",
-                          eventId, store.Events.Where(e => e.EventId == eventId).Select(e => e.Name).FirstOrDefault())).ToArray();
-        return Task.FromResult<IReadOnlyList<ConnectionResponse>>(result);
+                          r != null && (r.NearbyId != null || r.MatchResultId != null || r.Note == "Met nearby on Ol-ga") ? "GO_LIVE" :
+                          r != null && r.FromPhoneContact ? "PHONE_CONTACT" : "GENERAL",
+                          eventId, original == null ? null : original.Name, c.ConnectedAt,
+                          venue != null ? venue.Name : original == null ? null : original.CustomVenueText,
+                          venue == null ? null : venue.City)).ToArray();
+        if (store.IsRelational && result.Any(c => c.ConnectionSource is "GENERAL" or "INVITATION"))
+        {
+            var byPhone = await store.GetPhoneContactConnectionsAsync(memberId, ct);
+            for (var i = 0; i < result.Length; i++)
+                if (result[i].ConnectionSource is ("GENERAL" or "INVITATION") && byPhone.Contains(result[i].ConnectionId))
+                    result[i] = result[i] with { ConnectionSource = "PHONE_CONTACT" };
+        }
+        return result;
     }
 
     public Task<ConversationListResponse> GetConversationsAsync(string memberId, string? cursor, int limit, CancellationToken ct)
